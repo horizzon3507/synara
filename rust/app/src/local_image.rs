@@ -205,6 +205,11 @@ fn allowlisted_roots(cwd: Option<&str>) -> Vec<PathBuf> {
             roots.push(real);
         }
     }
+    if let Some(scratch) = crate::scratch_workspaces::scratch_workspaces_root() {
+        if let Some(real) = realpath(&scratch) {
+            roots.push(real);
+        }
+    }
     if let Ok(home) = std::env::var("SYNARA_HOME") {
         if let Some(real) = realpath(&Path::new(&home).join("scratch-workspaces")) {
             roots.push(real);

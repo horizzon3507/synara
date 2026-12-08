@@ -73,11 +73,21 @@ fn workspace_segment(thread_id: &str) -> String {
     format!("{safe_prefix}-{digest}")
 }
 
-pub(crate) fn scratch_workspace_path(thread_id: &str, home: &Path) -> PathBuf {
+fn scratch_workspaces_root_in_home(home: &Path) -> PathBuf {
     cache_root(home)
         .join(format!(".synara-{}", owner_segment(home)))
         .join(SCRATCH_WORKSPACES_DIRNAME)
-        .join(workspace_segment(thread_id))
+}
+
+pub(crate) fn scratch_workspace_path(thread_id: &str, home: &Path) -> PathBuf {
+    scratch_workspaces_root_in_home(home).join(workspace_segment(thread_id))
+}
+
+/// The shared private root containing every per-thread scratch workspace.
+/// This does not create anything; callers that serve files only allowlist it
+/// when it already exists.
+pub(crate) fn scratch_workspaces_root() -> Option<PathBuf> {
+    home_dir().map(|home| scratch_workspaces_root_in_home(&home))
 }
 
 #[cfg(unix)]
@@ -129,7 +139,7 @@ fn ensure_private_dir(path: &Path) -> std::io::Result<()> {
 fn ensure_thread_workspace_in_home(thread_id: &str, home: &Path) -> Option<PathBuf> {
     let cache = cache_root(home);
     let owner_container = cache.join(format!(".synara-{}", owner_segment(home)));
-    let root = owner_container.join(SCRATCH_WORKSPACES_DIRNAME);
+    let root = scratch_workspaces_root_in_home(home);
     let workspace = root.join(workspace_segment(thread_id));
     for path in [&cache, &owner_container, &root, &workspace] {
         ensure_private_dir(path).ok()?;
