@@ -1903,13 +1903,13 @@ fn hero_pixels(dark: bool) -> &'static rune::Pixels {
     static DARK: OnceLock<rune::Pixels> = OnceLock::new();
     static LIGHT: OnceLock<rune::Pixels> = OnceLock::new();
     // Current upstream `AsciiWaveBackground`: sparse alphanumeric cells in
-    // noise blotches, brightest on diagonal bands and dimmed around the hero.
-    // The browser version animates slowly; the native backing is one settled
-    // deterministic field so empty-state snapshots stay stable.
+    // noise blotches and diagonal bands. The browser version animates slowly;
+    // the native backing is one settled deterministic repeat tile so returning
+    // Home does not re-upload a full-pane raster on software GPU stacks.
     let cell = if dark { &DARK } else { &LIGHT };
     cell.get_or_init(|| {
         let ink = if dark { (245, 245, 245) } else { (23, 23, 23) };
-        let scene = ascii_wave::build_ascii_wave(1012.0, 776.0, ink);
+        let scene = ascii_wave::build_ascii_wave(ink);
         rune::Pixels::from_rgba(scene.width, scene.height, scene.rgba)
     })
 }
@@ -1931,10 +1931,26 @@ fn hero(s: &ShellState, _k: &Kit, win_h: f32, pane_width: f32) -> El {
         .child(if ascii_background {
             el().key("hero-backdrop")
                 .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-                .pixels_fit(hero_pixels(s.dark_theme), rune::SurfaceFit::Fill)
+                .pixels_tile(
+                    hero_pixels(s.dark_theme),
+                    [ascii_wave::ASCII_TILE_WIDTH, ascii_wave::ASCII_TILE_HEIGHT],
+                )
                 .into()
         } else {
             el().key("hero-backdrop-off").into()
+        })
+        .child(if ascii_background {
+            let fade_color = crate::theme::c(if s.dark_theme { "#0e0e0e" } else { "#fcfcfc" });
+            el().key("hero-center-fade")
+                .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                .radial_gradient(
+                    [0.5, 0.5],
+                    [(pane_width * 0.3).max(1.0), ((win_h - 44.0) * 0.3).max(1.0)],
+                    [(0.0, fade_color.alpha(0.55)), (1.0, fade_color.alpha(0.0))],
+                )
+                .into()
+        } else {
+            el().key("hero-center-fade-off").into()
         })
         .child(
             // explicit height: match Electron empty-chat centering over the ASCII backdrop.

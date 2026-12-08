@@ -15,6 +15,9 @@ const PATCH_THRESHOLD_LOW: f64 = 0.4;
 const PATCH_THRESHOLD_HIGH: f64 = 0.78;
 const INK_ALPHA_MAX: f64 = 0.18;
 
+pub const ASCII_TILE_WIDTH: f32 = 512.0;
+pub const ASCII_TILE_HEIGHT: f32 = 416.0;
+
 #[inline]
 fn smoothstep(edge0: f64, edge1: f64, value: f64) -> f64 {
     let t = ((value - edge0) / (edge1 - edge0)).clamp(0.0, 1.0);
@@ -90,29 +93,28 @@ fn atlas() -> &'static image::RgbaImage {
     })
 }
 
-/// Build the backing bitmap at 2x logical resolution. `ink` is the theme ink RGB.
-pub fn build_ascii_wave(pane_w: f64, pane_h: f64, ink: (u8, u8, u8)) -> AsciiWave {
+/// Build the repeatable backing bitmap at 2x logical resolution. `ink` is the theme ink RGB.
+/// The hero applies the upstream center fade analytically; keeping it out of this small
+/// tile lets Rune repeat one cached texture instead of re-uploading a full-pane bitmap.
+pub fn build_ascii_wave(ink: (u8, u8, u8)) -> AsciiWave {
+    let pane_w = ASCII_TILE_WIDTH as f64;
+    let pane_h = ASCII_TILE_HEIGHT as f64;
     let width = (pane_w * SCALE as f64).round().max(1.0) as usize;
     let height = (pane_h * SCALE as f64).round().max(1.0) as usize;
     let cols = (pane_w / FONT_CELL_W_LOGICAL).ceil().max(1.0) as usize;
     let rows = (pane_h / LINE_HEIGHT_LOGICAL).ceil().max(1.0) as usize;
-    let center_x = pane_w / 2.0;
-    let center_y = pane_h / 2.0;
     let atlas = atlas();
     let mut rgba = vec![0u8; width * height * 4];
     // Fixed time in the same moving noise field. A deterministic field is better
     // for native snapshot tests than upstream's Math.random glyph/time seeds.
-    let t = 8.3;
+    let t = 15.0;
 
     for row in 0..rows {
         for col in 0..cols {
             let x = (col as f64 + 0.5) * FONT_CELL_W_LOGICAL;
             let y = (row as f64 + 0.5) * LINE_HEIGHT_LOGICAL;
             let (patch, wave) = sample_field(x, y, t);
-            let dx = (x - center_x) / (pane_w * 0.3);
-            let dy = (y - center_y) / (pane_h * 0.3);
-            let center_fade = (0.45 + 0.55 * (dx * dx + dy * dy).sqrt()).min(1.0);
-            let alpha = INK_ALPHA_MAX * patch * patch * (0.4 + 0.6 * wave) * center_fade;
+            let alpha = INK_ALPHA_MAX * patch * patch * (0.4 + 0.6 * wave);
             if alpha < 0.01 {
                 continue;
             }
@@ -165,21 +167,18 @@ mod tests {
     }
 
     #[test]
-    fn wave_has_sparse_visible_glyph_cells_and_center_fade() {
-        let wave = build_ascii_wave(1012.0, 776.0, (245, 245, 245));
-        assert_eq!(wave.width, 2024);
-        assert_eq!(wave.height, 1552);
+    fn wave_tile_has_sparse_visible_glyph_cells() {
+        let wave = build_ascii_wave((245, 245, 245));
+        assert_eq!(wave.width, 1024);
+        assert_eq!(wave.height, 832);
         let cell_w = 16usize;
         let cell_h = 26usize;
         let cols = wave.width as usize / cell_w;
         let rows = wave.height as usize / cell_h;
         let mut visible = 0usize;
-        let mut center_visible = 0usize;
-        let mut edge_visible = 0usize;
+
         for row in 0..rows {
             for col in 0..cols {
-                let x = col * cell_w + cell_w / 2;
-                let y = row * cell_h + cell_h / 2;
                 let mut any = false;
                 'px: for yy in (row * cell_h)..((row + 1) * cell_h).min(wave.height as usize) {
                     for xx in (col * cell_w)..((col + 1) * cell_w).min(wave.width as usize) {
@@ -191,19 +190,10 @@ mod tests {
                 }
                 if any {
                     visible += 1;
-                    let cx = wave.width as usize / 2;
-                    let cy = wave.height as usize / 2;
-                    let dist2 = (x as isize - cx as isize).pow(2) + (y as isize - cy as isize).pow(2);
-                    if dist2 < 180isize.pow(2) {
-                        center_visible += 1;
-                    } else {
-                        edge_visible += 1;
-                    }
                 }
             }
         }
-        assert!(visible > 1_500, "visible cells: {visible}");
+        assert!(visible > 120, "visible cells: {visible}");
         assert!(visible < cols * rows / 2, "too dense: {visible}");
-        assert!(edge_visible > center_visible * 4, "center should stay quiet: center={center_visible} edge={edge_visible}");
     }
 }

@@ -948,6 +948,8 @@ fn translucent_sidebar_material_and_appearance_toggle() {
     let mut rt = rune::Runtime::new(s, crate::view, (1200.0, 800.0), rune::Env::new(true, 1.0));
     rt.frame(0.0);
     assert!(rt.presented("sidebar").is_some());
+    assert!(rt.presented("hero-backdrop").is_some());
+    assert!(rt.presented("hero-center-fade").is_some());
     assert!(
         !rt.system_materials().is_empty(),
         "translucent sidebar must register SystemMaterial::Sidebar rects"
@@ -974,7 +976,9 @@ fn translucent_sidebar_material_and_appearance_toggle() {
     let mut rt_off = rune::Runtime::new(s_off, crate::view, (1200.0, 800.0), rune::Env::new(true, 1.0));
     rt_off.frame(0.0);
     assert!(rt_off.presented("hero-backdrop-off").is_some());
+    assert!(rt_off.presented("hero-center-fade-off").is_some());
     assert!(rt_off.presented("hero-backdrop").is_none());
+    assert!(rt_off.presented("hero-center-fade").is_none());
     assert!(
         rt_off.system_materials().is_empty(),
         "opaque sidebar mode must not register system materials"
