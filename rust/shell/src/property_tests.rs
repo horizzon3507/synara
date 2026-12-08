@@ -897,6 +897,26 @@ fn selected_thread_stays_on_thread_surface_while_loading() {
 }
 
 #[test]
+fn deleting_selected_thread_closes_transcript_immediately() {
+    let mut s = crate::state::ShellState::default();
+    s.selected_thread = Some("thread-delete-me".into());
+    s.messages = vec![crate::state::MessageRow {
+        role: "user".into(),
+        body: "stale".into(),
+        created_at: "now".into(),
+        attachments: vec![],
+    }];
+    s.transcript_visible_limit = 500;
+
+    crate::close_deleted_thread_selection(&mut s, "thread-delete-me");
+
+    assert_eq!(s.selected_thread, None);
+    assert!(s.messages.is_empty());
+    assert_eq!(s.transcript_visible_limit, 80);
+    assert_eq!(s.status, "thread deleted");
+}
+
+#[test]
 fn create_project_paths_expand_home_prefix() {
     if let Ok(home) = std::env::var("HOME") {
         assert_eq!(crate::expand_home_path("~"), home);

@@ -1024,6 +1024,15 @@ mod state {
 
 use state::ShellState;
 
+pub(crate) fn close_deleted_thread_selection(s: &mut ShellState, tid: &str) {
+    if s.selected_thread.as_deref() == Some(tid) {
+        s.selected_thread = None;
+        s.messages.clear();
+        s.transcript_visible_limit = 80;
+        s.status = "thread deleted".into();
+    }
+}
+
 // upstream sidebar thread card: star + bold title, then a muted subtitle line
 // (message preview and project name); compact 2-row card, radius 8.
 fn provider_glyph(provider: &str) -> &'static rune::Icon {
@@ -9079,6 +9088,7 @@ fn thread_menu_overlay(s: &ShellState, k: &Kit) -> El {
             .on_press(move |s: &mut ShellState| {
                 if s.thread_menu_delete_confirm.as_deref() == Some(tid_del.as_str()) {
                     crate::commands::send(crate::commands::ShellCommand::DeleteThread(tid_del.clone()));
+                    close_deleted_thread_selection(s, &tid_del);
                     s.threads.retain(|t| t.id != tid_del);
                     s.thread_menu_delete_confirm = None;
                     s.thread_menu = None;
