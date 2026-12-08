@@ -416,10 +416,6 @@ fn latest_turn_count(conn: &Connection, thread_id: &str) -> i64 {
 /// the hidden ref on `projection_turns`, the changed-file list, and the
 /// precomputed diff blobs for `checkpoint_diff_blobs` (turn range and full
 /// thread range). Runs synchronously; callers spawn it off the runner thread.
-pub(crate) fn capture_turn_checkpoint(thread_id: &str, turn_id: &str, root: PathBuf) {
-    capture_turn_checkpoint_with_status(thread_id, turn_id, root, "ready");
-}
-
 pub(crate) fn status_for_terminal_turn_state(state: &str) -> &'static str {
     match state {
         "interrupted" | "cancelled" => "missing",
@@ -592,9 +588,14 @@ fn capture_tree_at_head(cwd: &Path, reference: &str) -> Result<Option<String>, W
 
 /// Spawn the capture off the caller thread; capture cost scales with
 /// worktree size and must not block provider turn teardown.
-pub(crate) fn spawn_capture(thread_id: String, turn_id: String, root: PathBuf) {
+pub(crate) fn spawn_capture_with_status(
+    thread_id: String,
+    turn_id: String,
+    root: PathBuf,
+    checkpoint_status: &'static str,
+) {
     std::thread::spawn(move || {
-        capture_turn_checkpoint(&thread_id, &turn_id, root);
+        capture_turn_checkpoint_with_status(&thread_id, &turn_id, root, checkpoint_status);
     });
 }
 

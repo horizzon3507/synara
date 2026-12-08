@@ -377,10 +377,15 @@ pub(crate) fn set_turn_state(
     .map_err(|e| err(format!("message settle: {e}")))?;
     if let Some((root, since)) = format_context {
         crate::turn_format::spawn_after_turn(root.clone(), since);
-        // Capture the post-turn workspace checkpoint (upstream CheckpointStore
-        // capture trigger) so turn diffs and revert have a real anchor.
+        // Capture the terminal workspace checkpoint for every provider state,
+        // mirroring upstream CheckpointReactor's provider-independent trigger.
+        crate::checkpointing::spawn_capture_with_status(
+            thread_id.to_string(),
+            turn_id.to_string(),
+            root,
+            crate::checkpointing::status_for_terminal_turn_state(state),
+        );
         if state == "completed" {
-            crate::checkpointing::spawn_capture(thread_id.to_string(), turn_id.to_string(), root);
             crate::thread_git_metadata::spawn_capture(thread_id.to_string());
             crate::hub_outputs::capture_outputs(thread_id, turn_id);
         }
@@ -5322,13 +5327,6 @@ fn run_turn(
                 None,
             );
             set_turn_state(&conn, thread_id, &turn_id, state, true)?;
-            let checkpoint_status = crate::checkpointing::status_for_terminal_turn_state(state);
-            crate::checkpointing::capture_turn_checkpoint_with_status(
-                thread_id,
-                &turn_id,
-                std::path::PathBuf::from(&cwd),
-                checkpoint_status,
-            );
             set_session(&conn, thread_id, status, Some(""), None, None)?;
             session_set_event(
                 &conn,
@@ -5362,13 +5360,6 @@ fn run_turn(
                 None,
             );
             set_turn_state(&conn, thread_id, &turn_id, state, true)?;
-            let checkpoint_status = crate::checkpointing::status_for_terminal_turn_state(state);
-            crate::checkpointing::capture_turn_checkpoint_with_status(
-                thread_id,
-                &turn_id,
-                std::path::PathBuf::from(&cwd),
-                checkpoint_status,
-            );
             set_session(&conn, thread_id, status, Some(""), Some(&e.0), None)?;
             session_set_event(
                 &conn,
