@@ -8809,18 +8809,26 @@ fn create_project_overlay(s: &ShellState, k: &Kit) -> El {
                         .on_press_tx(|_s: &mut ShellState, tx: &mut rune::Tx| {
                             let options = rune::FileDialogOptions::new();
                             tx.open_folder(options, |s: &mut ShellState, result, _| {
-                                if let Ok(Some(path)) = result {
-                                    let display = path.display().to_string();
-                                    if s.create_project_name.text.trim().is_empty() {
-                                        let name = path
-                                            .file_name()
-                                            .and_then(|part| part.to_str())
-                                            .unwrap_or("Project")
-                                            .to_string();
-                                        s.create_project_name = rune::TextEdit::new(name);
+                                match result {
+                                    Ok(Some(path)) => {
+                                        let display = path.display().to_string();
+                                        if s.create_project_name.text.trim().is_empty() {
+                                            let name = path
+                                                .file_name()
+                                                .and_then(|part| part.to_str())
+                                                .unwrap_or("Project")
+                                                .to_string();
+                                            s.create_project_name = rune::TextEdit::new(name);
+                                        }
+                                        s.create_project_path = rune::TextEdit::new(display);
+                                        s.create_project_error.clear();
                                     }
-                                    s.create_project_path = rune::TextEdit::new(display);
-                                    s.create_project_error.clear();
+                                    Ok(None) => {}
+                                    Err(error) => {
+                                        s.create_project_error = format!(
+                                            "Folder picker unavailable: {error}. Type the path instead."
+                                        );
+                                    }
                                 }
                             });
                         }),
