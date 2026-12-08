@@ -6,7 +6,6 @@
 
 use crate::bridge::trim_terminal_scrollback;
 use crate::composer::display_name;
-use crate::hero_scene::{bayer, blur_luma, build_hero_scene, QuietZone};
 use crate::visuals::{path_links, render_block};
 use crate::{ansi_segments, ansi_segments_cached, parse_iso, truncate_chars, MAX_TERM_COLS};
 use serde_json::json;
@@ -48,61 +47,6 @@ impl Rng {
 // ---------------------------------------------------------------------------
 // Pillar 3: Property tests for every historical bug fixed on branch Rune
 // ---------------------------------------------------------------------------
-
-/// Regression for commit 5f44a84fe (Bayer threshold normalized to 0..255).
-/// Proves periodicity mod 8, bijection onto 64 distinct thresholds, and exact
-/// mean 127.5 across every 8x8 tile.
-#[test]
-fn prop_bayer_periodicity_and_uniform_distribution() {
-    let mut seen = [false; 256];
-    let mut tile_sum: u32 = 0;
-    for r in 0..8 {
-        for c in 0..8 {
-            let v = bayer(c, r);
-            assert!(!seen[v as usize], "duplicate Bayer threshold {v} at ({c},{r})");
-            seen[v as usize] = true;
-            tile_sum += v as u32;
-        }
-    }
-    // 64 distinct values distributed uniformly across 0..=255 -> sum == 64 * 127.5 == 8160
-    assert_eq!(tile_sum, 8160);
-    let mut rng = Rng::new(0x5f44_a84f);
-    for _ in 0..1000 {
-        let c = rng.range(10_000);
-        let r = rng.range(10_000);
-        assert_eq!(bayer(c, r), bayer(c % 8, r % 8));
-    }
-}
-
-/// Regression for commit 44f8b64c0 (Gaussian blur sigma semantics).
-/// Proves: (a) constant field is an exact fixed point for all sigma >= 0,
-/// (b) sigma == 0 is exact identity, (c) output always stays in [0.0, 1.0].
-#[test]
-fn prop_blur_luma_invariants() {
-    let mut rng = Rng::new(0x44f8_b64c);
-    for _ in 0..40 {
-        let w = 1 + rng.range(24);
-        let h = 1 + rng.range(24);
-        let val = (rng.range(1001) as f32) / 1000.0;
-        let sigma = (rng.range(80) as f64) / 10.0;
-        let constant = vec![val; w * h];
-        let out = blur_luma(&constant, w, h, sigma);
-        assert_eq!(out.len(), w * h);
-        for &p in &out {
-            assert!(
-                (p - val).abs() < 1e-4,
-                "constant field drifted: {p} vs {val} (w={w}, h={h}, sigma={sigma})"
-            );
-        }
-        // Random field stays bounded in [0.0, 1.0] and sigma=0 is identity
-        let rand_img: Vec<f32> = (0..w * h).map(|_| (rng.range(1001) as f32) / 1000.0).collect();
-        assert_eq!(blur_luma(&rand_img, w, h, 0.0), rand_img);
-        let blurred = blur_luma(&rand_img, w, h, sigma);
-        for &p in &blurred {
-            assert!(p.is_finite() && (-1e-5..=1.0 + 1e-5).contains(&p));
-        }
-    }
-}
 
 /// Regression for commit 8d3e90f98 (model picker strips `provider/` prefix).
 #[test]
@@ -238,32 +182,6 @@ fn prop_ansi_segments_bounded_and_cache_coherent() {
             let line_chars: usize = line.iter().map(|(seg, _, _)| seg.chars().count()).sum();
             assert!(line_chars <= MAX_TERM_COLS + 1);
         }
-    }
-}
-
-/// Counterexample 3 (FIXED in hero_scene.rs):
-/// Previously degenerate dimensions (0, negative, NaN, Inf) caused divide-by-zero / panics.
-/// Property proof: for all dimensions & quiet zones, `build_hero_scene` returns a valid
-/// RGBA buffer of exact length `width * height * 4`, opaque alpha = 255, and is deterministic.
-#[test]
-fn prop_hero_scene_invariants() {
-    let mut rng = Rng::new(0x00c7_4614);
-    for _ in 0..20 {
-        let w = (rng.range(60) as f64) + 1.0;
-        let h = (rng.range(60) as f64) + 1.0;
-        let zones = [QuietZone {
-            left: rng.range(60) as f64,
-            top: rng.range(60) as f64,
-            right: rng.range(60) as f64,
-            bottom: rng.range(60) as f64,
-        }];
-        let s1 = build_hero_scene(w, h, (0xc7, 0x46, 0x14), &zones);
-        let s2 = build_hero_scene(w, h, (0xc7, 0x46, 0x14), &zones);
-        assert_eq!(s1.width, s2.width);
-        assert_eq!(s1.height, s2.height);
-        assert_eq!(s1.rgba, s2.rgba);
-        assert_eq!(s1.rgba.len(), s1.width as usize * s1.height as usize * 4);
-        assert!(s1.rgba.chunks_exact(4).all(|px| px[3] == 255));
     }
 }
 
@@ -1044,19 +962,79 @@ fn translucent_sidebar_material_and_appearance_toggle() {
     let mut rt_set = rune::Runtime::new(s_set, crate::view, (1200.0, 800.0), rune::Env::new(true, 1.0));
     rt_set.frame(0.0);
     assert!(rt_set.presented("at-translucent-sidebar").is_some());
+    assert!(rt_set.presented("at-ascii-background").is_some());
     assert!(!rt_set.system_materials().is_empty());
 
     let mut s_off = crate::state::ShellState::default();
     s_off.dark_theme = true;
     s_off.tour_step = -1;
     s_off.settings_toggles.insert("translucent-sidebar".into(), false);
+    s_off.settings_toggles.insert("ascii-background".into(), false);
     assert!(!crate::translucent_sidebar_on(&s_off));
     let mut rt_off = rune::Runtime::new(s_off, crate::view, (1200.0, 800.0), rune::Env::new(true, 1.0));
     rt_off.frame(0.0);
+    assert!(rt_off.presented("hero-backdrop-off").is_some());
+    assert!(rt_off.presented("hero-backdrop").is_none());
     assert!(
         rt_off.system_materials().is_empty(),
         "opaque sidebar mode must not register system materials"
     );
+}
+
+#[test]
+fn home_composer_matches_current_upstream_glass_structure() {
+    let mut s = crate::state::ShellState::default();
+    s.dark_theme = true;
+    s.tour_step = -1;
+    s.surface = "chat".into();
+    s.projects.push(crate::state::ProjectRow {
+        id: "p1".into(),
+        name: "synara".into(),
+        root: "/tmp/synara".into(),
+        kind: "project".into(),
+    });
+    let mut rt = rune::Runtime::new(s, crate::view, (1200.0, 800.0), rune::Env::new(true, 1.0));
+    rt.frame(0.0);
+
+    let tray = rt.presented("composer-projchip").expect("workspace tray").0;
+    let surface = rt.presented("composer-surface").expect("composer surface").0;
+    assert!(
+        tray[1] + tray[3] <= surface[1] + 0.5,
+        "workspace controls must float above the input, not inside it: tray={tray:?} surface={surface:?}"
+    );
+    assert!(surface[2] <= crate::composer::CHAT_COLUMN_MAX + 0.5);
+    assert!(rt.presented("composer-outer").is_none(), "current upstream has one composer surface");
+}
+
+#[test]
+fn thread_composer_collapses_to_single_row_and_expands_for_attachments() {
+    let mut s = crate::state::ShellState::default();
+    s.dark_theme = true;
+    s.tour_step = -1;
+    s.surface = "chat".into();
+    s.selected_thread = Some("t1".into());
+    let mut rt = rune::Runtime::new(s, crate::view, (1200.0, 800.0), rune::Env::new(true, 1.0));
+    rt.frame(0.0);
+    let row_surface = rt.presented("composer-surface").expect("single-row composer").0;
+    assert!(row_surface[3] <= 52.0, "empty short draft must use the compact row: {row_surface:?}");
+    assert!(rt.presented("composer-attachments").is_none());
+    assert!(rt.presented("projchip-host").is_none(), "thread composer has no landing project tray");
+
+    let mut expanded = crate::state::ShellState::default();
+    expanded.dark_theme = true;
+    expanded.tour_step = -1;
+    expanded.surface = "chat".into();
+    expanded.selected_thread = Some("t1".into());
+    expanded.attachments.push("paste-proof.png".into());
+    let mut rt = rune::Runtime::new(expanded, crate::view, (1200.0, 800.0), rune::Env::new(true, 1.0));
+    rt.frame(0.0);
+    let block_surface = rt.presented("composer-surface").expect("block composer").0;
+    assert!(block_surface[3] > row_surface[3], "attachments must expand the composer: row={row_surface:?} block={block_surface:?}");
+    assert!(rt.presented("composer-attachments").is_some());
+    let wrap = rt.presented("composer-wrap").expect("composer wrap").0;
+    assert!(wrap[1] + wrap[3] <= 800.5, "expanded composer must stay inside the window: {wrap:?}");
+    let transcript = rt.presented("transcript").expect("transcript").0;
+    assert!(transcript[3] > 120.0, "transcript must keep flexible space above the composer: {transcript:?}");
 }
 
 #[test]

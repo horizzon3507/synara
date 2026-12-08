@@ -13,7 +13,7 @@ mod motion;
 mod picker;
 mod theme;
 mod inbox_slots;
-mod hero_scene;
+mod ascii_wave;
 mod visuals;
 mod commands;
 mod backend;
@@ -130,7 +130,6 @@ mod state {
         pub settings_toggles: std::collections::HashMap<String, bool>,
         pub appearance_density: usize,
         pub appearance_chat_width: usize,
-        pub appearance_bg_style: usize,
         pub attachments: Vec<String>,
         pub create_project_open: bool,
         pub create_project_name: rune::TextEdit,
@@ -460,7 +459,6 @@ mod state {
                 settings_toggles: crate::default_layout_toggles(),
             appearance_density: 1,
             appearance_chat_width: 0,
-            appearance_bg_style: 0,
             attachments: Vec::new(),
             create_project_open: false,
             create_project_name: rune::TextEdit::new(""),
@@ -1196,7 +1194,7 @@ fn spaces_sidebar(s: &ShellState, k: &Kit) -> El {
     let mut panel = col().key("sidebar")
         .w_full()
         .h_full();
-    let sidebar_bg = crate::theme::c(if s.dark_theme { "#151515" } else { "#ffffff" });
+    let sidebar_bg = crate::theme::c(if s.dark_theme { "#0d0d0d" } else { "#fdfdfd" });
     if !translucent_sidebar_on(s) {
         panel = panel.fill(sidebar_bg);
     }
@@ -1562,7 +1560,7 @@ fn sidebar(s: &ShellState, k: &Kit) -> El {
     }
     let sidebar_border = crate::theme::c(if s.dark_theme { "#2a2a2a" } else { "#e0e0e0" });
     let sidebar_icon_muted = crate::theme::c(if s.dark_theme { "#6f6f6f" } else { "#71717a" });
-    let sidebar_bg = crate::theme::c(if s.dark_theme { "#151515" } else { "#ffffff" });
+    let sidebar_bg = crate::theme::c(if s.dark_theme { "#0d0d0d" } else { "#fdfdfd" });
     let mut panel = col().key("sidebar")
         .w(256.0)
         .h_full()
@@ -1589,7 +1587,7 @@ fn sidebar(s: &ShellState, k: &Kit) -> El {
                         .radius(6.0)
                         .items_center()
                         .hover_fill(k.c.layer_01)
-                        .child(text("Synara").font(display_font(17.0).lh(22.0)).color(if s.dark_theme { crate::theme::c("#fcfcfc") } else { k.c.text_base }))
+                        .child(text("Synara").font(display_font(17.0).lh(22.0)).color(if s.dark_theme { crate::theme::c("#f5f5f5") } else { k.c.text_base }))
                         .child(
                             rune::icon(&rune_theme_opencode::icons::CHEVRON_DOWN, 10.0)
                                 .color(sidebar_icon_muted),
@@ -1640,9 +1638,9 @@ fn sidebar(s: &ShellState, k: &Kit) -> El {
                 .gap(8.0)
                 .items_center()
                 .child(
-                    rune::icon(&crate::central_icons::CI_COMPOSE_PENCIL, 15.0).color(if s.dark_theme { crate::theme::c("#fcfcfc") } else { k.c.text_base }),
+                    rune::icon(&crate::central_icons::CI_COMPOSE_PENCIL, 15.0).color(if s.dark_theme { crate::theme::c("#f5f5f5") } else { k.c.text_base }),
                 )
-                .child(text("New thread").font(rune::TextStyle::new(13.5, 400.0).lh(19.0)).color(if s.dark_theme { crate::theme::c("#fcfcfc") } else { k.c.text_base }))
+                .child(text("New thread").font(rune::TextStyle::new(13.5, 400.0).lh(19.0)).color(if s.dark_theme { crate::theme::c("#f5f5f5") } else { k.c.text_base }))
                 .on_press(|_s: &mut ShellState| {
                     crate::commands::send(crate::commands::ShellCommand::NewThread);
                 }),
@@ -1695,8 +1693,8 @@ fn sidebar(s: &ShellState, k: &Kit) -> El {
 }
 
 fn rail(s: &ShellState, k: &Kit) -> El {
-    // upstream far-left narrow icon rail (aligned below 36px top chrome bar, seamless #1d1d1d frame)
-    let chrome_bg = crate::theme::c(if s.dark_theme { "#1d1d1d" } else { "#f7f7f7" });
+    // upstream far-left narrow icon rail: transparent over the root background.
+    let chrome_bg = crate::theme::c(if s.dark_theme { "#0e0e0e" } else { "#fcfcfc" });
     let pill_bg = crate::theme::c(if s.dark_theme { "#232323" } else { "#f0f0f0" });
     let mut strip = col().key("rail")
         .w(50.0)
@@ -1708,21 +1706,21 @@ fn rail(s: &ShellState, k: &Kit) -> El {
     if !translucent_sidebar_on(s) {
         strip = strip.fill(chrome_bg);
     }
-    // upstream rail: home, inbox, design, spaces, tasks, code review, automations, hubs, more;
-    // bottom cluster: help, account.
+    // upstream rail: home, inbox, spaces, tasks, code review, automations, hubs,
+    // then this shell's extra design surface and more; bottom cluster: help, account.
     let top: [&'static rune::Icon; 9] = [
         &rail_icons::RAIL_HOME,
         &rail_icons::RAIL_INBOX,
-        &rail_icons::RAIL_CANVAS,
         &rail_icons::RAIL_SPACES,
         &rail_icons::RAIL_TASKS,
         &rail_icons::RAIL_CODEREVIEW,
         &rail_icons::RAIL_AUTOMATIONS,
         &rail_icons::RAIL_HUBS,
+        &rail_icons::RAIL_CANVAS,
         &rail_icons::RAIL_MORE,
     ];
-    let surfaces = ["chat", "inbox", "design", "spaces", "tasks", "codereview", "automations", "hubs", "more"];
-    let surface_labels = ["Home", "Inbox", "Design", "Spaces", "Tasks", "Code review", "Automations", "Hubs", "More"];
+    let surfaces = ["chat", "inbox", "spaces", "tasks", "codereview", "automations", "hubs", "design", "more"];
+    let surface_labels = ["Home", "Inbox", "Spaces", "Tasks", "Code review", "Automations", "Hubs", "Design", "More"];
     let any_auto_running = s.automations.iter().any(|a| a.status == "running");
     for (i, ic) in top.iter().enumerate() {
         let surface = surfaces.get(i).unwrap_or(&"chat").to_string();
@@ -1904,28 +1902,20 @@ fn hero_pixels(dark: bool) -> &'static rune::Pixels {
     use std::sync::OnceLock;
     static DARK: OnceLock<rune::Pixels> = OnceLock::new();
     static LIGHT: OnceLock<rune::Pixels> = OnceLock::new();
-    // upstream EmptyChatBackdrop "temple" ported exactly: the scene jpeg dithered
-    // per-cell through the upstream pipeline (hero_scene.rs). generated at pane size
-    // (window minus the 50pt rail) with quiet zones behind the hero text, the
-    // sponsor banner and the composer, approximating the upstream DOM-measured rects.
+    // Current upstream `AsciiWaveBackground`: sparse alphanumeric cells in
+    // noise blotches, brightest on diagonal bands and dimmed around the hero.
+    // The browser version animates slowly; the native backing is one settled
+    // deterministic field so empty-state snapshots stay stable.
     let cell = if dark { &DARK } else { &LIGHT };
     cell.get_or_init(|| {
-        let pane_w = 1012.0f64;
-        let pane_h = 776.0f64;
-        // quiet zones (pane-relative logical px): hero text block, banner, composer card.
-        let zones = vec![
-            hero_scene::QuietZone { left: pane_w / 2.0 - 180.0, top: 10.0, right: pane_w / 2.0 + 180.0, bottom: 62.0 },
-            hero_scene::QuietZone { left: pane_w / 2.0 - 368.0, top: 300.0, right: pane_w / 2.0 + 368.0, bottom: 430.0 },
-            hero_scene::QuietZone { left: 76.0, top: 570.0, right: 834.0, bottom: 660.0 },
-        ];
-        let accent = if dark { (0x01, 0x69, 0xcc) } else { (0x2e, 0x79, 0xd0) };
-        let scene = hero_scene::build_hero_scene_themed(pane_w, pane_h, accent, &zones, dark);
+        let ink = if dark { (245, 245, 245) } else { (23, 23, 23) };
+        let scene = ascii_wave::build_ascii_wave(1012.0, 776.0, ink);
         rune::Pixels::from_rgba(scene.width, scene.height, scene.rgba)
     })
 }
 
 fn hero(s: &ShellState, _k: &Kit, win_h: f32) -> El {
-    // upstream empty-state: full-bleed dithered temple backdrop, centered logo
+    // upstream empty-state: full-bleed ambient ASCII field, centered logo
     // glyph + project-aware prompt.
     // upstream: the prompt names the active workspace project — pseudo-projects
     // (kind "chat"/"group" backing threads and bots) never qualify.
@@ -1934,33 +1924,37 @@ fn hero(s: &ShellState, _k: &Kit, win_h: f32) -> El {
         Some(name) if !name.is_empty() => format!("What should we do in {name}?"),
         _ => "What should we work on?".to_string(),
     };
+    let ascii_background = s.settings_toggles.get("ascii-background").copied().unwrap_or(true);
     col().key("hero")
         .grow(1.0)
         .w_full()
-        .child(
+        .child(if ascii_background {
             el().key("hero-backdrop")
                 .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-                .pixels_fit(hero_pixels(s.dark_theme), rune::SurfaceFit::Fill),
-        )
+                .pixels_fit(hero_pixels(s.dark_theme), rune::SurfaceFit::Fill)
+                .into()
+        } else {
+            el().key("hero-backdrop-off").into()
+        })
         .child(
-            // explicit height: match Electron empty-chat centering over the temple backdrop.
+            // explicit height: match Electron empty-chat centering over the ASCII backdrop.
             col().key("hero-inner")
                 .h((win_h - 216.0).max(160.0))
                 .w_full()
                 .center()
                 .child(
                     rune::icon(&crate::logo::SYNARA_LOGO, 40.0)
-                        .color(if s.dark_theme { crate::theme::c("#fcfcfc") } else { crate::theme::c("#171717") }),
+                        .color(if s.dark_theme { crate::theme::c("#f5f5f5") } else { crate::theme::c("#262626") }),
                 )
                 .child(el().key("hero-gap").h(16.0))
                 .child(
                     // upstream h2: text-[30px] font-normal leading-[1.15] tracking tight
                     text(question)
                         .font(rune::TextStyle::new(30.0, 400.0).lh(34.5).tracking(-0.45))
-                        .color(if s.dark_theme { crate::theme::c("#fcfcfc") } else { crate::theme::c("#171717") }),
+                        .color(if s.dark_theme { crate::theme::c("#f5f5f5") } else { crate::theme::c("#262626") }),
                 ),
         )
-        // upstream: the dither is full-bleed — the composer floats over it.
+        // upstream: the ASCII field is full-bleed — the composer floats over it.
         .child(crate::composer::composer_wrap(s, &crate::theme::of(s.dark_theme)))
 }
 
@@ -1968,7 +1962,7 @@ fn tab_bar(s: &ShellState, k: &Kit) -> El {
     // upstream full-width 44px chrome strip: sidebar toggle centered over the 50px rail,
     // 240px drag region + 1px hairline above the chat sidebar, then thread tabs / `+`
     // and right-aligned bottom/right dock toggles.
-    let bar_bg = crate::theme::c(if s.dark_theme { "#141515" } else { "#f9f9fa" });
+    let bar_bg = crate::theme::c(if s.dark_theme { "#0e0e0e" } else { "#fcfcfc" });
     let vibrant = translucent_sidebar_on(s);
     let left_toggle = el().key("sidebar-toggle-slot")
         .w(50.0)
@@ -2414,7 +2408,7 @@ fn parse_iso(ts: &str) -> i64 {
         })
 }
 
-fn transcript(s: &ShellState, k: &Kit, win_h: f32) -> El {
+fn transcript(s: &ShellState, k: &Kit, _win_h: f32) -> El {
     // upstream MessagesTimeline: user rows are right-aligned bubbles
     // (w-max max-w-[28rem] squircle rounded-[1rem] px-3.5 py-2.5), assistant rows are
     // full-width markdown with no role label, in the same 736px chat column as the composer.
@@ -2757,11 +2751,12 @@ fn transcript(s: &ShellState, k: &Kit, win_h: f32) -> El {
                 .color(k.c.text_faint),
         );
     }
-    // explicit viewport height: the flex chain does not propagate bounded
-    // heights reliably in the real window, so the composer gets pushed out.
-    // window minus the 36pt tab strip, the composer wrap (112) and slack.
+    // The transcript is the only flexible region in the chat column. Let the
+    // composer keep its natural height instead of estimating one fixed height;
+    // attachment chips and the block/row layouts change that height upstream.
     col().key("transcript")
-        .h((win_h - 160.0).max(120.0))
+        .grow(1.0)
+        .min_h(0.0)
         .w_full()
         .items_center()
         .scroll(rune::ScrollSpec::stick_bottom())
@@ -6184,6 +6179,7 @@ fn default_layout_toggles() -> std::collections::HashMap<String, bool> {
     let mut m = std::collections::HashMap::new();
     for (k, v) in [
         ("translucent-sidebar", true),
+        ("ascii-background", true),
         ("env-open-default", true),
         ("env-subagents", true), ("env-usage", true),
         ("env-repository", true), ("env-pull-request", true),
@@ -6424,7 +6420,7 @@ fn settings_surface(s: &ShellState, k: &Kit) -> El {
                                 .child(if s.settings_section == "alto" {
                                     settings_alto_body(s, k)
                                 } else {
-                                    settings_body(&s.settings_section, k, &s.providers_failed, &s.models, &s.settings_toggles, s.appearance_density, s.appearance_chat_width, s.appearance_bg_style, s.dark_theme, &s.theme_mode, &s.provider_rows, &s.browser_engine, s.installed_plugins.len())
+                                    settings_body(&s.settings_section, k, &s.providers_failed, &s.models, &s.settings_toggles, s.appearance_density, s.appearance_chat_width, s.dark_theme, &s.theme_mode, &s.provider_rows, &s.browser_engine, s.installed_plugins.len())
                                 }),
                         ),
                 ),
@@ -6700,7 +6696,7 @@ fn connectors_grid(k: &Kit) -> El {
 
 
 
-fn settings_body(section: &str, k: &Kit, s_providers_failed: &[String], s_models: &[crate::state::ModelOption], toggles: &std::collections::HashMap<String, bool>, s_appearance_density: usize, s_appearance_chat_width: usize, s_appearance_bg_style: usize, s_dark_theme: bool, s_theme_mode: &str, s_provider_rows: &[crate::state::ProviderRow], s_browser_engine: &str, s_installed_plugins_len: usize) -> El {
+fn settings_body(section: &str, k: &Kit, s_providers_failed: &[String], s_models: &[crate::state::ModelOption], toggles: &std::collections::HashMap<String, bool>, s_appearance_density: usize, s_appearance_chat_width: usize, s_dark_theme: bool, s_theme_mode: &str, s_provider_rows: &[crate::state::ProviderRow], s_browser_engine: &str, s_installed_plugins_len: usize) -> El {
     // per-section content: rows rendered in upstream's label-left/control-right shape.
     match section {
         "appearance" => {
@@ -6740,7 +6736,6 @@ fn settings_body(section: &str, k: &Kit, s_providers_failed: &[String], s_models
                                 match g.as_str() {
                                     "density" => s.appearance_density = i,
                                     "chatwidth" => s.appearance_chat_width = i,
-                                    "bgstyle" => s.appearance_bg_style = i,
                                     _ => {}
                                 }
                             }),
@@ -6927,7 +6922,7 @@ fn settings_body(section: &str, k: &Kit, s_providers_failed: &[String], s_models
                 .child(subhead("Appearance effects"))
                 .child(card("sb-ae-card", vec![
                     tog("translucent-sidebar", "Translucent sidebar", "Blend the sidebar with the desktop wallpaper using native system vibrancy."),
-                    seg("sb-bgstyle", "Empty chat background", "Pick what renders behind an empty thread: the temple artwork, a soft gradient, or nothing.", &["Temple", "Gradient", "Off"], s_appearance_bg_style, "bgstyle"),
+                    tog("ascii-background", "ASCII background", "Show the ambient ASCII wave behind an empty chat."),
                     tog("bg-intensity-on", "Backdrop intensity", "How strongly the empty-chat backdrop artwork shows through."),
                     tog("trail-sound", "Message trail sound", "Make the message marks on the left of long threads play a soft tick as they pass."),
                 ]))
@@ -10030,19 +10025,24 @@ fn automation_delete_overlay(s: &ShellState, k: &Kit) -> El {
 }
 
 fn view(s: &ShellState, cx: &mut Cx<ShellState>) -> El {
-    // TODO: light theme — upstream supports it, the port is dark-only for now.
-    // Forcing dark keeps the custom composer/sidebar palette coherent with the kit.
     let win_h = cx.window_size().1;
     let mut k = rune_theme_opencode::kit(s.dark_theme).clone();
     if s.dark_theme {
-        // Align kit tokens to exact Electron Emanuele-web04/synara dark RGBs
-        // (#111111 inner canvas, #141414 elevated card, #1d1d1d chrome/pill, #ffffff12 border).
-        k.c.bg_base = crate::theme::c("#111111");
-        k.c.layer_01 = crate::theme::c("#141414");
-        k.c.layer_02 = crate::theme::c("#1d1d1d");
-        k.c.border_base = crate::theme::c("#ffffff12");
-        k.c.text_muted = crate::theme::c("#8a8a8a");
+        // Current upstream dark tokens: #0e background, card mixed 1% toward
+        // white, 4% white borders, neutral-500 muted ink.
+        k.c.bg_base = crate::theme::c("#0e0e0e");
+        k.c.layer_01 = crate::theme::c("#0f0f0f");
+        k.c.layer_02 = crate::theme::c("#ffffff0a");
+        k.c.border_base = crate::theme::c("#ffffff0a");
+        k.c.text_muted = crate::theme::c("#7f7f7f");
         k.c.text_faint = crate::theme::c("#5e5e5e");
+    } else {
+        k.c.bg_base = crate::theme::c("#fcfcfc");
+        k.c.layer_01 = crate::theme::c("#ffffff");
+        k.c.layer_02 = crate::theme::c("#0000000a");
+        k.c.border_base = crate::theme::c("#0000000d");
+        k.c.text_muted = crate::theme::c("#686868");
+        k.c.text_faint = crate::theme::c("#8f8f8f");
     }
     let overlay = picker::picker_overlay(s, &crate::theme::of(s.dark_theme), &k);
     let slash = composer::slash_overlay(s, &crate::theme::of(s.dark_theme), &k);
@@ -11018,13 +11018,11 @@ fn dock_empty(kind: &str, title: &str, body: &str, k: &Kit) -> El {
 
 fn app_shell(s: &ShellState, k: &Kit, win_h: f32) -> El {
     let chat_surface = s.surface == "chat";
-    // upstream chrome layering (measured on the Electron reference): window
-    // chrome #1d1d1d holds the rail and the full-width tab strip; below it the
-    // sidebar is #151515 and every content surface lives inside a rounded-top
-    // card #111111 with a 1px #262626 border, flush with the window bottom.
-    let chrome = crate::theme::c(if s.dark_theme { "#1d1d1d" } else { "#f7f7f7" });
-    let card_fill = crate::theme::c(if s.dark_theme { "#111111" } else { "#ffffff" });
-    let card_border = crate::theme::c(if s.dark_theme { "#262626" } else { "#e0e0e0" });
+    // Current upstream shell layering: one root background with a translucent
+    // sidebar coat and square route surfaces separated by hairline seams.
+    let chrome = crate::theme::c(if s.dark_theme { "#0e0e0e" } else { "#fcfcfc" });
+    let card_fill = crate::theme::c(if s.dark_theme { "#0e0e0e" } else { "#fcfcfc" });
+    let card_border = crate::theme::c(if s.dark_theme { "#ffffff0a" } else { "#0000000d" });
     let surface_content: El = if !chat_surface {
         match s.surface.as_str() {
             "inbox" => inbox_surface(s, &k),
@@ -11104,7 +11102,6 @@ fn app_shell(s: &ShellState, k: &Kit, win_h: f32) -> El {
                                         } else {
                                             card_fill
                                         })
-                                        .corners([10.0, 10.0, 0.0, 0.0])
                                         .border_sides([1.0, 1.0, 1.0, 0.0], card_border)
                                         .child(
                                             motion::chat_pane_enter(
@@ -11288,6 +11285,15 @@ fn main() {
         };
         save("thread-dark", thread_fixture(true));
         save("thread-light", thread_fixture(false));
+        for dark in [true, false] {
+            let mut s_row = base(dark);
+            s_row.selected_thread = Some("t1".into());
+            s_row.messages = vec![
+                state::MessageRow { role: "user".into(), body: "Ship the front parity pass.".into(), created_at: "2026-12-07T21:55:00Z".into(), attachments: Vec::new() },
+                state::MessageRow { role: "assistant".into(), body: "Done.".into(), created_at: "2026-12-07T21:56:00Z".into(), attachments: Vec::new() },
+            ];
+            save(if dark { "thread-row-dark" } else { "thread-row-light" }, s_row);
+        }
         let mut s_project_dark = base(true);
         s_project_dark.create_project_open = true;
         s_project_dark.create_project_name = rune::TextEdit::new("synara-rune");
