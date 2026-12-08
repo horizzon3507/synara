@@ -16,7 +16,9 @@ pub(crate) enum WindowTranslucency {
 pub(crate) fn parse_hyprland_blur_enabled(output: &str) -> Option<bool> {
     let value: serde_json::Value = serde_json::from_str(output).ok()?;
     if let Some(enabled) = value.get("option").and_then(|v| v.as_str()) {
-        return parse_boolish(enabled);
+        if let Some(parsed) = parse_boolish(enabled) {
+            return Some(parsed);
+        }
     }
     if let Some(enabled) = value.get("int").and_then(|v| v.as_i64()) {
         return Some(enabled != 0);
@@ -391,6 +393,12 @@ mod tests {
     #[test]
     fn parses_hyprland_blur_answer_shapes() {
         assert_eq!(parse_hyprland_blur_enabled(r#"{"option":"1"}"#), Some(true));
+        assert_eq!(
+            parse_hyprland_blur_enabled(
+                r#"{"option":"decoration:blur:enabled","int":1,"float":1.0,"str":"1","set":true}"#
+            ),
+            Some(true)
+        );
         assert_eq!(parse_hyprland_blur_enabled(r#"{"int":0}"#), Some(false));
         assert_eq!(
             parse_hyprland_blur_enabled(r#"{"enabled":true}"#),
