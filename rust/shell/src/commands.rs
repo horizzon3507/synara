@@ -1282,6 +1282,17 @@ fn upload_composer_attachments(
     Ok(uploaded)
 }
 
+pub(crate) fn push_send_failure_feedback(s: &mut ShellState, status: &str) {
+    s.status = status.to_string();
+    let id = s.toasts.iter().map(|toast| toast.id).max().unwrap_or(0) + 1;
+    s.toasts.push(crate::state::ToastRow {
+        id,
+        title: "Message not sent".into(),
+        body: status.to_string(),
+        provider_actions: false,
+    });
+}
+
 fn restore_composer_draft(handle: &AppHandle<ShellState>, text: &str, attachment_names: &[String], status: String) {
     let restore = attachment_names.to_vec();
     let draft = text.to_string();
@@ -1295,7 +1306,7 @@ fn restore_composer_draft(handle: &AppHandle<ShellState>, text: &str, attachment
         if restored != s.prompt.text {
             s.prompt = rune::TextEdit::new(restored);
         }
-        s.status = status.clone();
+        push_send_failure_feedback(s, &status);
     });
 }
 

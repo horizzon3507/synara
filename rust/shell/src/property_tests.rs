@@ -897,6 +897,18 @@ fn selected_thread_stays_on_thread_surface_while_loading() {
 }
 
 #[test]
+fn send_failure_feedback_creates_visible_toast() {
+    let mut s = crate::state::ShellState::default();
+
+    crate::commands::push_send_failure_feedback(&mut s, "send failed: no project");
+
+    assert_eq!(s.status, "send failed: no project");
+    assert_eq!(s.toasts.len(), 1);
+    assert_eq!(s.toasts[0].title, "Message not sent");
+    assert_eq!(s.toasts[0].body, "send failed: no project");
+}
+
+#[test]
 fn deleting_selected_thread_closes_transcript_immediately() {
     let mut s = crate::state::ShellState::default();
     s.selected_thread = Some("thread-delete-me".into());
