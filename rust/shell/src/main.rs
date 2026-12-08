@@ -3286,6 +3286,7 @@ fn inbox_surface(s: &ShellState, k: &Kit) -> El {
                                             .key("inbox-task-input")
                                             .grow(1.0)
                                             .placeholder("Add a task for today, or press Tab to hand it to an agent", k.c.text_faint)
+                                            .color(k.c.text_base)
                                             .on_edit(|s: &mut ShellState| &mut s.inbox_input)
                                             .on_submit(|s: &mut ShellState, _tx| {
                                                 let t = s.inbox_input.text.clone();
@@ -3736,6 +3737,7 @@ fn todo_rows(s: &ShellState, k: &Kit) -> El {
                     .key("task-input")
                     .grow(1.0)
                     .placeholder("Add a task, or press Tab to hand it to an agent", k.c.text_faint)
+                    .color(k.c.text_base)
                     .on_edit(|s: &mut ShellState| &mut s.task_input)
                     .on_submit(|s: &mut ShellState, _tx| {
                         let t = s.task_input.text.clone();
@@ -3916,6 +3918,7 @@ fn codereview_surface(s: &ShellState, k: &Kit) -> El {
                                     .key("cr-search-input")
                                     .grow(1.0)
                                     .placeholder("Search or paste a PR link", k.c.text_faint)
+                                    .color(k.c.text_base)
                                     .on_edit(|s: &mut ShellState| &mut s.cr_search_input)
                                     .into(),
                             ),
@@ -4410,6 +4413,7 @@ fn codereview_surface(s: &ShellState, k: &Kit) -> El {
                                                     .key("cr-comment-input")
                                                     .grow(1.0)
                                                     .placeholder("Add a comment", k.c.text_muted)
+                                                    .color(k.c.text_base)
                                                     .on_edit(|s: &mut ShellState| &mut s.review_comment_input)
                                                     .on_submit(|s: &mut ShellState, _tx| {
                                                         let body = s.review_comment_input.text.clone();
@@ -10175,7 +10179,7 @@ fn dock_terminal(output: &str, k: &Kit, s: &ShellState) -> El {
             view = view.child(
                 text(joined)
                     .font(type_::MONO_CAPTION)
-                    .color(k.c.text_base)
+                    .color(crate::theme::c("#f5f5f5"))
                     .spans(spans)
                     .key(format!("term-line-{i}")),
             );
@@ -10195,7 +10199,8 @@ fn dock_terminal(output: &str, k: &Kit, s: &ShellState) -> El {
                         .key("terminal-input")
                         .grow(1.0)
                         .label("Terminal input")
-                        .placeholder("type a command and press enter".to_string(), k.c.text_faint)
+                        .placeholder("type a command and press enter".to_string(), crate::theme::c("#8a8a8a"))
+                        .color(crate::theme::c("#f5f5f5"))
                         .on_edit(|s: &mut ShellState| &mut s.terminal_input)
                         .on_submit(|s: &mut ShellState, _tx| {
                             let cmdline = s.terminal_input.text.clone();
@@ -10996,6 +11001,12 @@ fn main() {
         };
         save("home-dark", base(true));
         save("home-light", base(false));
+        let mut s_typed_light = base(false);
+        s_typed_light.prompt = rune::TextEdit::new("abc typed in light mode");
+        save("composer-typed-light", s_typed_light);
+        let mut s_typed_dark = base(true);
+        s_typed_dark.prompt = rune::TextEdit::new("abc typed in dark mode");
+        save("composer-typed-dark", s_typed_dark);
         let mut s_thread = base(true);
         s_thread.selected_thread = Some("t1".into());
         s_thread.messages = vec![

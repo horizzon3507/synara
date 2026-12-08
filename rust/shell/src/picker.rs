@@ -395,6 +395,7 @@ pub fn picker_panel(s: &ShellState, t: &Synara, k: &Kit) -> El {
                             .key("picker-search-input")
                             .label("Search models")
                             .w_full()
+                            .color(t.foreground)
                             .on_edit(|s: &mut ShellState| &mut s.picker_search)
                             .placeholder("Search models…", t.muted_foreground),
                     ),

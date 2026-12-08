@@ -732,6 +732,25 @@ fn rich_composer_mentions_browser_dock_and_provider_quota() {
 }
 
 #[test]
+fn composer_typed_text_uses_theme_ink_in_light_mode() {
+    let mut s = crate::state::ShellState::default();
+    s.dark_theme = false;
+    s.tour_step = -1;
+    s.surface = "chat".into();
+    s.prompt = rune::TextEdit::new("abc");
+    let mut rt = rune::Runtime::new(s, crate::view, (1200.0, 800.0), rune::Env::new(false, 1.0));
+    rt.frame(0.0);
+    let pixels = rt
+        .capture_subtree_pixels("prompt")
+        .expect("composer input must render");
+    let has_dark_ink = pixels
+        .rgba()
+        .chunks_exact(4)
+        .any(|px| px[3] > 100 && px[0] < 80 && px[1] < 80 && px[2] < 80);
+    assert!(has_dark_ink, "typed composer text must use dark ink in light mode");
+}
+
+#[test]
 fn composer_image_paste_attaches_png() {
     static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _guard = ENV_LOCK.lock().expect("env lock");

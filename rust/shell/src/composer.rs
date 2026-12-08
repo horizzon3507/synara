@@ -374,6 +374,7 @@ fn input_editor(s: &ShellState, t: &Synara, placeholder: &str, min_lines: usize,
         .label("Message composer")
         .w_full()
         .placeholder(placeholder, placeholder_color)
+        .color(t.foreground)
         .on_edit(|s: &mut ShellState| &mut s.prompt)
         .on_input_paste(|s: &mut ShellState, content, _tx| {
             attach_clipboard_image(s, content);
