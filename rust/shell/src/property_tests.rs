@@ -868,6 +868,71 @@ fn thread_detail_preserves_image_only_message_attachments() {
 }
 
 #[test]
+fn pill_composer_presents_attachment_chips() {
+    let mut s = crate::state::ShellState::default();
+    s.dark_theme = true;
+    s.tour_step = -1;
+    s.surface = "chat".into();
+    s.selected_thread = Some("thread-with-attachment".into());
+    s.attachments = vec!["/tmp/paste-proof.png".into()];
+
+    let mut rt = rune::Runtime::new(s, crate::view, (1200.0, 800.0), rune::Env::new(true, 1.0));
+    rt.frame(0.0);
+    assert!(rt.presented("composer-attach-0").is_some());
+}
+
+#[test]
+fn create_project_dialog_presents_inputs_and_actions() {
+    let mut s = crate::state::ShellState::default();
+    s.dark_theme = true;
+    s.tour_step = -1;
+    s.create_project_open = true;
+
+    let mut rt = rune::Runtime::new(s, crate::view, (1200.0, 800.0), rune::Env::new(true, 1.0));
+    rt.frame(0.0);
+    assert!(rt.presented("create-project-card").is_some());
+    assert!(rt.presented("create-project-name-input").is_some());
+    assert!(rt.presented("create-project-path-input").is_some());
+    assert!(rt.presented("create-project-browse").is_some());
+    assert!(rt.presented("create-project-submit").is_some());
+}
+
+#[test]
+fn snapshot_filters_deleted_threads_and_closes_selected_deleted_thread() {
+    let mut s = crate::state::ShellState::default();
+    s.selected_thread = Some("deleted".into());
+    s.threads = vec![crate::state::ThreadRow {
+        id: "deleted".into(),
+        title: "Deleted".into(),
+        project_id: "p1".into(),
+        preview: String::new(),
+        needs_you: false,
+        needs_reason: String::new(),
+        turn_status: "completed".into(),
+        time_display: "1m".into(),
+        provider: "claude".into(),
+        pinned: false,
+        has_worktree: false,
+        has_fork: false,
+        has_handoff: false,
+        has_pr: false,
+    }];
+    crate::state::apply_snapshot(
+        &mut s,
+        &serde_json::json!({
+            "threads": [
+                {"id": "active", "title": "Active", "deletedAt": null},
+                {"id": "deleted", "title": "Deleted", "deletedAt": "2026-12-08T00:00:00Z"}
+            ]
+        }),
+    );
+    assert_eq!(s.threads.len(), 1);
+    assert_eq!(s.threads[0].id, "active");
+    assert_eq!(s.selected_thread, None);
+    assert!(s.messages.is_empty());
+}
+
+#[test]
 fn transcript_tail_window_bounds_2000_messages() {
     let mut s = crate::state::ShellState::default();
     s.dark_theme = true;

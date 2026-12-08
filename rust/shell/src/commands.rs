@@ -43,6 +43,7 @@ pub enum ShellCommand {
     PinThread(String, bool),
     DeleteThread(String),
     RenameThread(String, String),
+    CreateProject(String, String),
     FetchBillingStatus,
     BillingCheckout(String),
     BillingPortal,
@@ -814,6 +815,7 @@ pub fn start_executor(handle: AppHandle<ShellState>) {
                     });
                     let _ = client.call_result("orchestration.dispatchCommand", cmd);
                 }
+                ShellCommand::CreateProject(name, path) => create_project(&client, &handle, name, path),
                 ShellCommand::DeleteThread(tid) => {
                     let cmd = json!({
                         "type": "thread.delete",
@@ -935,6 +937,55 @@ pub fn start_executor(handle: AppHandle<ShellState>) {
     });
 }
 
+
+fn create_project(client: &Arc<Client>, handle: &AppHandle<ShellState>, name: String, path: String) {
+    let path = path.trim().to_string();
+    let name = name.trim().to_string();
+    if path.is_empty() {
+        handle.update(|s, _tx| {
+            s.status = "project create failed: choose a folder".into();
+        });
+        return;
+    }
+    if !std::path::Path::new(&path).is_dir() {
+        handle.update(|s, _tx| {
+            s.status = "project create failed: folder does not exist".into();
+        });
+        return;
+    }
+    let title = if name.is_empty() {
+        std::path::Path::new(&path)
+            .file_name()
+            .and_then(|part| part.to_str())
+            .unwrap_or("Project")
+            .to_string()
+    } else {
+        name
+    };
+    let cmd = json!({
+        "type": "project.create",
+        "commandId": uuid(),
+        "projectId": uuid(),
+        "kind": "project",
+        "title": title,
+        "workspaceRoot": path,
+        "defaultModelSelection": Value::Null,
+        "isPinned": false,
+        "createdAt": now_iso(),
+    });
+    let result = client.call_result("orchestration.dispatchCommand", cmd);
+    handle.update(move |s, _tx| match result {
+        Ok(Some(_)) => {
+            s.status = "project added".into();
+        }
+        Ok(None) => {
+            s.status = "project create failed: empty reply".into();
+        }
+        Err(error) => {
+            s.status = format!("project create failed: {error}");
+        }
+    });
+}
 
 /// Fetch any visual spec the transcript has not loaded yet. Cheap: visuals are
 /// content-addressed, so each id is fetched once and cached in state.
@@ -1231,6 +1282,23 @@ fn upload_composer_attachments(
     Ok(uploaded)
 }
 
+fn restore_composer_draft(handle: &AppHandle<ShellState>, text: &str, attachment_names: &[String], status: String) {
+    let restore = attachment_names.to_vec();
+    let draft = text.to_string();
+    handle.update(move |s, _tx| {
+        for name in restore {
+            if !s.attachments.contains(&name) {
+                s.attachments.push(name);
+            }
+        }
+        let restored = restored_failed_draft(&s.prompt.text, &draft);
+        if restored != s.prompt.text {
+            s.prompt = rune::TextEdit::new(restored);
+        }
+        s.status = status.clone();
+    });
+}
+
 fn send_message(
     client: &Arc<Client>,
     handle: &AppHandle<ShellState>,
@@ -1241,27 +1309,17 @@ fn send_message(
     let tid = match tid {
         Some(t) => t,
         None => match create_thread(client, handle, &text) {
-            Some(t) => t,
-            None => return,
+            Ok(t) => t,
+            Err(error) => {
+                restore_composer_draft(handle, &text, &attachment_names, format!("send failed: {error}"));
+                return;
+            }
         },
     };
     let attachments = match upload_composer_attachments(client, &tid, &attachment_names) {
         Ok(attachments) => attachments,
         Err(error) => {
-            let restore = attachment_names.clone();
-            let draft = text.clone();
-            handle.update(move |s, _tx| {
-                for name in restore {
-                    if !s.attachments.contains(&name) {
-                        s.attachments.push(name);
-                    }
-                }
-                let restored = restored_failed_draft(&s.prompt.text, &draft);
-                if restored != s.prompt.text {
-                    s.prompt = rune::TextEdit::new(restored);
-                }
-                s.status = error.clone();
-            });
+            restore_composer_draft(handle, &text, &attachment_names, error);
             return;
         }
     };
@@ -1335,16 +1393,13 @@ fn dump_detail_once(detail: &Value) {
 
 /// Upstream behavior: sending with no open thread auto-creates a thread in the
 /// first project, selects it, then starts the turn.
-fn create_thread(client: &Arc<Client>, handle: &AppHandle<ShellState>, text: &str) -> Option<String> {
+fn create_thread(client: &Arc<Client>, handle: &AppHandle<ShellState>, text: &str) -> Result<String, String> {
     let (tx, rx) = channel();
     handle.update(move |s, _tx| {
         let _ = tx.send(s.projects.first().map(|p| p.id.clone()));
     });
     let Some(pid) = rx.recv().ok().flatten() else {
-        handle.update(|s, _tx| {
-            s.status = "send failed: no project".into();
-        });
-        return None;
+        return Err("no project".into());
     };
     let tid = uuid();
     let title: String = text.chars().take(40).collect();
@@ -1374,7 +1429,7 @@ fn create_thread(client: &Arc<Client>, handle: &AppHandle<ShellState>, text: &st
             });
             // pick up live streaming for the new thread
             crate::commands::send(ShellCommand::OpenThread(tid.clone()));
-            Some(tid)
+            Ok(tid)
         }
         other => {
             let err = match other {
@@ -1382,10 +1437,7 @@ fn create_thread(client: &Arc<Client>, handle: &AppHandle<ShellState>, text: &st
                 Err(e) => e,
                 _ => unreachable!(),
             };
-            handle.update(move |s, _tx| {
-                s.status = format!("thread create failed: {err}");
-            });
-            None
+            Err(format!("thread create failed: {err}"))
         }
     }
 }

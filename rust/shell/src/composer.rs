@@ -410,6 +410,45 @@ fn input_editor(s: &ShellState, t: &Synara, placeholder: &str, min_lines: usize,
     rune::auto_grow(field, min_lines, max_lines).grow(1.0)
 }
 
+fn attachment_chips(s: &ShellState, t: &Synara) -> Option<El> {
+    if s.attachments.is_empty() {
+        return None;
+    }
+    let mut chips = row().key("composer-attachments").px(12.0).pb(2.0).gap(6.0).items_center();
+    for (i, name) in s.attachments.iter().enumerate() {
+        let nm = name.clone();
+        let display = attachment_display_name(name);
+        chips = chips.child(
+            crate::motion::chip_motion(
+                crate::motion::interactive_button(
+                    row().key(format!("composer-attach-{i}"))
+                        .px(8.0)
+                        .py(3.0)
+                        .gap(5.0)
+                        .items_center()
+                        .radius(9999.0)
+                        .border(1.0, t.border)
+                        .fill(t.chip_fill)
+                        .child(rune::icon(&rune_theme_opencode::icons::FILE_DOCUMENT, 10.0).color(t.muted_foreground))
+                        .child(text(display).font(type_::LABEL).color(t.foreground))
+                        .child(
+                            text("\u{00d7}".to_string())
+                                .font(type_::LABEL)
+                                .color(t.muted_foreground),
+                        ),
+                    t.button_secondary_hover,
+                ),
+            )
+            .on_press(move |s: &mut ShellState| {
+                if let Some(pos) = s.attachments.iter().position(|a| a == &nm) {
+                    s.attachments.remove(pos);
+                }
+            }),
+        );
+    }
+    Some(chips.into())
+}
+
 fn pill_composer(s: &ShellState, t: &Synara) -> El {
     // upstream in-thread composer: ONE card contains both the input pill row and
     // the strip below (runtime mode accent left, model chip right).
@@ -460,6 +499,7 @@ fn pill_composer(s: &ShellState, t: &Synara) -> El {
     // upstream: the pill and the strip both live inside one outer surface card
     // (near-white fill, hairline border, large radius); the pill itself is a
     // lighter inset.
+    let attach_row: El = attachment_chips(s, t).unwrap_or_else(|| el().key("composer-attachments-none").into());
     col().key("composer-column")
         .w_full()
         .child(mentions_popover(s, t))
@@ -471,6 +511,7 @@ fn pill_composer(s: &ShellState, t: &Synara) -> El {
                 .radius(22.0)
                 .px(6.0)
                 .py(6.0)
+                .child(attach_row)
                 .child(row().key("pill-row").child(pill))
                 .child(strip),
         )
@@ -480,41 +521,7 @@ fn block_composer(s: &ShellState, t: &Synara) -> El {
     // upstream home/empty-state composer: three rows inside the card —
     // project/branch + workspace row, editor row with change-model hint,
     // footer row with + / full-access / model chip / send.
-    let mut chips = row().key("composer-attachments").px(12.0).pb(2.0).gap(6.0).items_center();
-    let mut has_chips = false;
-    for (i, name) in s.attachments.iter().enumerate() {
-        has_chips = true;
-        let nm = name.clone();
-        let display = attachment_display_name(name);
-        chips = chips.child(
-            crate::motion::chip_motion(
-                crate::motion::interactive_button(
-                    row().key(format!("composer-attach-{i}"))
-                        .px(8.0)
-                        .py(3.0)
-                        .gap(5.0)
-                        .items_center()
-                        .radius(9999.0)
-                        .border(1.0, t.border)
-                        .fill(t.chip_fill)
-                        .child(rune::icon(&rune_theme_opencode::icons::FILE_DOCUMENT, 10.0).color(t.muted_foreground))
-                        .child(text(display).font(type_::LABEL).color(t.foreground))
-                        .child(
-                            text("\u{00d7}".to_string())
-                                .font(type_::LABEL)
-                                .color(t.muted_foreground),
-                        ),
-                    t.button_secondary_hover,
-                ),
-            )
-            .on_press(move |s: &mut ShellState| {
-                if let Some(pos) = s.attachments.iter().position(|a| a == &nm) {
-                    s.attachments.remove(pos);
-                }
-            }),
-        );
-    }
-    let attach_row: El = if has_chips { chips.into() } else { el().key("composer-attachments-none").into() };
+    let attach_row: El = attachment_chips(s, t).unwrap_or_else(|| el().key("composer-attachments-none").into());
 
     // upstream: the editor row is only the input; "Change model" is the chip's
     // accessibility label, never visible text.

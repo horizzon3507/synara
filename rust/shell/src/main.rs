@@ -132,6 +132,10 @@ mod state {
         pub appearance_chat_width: usize,
         pub appearance_bg_style: usize,
         pub attachments: Vec<String>,
+        pub create_project_open: bool,
+        pub create_project_name: rune::TextEdit,
+        pub create_project_path: rune::TextEdit,
+        pub create_project_error: String,
         pub todos: Vec<(String, String, bool)>,
         pub automations: Vec<AutomationRow>,
         pub review_items: Vec<ReviewRow>,
@@ -458,6 +462,10 @@ mod state {
             appearance_chat_width: 0,
             appearance_bg_style: 0,
             attachments: Vec::new(),
+            create_project_open: false,
+            create_project_name: rune::TextEdit::new(""),
+            create_project_path: rune::TextEdit::new(""),
+            create_project_error: String::new(),
             todos: Vec::new(),
             automations: Vec::new(),
             review_items: Vec::new(),
@@ -888,6 +896,7 @@ mod state {
             .and_then(Value::as_array)
             .map(|rows| {
                 rows.iter()
+                    .filter(|r| r.get("deletedAt").map(Value::is_null).unwrap_or(true))
                     .filter_map(|r| {
                         Some(ProjectRow {
                             id: r.get("id")?.as_str()?.to_string(),
@@ -930,11 +939,17 @@ mod state {
                     .collect()
             })
             .unwrap_or_default();
+        let selected_before = s.selected_thread.clone();
+        let selected_was_listed = selected_before
+            .as_deref()
+            .map(|tid| s.threads.iter().any(|t| t.id == tid))
+            .unwrap_or(false);
         s.threads = snap
             .get("threads")
             .and_then(Value::as_array)
             .map(|rows| {
                 rows.iter()
+                    .filter(|r| r.get("deletedAt").map(Value::is_null).unwrap_or(true))
                     .filter_map(|r| {
                         Some(ThreadRow {
                             id: r.get("id")?.as_str()?.to_string(),
@@ -993,6 +1008,17 @@ mod state {
                     .collect()
             })
             .unwrap_or_default();
+        if selected_was_listed
+            && selected_before
+                .as_deref()
+                .map(|tid| !s.threads.iter().any(|t| t.id == tid))
+                .unwrap_or(false)
+        {
+            s.selected_thread = None;
+            s.messages.clear();
+            s.transcript_visible_limit = 80;
+            s.status = "thread deleted".into();
+        }
     }
 }
 
@@ -1266,9 +1292,8 @@ fn sidebar(s: &ShellState, k: &Kit) -> El {
                             .color(k.c.text_faint),
                     )
                     .on_press(|s: &mut ShellState| {
-                        s.surface = "chat".into();
-                        s.selected_thread = None;
-                        s.settings_section = "worktrees".into();
+                        s.create_project_open = true;
+                        s.create_project_error.clear();
                     }),
             ),
     );
@@ -8692,6 +8717,151 @@ fn extras_menu_overlay(s: &ShellState, k: &Kit) -> El {
     )
 }
 
+fn submit_create_project(s: &mut ShellState) {
+    let name = s.create_project_name.text.trim().to_string();
+    let path = s.create_project_path.text.trim().to_string();
+    if path.is_empty() {
+        s.create_project_error = "Choose or type a project folder.".into();
+        return;
+    }
+    if !std::path::Path::new(&path).is_dir() {
+        if let Err(error) = std::fs::create_dir_all(&path) {
+            s.create_project_error = format!("Could not create folder: {error}");
+            return;
+        }
+    }
+    crate::commands::send(crate::commands::ShellCommand::CreateProject(name, path));
+    s.create_project_open = false;
+    s.create_project_error.clear();
+}
+
+fn create_project_overlay(s: &ShellState, k: &Kit) -> El {
+    if !s.create_project_open {
+        return el().key("create-project-none").w(0.0).h(0.0).into();
+    }
+    let input_row = |key: &'static str, value: &rune::TextEdit, placeholder: &'static str, autofocus: bool, wide: bool| {
+        let input = rune::text_input(value, rune::TextStyle::new(13.0, 400.0))
+            .key(key)
+            .grow(1.0)
+            .color(k.c.text_base)
+            .caret(k.c.text_base, k.c.text_accent.alpha(0.3))
+            .placeholder(placeholder, k.c.text_muted)
+            .on_edit(move |s: &mut ShellState| {
+                if key == "create-project-name-input" {
+                    &mut s.create_project_name
+                } else {
+                    &mut s.create_project_path
+                }
+            })
+            .on_submit(|s: &mut ShellState, _tx| submit_create_project(s));
+        let container = row().key(format!("{key}-row"))
+            .px(8.0)
+            .py(6.0)
+            .radius(7.0)
+            .border(1.0, k.c.border_base);
+        let container = if wide { container.w_full() } else { container.grow(1.0).min_w(0.0) };
+        container.child(if autofocus { input.autofocus() } else { input })
+    };
+    let card = motion::dialog_pop_motion(
+        col().key("create-project-card")
+            .w(440.0)
+            .radius(12.0)
+            .fill(k.c.layer_01)
+            .border(1.0, k.c.border_base)
+            .px(16.0)
+            .py(16.0)
+            .gap(10.0),
+    )
+        .child(text("Create project".to_string()).font(type_::TITLE).color(k.c.text_base))
+        .child(text("Import a local folder as a Synara project.".to_string()).font(type_::LABEL).color(k.c.text_muted))
+        .child(input_row("create-project-name-input", &s.create_project_name, "Project name", true, true))
+        .child(
+            row().key("create-project-path-row")
+                .w_full()
+                .gap(6.0)
+                .items_center()
+                .child(input_row("create-project-path-input", &s.create_project_path, "/path/to/project", false, false))
+                .child(
+                    el().key("create-project-browse")
+                        .role("button")
+                        .label("Browse for project folder")
+                        .px(10.0)
+                        .py(6.0)
+                        .radius(7.0)
+                        .border(1.0, k.c.border_base)
+                        .child(text("Browse".to_string()).font(type_::LABEL).color(k.c.text_base))
+                        .on_press_tx(|_s: &mut ShellState, tx: &mut rune::Tx| {
+                            let options = rune::FileDialogOptions::new();
+                            tx.open_folder(options, |s: &mut ShellState, result, _| {
+                                if let Ok(Some(path)) = result {
+                                    let display = path.display().to_string();
+                                    if s.create_project_name.text.trim().is_empty() {
+                                        let name = path
+                                            .file_name()
+                                            .and_then(|part| part.to_str())
+                                            .unwrap_or("Project")
+                                            .to_string();
+                                        s.create_project_name = rune::TextEdit::new(name);
+                                    }
+                                    s.create_project_path = rune::TextEdit::new(display);
+                                    s.create_project_error.clear();
+                                }
+                            });
+                        }),
+                ),
+        )
+        .child(if s.create_project_error.is_empty() {
+            el().key("create-project-error-none").h(0.0).into()
+        } else {
+            text(s.create_project_error.clone()).font(type_::LABEL).color(crate::theme::c("#dc5046")).into()
+        })
+        .child(
+            row().key("create-project-buttons")
+                .w_full()
+                .gap(8.0)
+                .child(el().key("create-project-spacer").grow(1.0))
+                .child(
+                    el().key("create-project-cancel")
+                        .role("button")
+                        .label("Cancel")
+                        .px(12.0)
+                        .py(6.0)
+                        .radius(7.0)
+                        .border(1.0, k.c.border_base)
+                        .child(text("Cancel".to_string()).font(type_::LABEL).color(k.c.text_base))
+                        .on_press(|s: &mut ShellState| {
+                            s.create_project_open = false;
+                            s.create_project_error.clear();
+                        }),
+                )
+                .child(
+                    el().key("create-project-submit")
+                        .role("button")
+                        .label("Create project")
+                        .px(12.0)
+                        .py(6.0)
+                        .radius(7.0)
+                        .fill(k.c.text_accent)
+                        .child(text("Create project".to_string()).font(type_::LABEL).color(crate::theme::c("#ffffff")))
+                        .on_press(|s: &mut ShellState| submit_create_project(s)),
+                ),
+        );
+    el().key("create-project-layer")
+        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+        .center()
+        .child(
+            el().key("create-project-backdrop")
+                .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                .fill(crate::theme::c("#000000").alpha(0.4))
+                .on_press(|s: &mut ShellState| {
+                    s.create_project_open = false;
+                    s.create_project_error.clear();
+                }),
+        )
+        .child(card)
+        .into()
+}
+
 fn rename_overlay(s: &ShellState, k: &Kit) -> El {
     // upstream rename dialog: centered card with the title input and Save/Cancel.
     let Some(tid) = s.rename_thread.clone() else {
@@ -9859,7 +10029,8 @@ fn view(s: &ShellState, cx: &mut Cx<ShellState>) -> El {
     let cr_more = cr_more_menu_overlay(s, &k);
     let thread_menu = thread_menu_overlay(s, &k);
     let rename = rename_overlay(s, &k);
-    return rune_kit::root(app_shell(s, &k, win_h), [overlay, slash, toasts, more, surface_menu, runtime, extras, account, tour, env, automation_dialog, automation_delete, cr_sort, cr_filter, cr_more, cr_merge, cr_detail, thread_menu, rename]);
+    let create_project = create_project_overlay(s, &k);
+    return rune_kit::root(app_shell(s, &k, win_h), [overlay, slash, toasts, more, surface_menu, runtime, extras, account, tour, env, automation_dialog, automation_delete, cr_sort, cr_filter, cr_more, cr_merge, cr_detail, thread_menu, rename, create_project]);
 }
 
 fn dock_panel(s: &ShellState, k: &Kit) -> El {
@@ -11074,6 +11245,7 @@ fn main() {
                 state::MessageRow { role: "assistant".into(), body: "Wired upstream motion tokens (`220ms ease-out`, stepped spinner, matched tab indicator, popover & dialog pops) and upgraded the composer to multiline auto-grow.".into(), created_at: "2026-12-07T21:56:00Z".into(), attachments: Vec::new() },
             ];
             s_thread.working = true;
+            s_thread.attachments = vec!["/tmp/paste-proof.png".into()];
             s_thread.model_explicit = true;
             s_thread.model_slug = "opencode/deepseek-v4.1-flash".into();
             s_thread.model_name = "DeepSeek V4.1 Flash".into();
@@ -11082,6 +11254,16 @@ fn main() {
         };
         save("thread-dark", thread_fixture(true));
         save("thread-light", thread_fixture(false));
+        let mut s_project_dark = base(true);
+        s_project_dark.create_project_open = true;
+        s_project_dark.create_project_name = rune::TextEdit::new("synara-rune");
+        s_project_dark.create_project_path = rune::TextEdit::new("/home/ubuntu/repos/synara-rune");
+        save("create-project-dark", s_project_dark);
+        let mut s_project_light = base(false);
+        s_project_light.create_project_open = true;
+        s_project_light.create_project_name = rune::TextEdit::new("synara-rune");
+        s_project_light.create_project_path = rune::TextEdit::new("/home/ubuntu/repos/synara-rune");
+        save("create-project-light", s_project_light);
         let mut s_picker = base(true);
         s_picker.picker_open = true;
         s_picker.picker_tab = "starred".into();
