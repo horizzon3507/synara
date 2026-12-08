@@ -897,6 +897,16 @@ fn selected_thread_stays_on_thread_surface_while_loading() {
 }
 
 #[test]
+fn create_project_paths_expand_home_prefix() {
+    if let Ok(home) = std::env::var("HOME") {
+        assert_eq!(crate::expand_home_path("~"), home);
+        assert_eq!(crate::expand_home_path("~/projects/shop"), format!("{home}/projects/shop"));
+    }
+    assert_eq!(crate::expand_home_path("/tmp/project"), "/tmp/project");
+    assert_eq!(crate::expand_home_path("~other/project"), "~other/project");
+}
+
+#[test]
 fn create_project_dialog_presents_inputs_and_actions() {
     let mut s = crate::state::ShellState::default();
     s.dark_theme = true;

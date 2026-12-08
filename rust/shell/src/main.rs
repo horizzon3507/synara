@@ -8717,9 +8717,25 @@ fn extras_menu_overlay(s: &ShellState, k: &Kit) -> El {
     )
 }
 
+pub(crate) fn expand_home_path(path: &str) -> String {
+    let home = std::env::var("HOME")
+        .or_else(|_| std::env::var("USERPROFILE"))
+        .unwrap_or_default();
+    if home.is_empty() {
+        return path.to_string();
+    }
+    if path == "~" {
+        return home;
+    }
+    if let Some(rest) = path.strip_prefix("~/") {
+        return format!("{home}/{rest}");
+    }
+    path.to_string()
+}
+
 fn submit_create_project(s: &mut ShellState) {
     let name = s.create_project_name.text.trim().to_string();
-    let path = s.create_project_path.text.trim().to_string();
+    let path = expand_home_path(s.create_project_path.text.trim());
     if path.is_empty() {
         s.create_project_error = "Choose or type a project folder.".into();
         return;
