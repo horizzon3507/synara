@@ -2963,6 +2963,20 @@ pub(crate) fn resolve_thread_workspace_cwd(
     })
 }
 
+/// Provider launches need a concrete cwd even when a folderless Home chat has
+/// no workspace yet. Upstream leaves cwd unset and the provider layer assigns
+/// the per-thread scratch workspace; the Rust runners already require a path,
+/// so resolve that same private scratch workspace at the dispatch boundary.
+pub(crate) fn resolve_thread_provider_cwd(
+    conn: &rusqlite::Connection,
+    thread_id: &str,
+) -> Option<String> {
+    resolve_thread_workspace_cwd(conn, thread_id).or_else(|| {
+        crate::scratch_workspaces::ensure_thread_workspace(thread_id)
+            .map(|path| path.to_string_lossy().into_owned())
+    })
+}
+
 /// Upstream threadResumePreconditionViolation: the precondition holds only
 /// while the thread's latest turn is exactly the recorded one. Checked inside
 /// the serialized dispatch so concurrent writers cannot slip past it.
@@ -3500,7 +3514,7 @@ fn thread_turn_start(command: &Map<String, Value>) -> Result<Value, WsErr> {
                 .as_deref()
                 .is_some_and(crate::acp_runner::supports_provider)
         {
-            let cwd = resolve_thread_workspace_cwd(&conn, &thread_id);
+            let cwd = resolve_thread_provider_cwd(&conn, &thread_id);
             if let Some(cwd) = cwd {
                 if dispatch_mode != "steer" {
                     capture_pre_turn_checkpoint(&thread_id, &message_id, &cwd);
@@ -3648,7 +3662,7 @@ fn thread_turn_resume(command: &Map<String, Value>) -> Result<Value, WsErr> {
     if !supported {
         return Err(err(format!("Provider '{provider}' cannot resume turns.")));
     }
-    let cwd = resolve_thread_workspace_cwd(&conn, &thread_id);
+    let cwd = resolve_thread_provider_cwd(&conn, &thread_id);
     let Some(cwd) = cwd else {
         return Err(err(format!(
             "Thread '{thread_id}' has no workspace to resume in."
@@ -4323,7 +4337,7 @@ pub(crate) fn continue_queued_turn(thread_id: &str) {
                 .and_then(serde_json::Value::as_str)
                 .map(str::to_string)
         });
-    let cwd = resolve_thread_workspace_cwd(&conn, &thread_id);
+    let cwd = resolve_thread_provider_cwd(&conn, &thread_id);
     let (Some(provider), Some(cwd)) = (provider, cwd) else {
         return;
     };
@@ -7567,7 +7581,7 @@ fn dispatch_queued(command: &Map<String, Value>) -> Result<Value, WsErr> {
                 |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
             )
             .ok();
-        let cwd = resolve_thread_workspace_cwd(&conn, &thread_id);
+        let cwd = resolve_thread_provider_cwd(&conn, &thread_id);
         if let (Some((message_id, text)), Some(cwd)) = (message, cwd) {
             capture_pre_turn_checkpoint(&thread_id, &message_id, &cwd);
             let pname = provider.clone().expect("supported provider");

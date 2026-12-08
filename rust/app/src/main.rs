@@ -125,6 +125,7 @@ mod remote_test_controller;
 mod remote_tls;
 mod remote_tunnel;
 mod runtime_status;
+mod scratch_workspaces;
 mod server_beta_usage;
 mod server_desktop_update;
 mod server_diagnostics;

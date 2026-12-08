@@ -1835,17 +1835,16 @@ pub fn prewarm_thread(thread_id: &str) -> Result<bool, WsErr> {
             |r| r.get(0),
         )
         .unwrap_or_else(|_| "full-access".to_string());
-    let (interaction_mode, model_selection_json, working_directory): (String, Option<String>, Option<String>) = conn
+    let (interaction_mode, model_selection_json): (String, Option<String>) = conn
         .query_row(
-            "SELECT interaction_mode, model_selection_json, COALESCE(NULLIF(working_directory, ''), NULLIF(worktree_path, ''), NULLIF(associated_worktree_path, ''), (SELECT workspace_root FROM projection_projects WHERE project_id=projection_threads.project_id)) \
+            "SELECT interaction_mode, model_selection_json \
              FROM projection_threads WHERE thread_id = ?1",
             params![thread_id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .map_err(|e| err(format!("opencode prewarm thread lookup: {e}")))?;
-    let cwd = working_directory
-        .filter(|path| !path.is_empty() && std::path::Path::new(path).is_dir())
-        .unwrap_or_else(|| std::env::var("HOME").unwrap_or_else(|_| "/".to_string()));
+    let cwd = crate::orchestration_engine::resolve_thread_provider_cwd(&conn, thread_id)
+        .ok_or_else(|| err("thread has no usable provider workspace"))?;
     let model_selection = model_selection_json
         .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
         .unwrap_or(Value::Null);

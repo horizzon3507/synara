@@ -2067,14 +2067,13 @@ pub fn prewarm_thread(provider: &str, thread_id: &str) -> Result<bool, WsErr> {
         }
     }
     let conn = open_state_rw()?;
-    let (raw_cwd, interaction_mode, model_json): (String, String, Option<String>) = conn
+    let (interaction_mode, model_json): (String, Option<String>) = conn
         .query_row(
-            "SELECT COALESCE(NULLIF(t.working_directory, ''), NULLIF(t.worktree_path, ''), NULLIF(t.associated_worktree_path, ''), p.workspace_root, ''), \
-                    t.interaction_mode, t.model_selection_json \
-             FROM projection_threads t JOIN projection_projects p ON p.project_id=t.project_id \
+            "SELECT t.interaction_mode, t.model_selection_json \
+             FROM projection_threads t \
              WHERE t.thread_id=?1",
             params![thread_id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .map_err(|e| err(format!("acp prewarm thread lookup: {e}")))?;
     let stored_session: Option<String> = conn
@@ -2093,11 +2092,8 @@ pub fn prewarm_thread(provider: &str, thread_id: &str) -> Result<bool, WsErr> {
             |r| r.get(0),
         )
         .unwrap_or_else(|_| "full-access".to_string());
-    let cwd = if !raw_cwd.is_empty() && std::path::Path::new(&raw_cwd).is_dir() {
-        raw_cwd
-    } else {
-        std::env::var("HOME").unwrap_or_else(|_| "/".to_string())
-    };
+    let cwd = crate::orchestration_engine::resolve_thread_provider_cwd(&conn, thread_id)
+        .ok_or_else(|| err("thread has no usable provider workspace"))?;
     let model_value = model_json
         .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
         .unwrap_or(Value::Null);
