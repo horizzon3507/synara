@@ -732,6 +732,17 @@ fn rich_composer_mentions_browser_dock_and_provider_quota() {
 }
 
 
+
+#[test]
+fn shortcut_labels_use_ctrl_off_macos() {
+    if cfg!(target_os = "macos") {
+        assert_eq!(crate::platform_shortcut_label("⌘B", "Ctrl+B"), "⌘B");
+    } else {
+        assert_eq!(crate::platform_shortcut_label("⌘B", "Ctrl+B"), "Ctrl+B");
+        assert!(!crate::platform_shortcut_label("⌘,", "Ctrl+,").contains('⌘'));
+    }
+}
+
 #[test]
 fn system_theme_uses_last_known_portal_preference() {
     let mut s = crate::state::ShellState::default();

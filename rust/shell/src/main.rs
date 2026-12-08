@@ -1841,7 +1841,7 @@ fn account_popover(s: &ShellState, k: &Kit) -> El {
                         .child(rune::icon(&rune_theme_opencode::icons::SETTINGS_GEAR, 13.0).color(k.c.text_muted))
                         .child(text("Settings".to_string()).font(type_::LABEL).color(k.c.text_base))
                         .child(el().key("account-settings-spacer").grow(1.0))
-                        .child(text("\u{2318},".to_string()).font(type_::MONO_CAPTION).color(k.c.text_faint)),
+                        .child(text(platform_shortcut_label("\u{2318},", "Ctrl+,").to_string()).font(type_::MONO_CAPTION).color(k.c.text_faint)),
                     k.c.layer_02,
                 )
                 .on_press(|s: &mut ShellState| {
@@ -7097,22 +7097,22 @@ fn settings_body(section: &str, k: &Kit, s_providers_failed: &[String], s_models
                     .child(text("Search shortcuts".to_string()).font(type_::LABEL).color(k.c.text_faint)),
             )
             .child(set_card("sb-kb-main", k, vec![
-                set_row_shortcut("Toggle sidebar", "Collapse or reveal the sidebar shell.", "\u{2318}B", k),
-                set_row_shortcut("Add project", "Open the Create project dialog to import a local folder.", "\u{21e7}\u{2318}O", k),
-                set_row_shortcut("Search projects and threads", "Open the sidebar search palette from anywhere in the app.", "\u{2318}K", k),
-                set_row_shortcut("Toggle Activity", "Show or hide running tasks, completed work, and items that need attention.", "\u{2325}\u{2318}U", k),
-                set_row_shortcut("Import thread", "Bring an existing conversation into the current workspace.", "\u{2318}I", k),
-                set_row_shortcut("Previous space", "Switch to the previous project space and restore its last working context.", "\u{2325}\u{2318}\u{2190}", k),
-                set_row_shortcut("Next space", "Switch to the next project space and restore its last working context.", "\u{2325}\u{2318}\u{2192}", k),
-                set_row_shortcut("New thread", "Start a fresh thread in the current project, or the most recent one.", "\u{2318}N", k),
-                set_row_shortcut("New thread in latest project", "Jump back into the most recently used project with a new thread.", "\u{21e7}\u{2318}N", k),
-                set_row_shortcut("New chat", "Open the empty chat landing view.", "\u{2325}\u{2318}N", k),
-                set_row_shortcut("New terminal thread", "Create a thread that opens directly into terminal mode.", "\u{21e7}\u{2318}T", k),
-                set_row_shortcut("New Claude thread", "Start a fresh thread with Claude selected.", "\u{2325}\u{2318}C", k),
-                set_row_shortcut("New Codex thread", "Start a fresh thread with Codex selected.", "\u{2325}\u{2318}X", k),
-                set_row_shortcut("Close tab", "Close the current thread tab.", "\u{2318}W", k),
-                set_row_shortcut("Change model", "Open the composer model picker.", "\u{2318}M", k),
-                set_row_shortcut("Send message", "Send the composer contents.", "\u{23ce}", k),
+                set_row_shortcut("Toggle sidebar", "Collapse or reveal the sidebar shell.", platform_shortcut_label("\u{2318}B", "Ctrl+B"), k),
+                set_row_shortcut("Add project", "Open the Create project dialog to import a local folder.", platform_shortcut_label("\u{21e7}\u{2318}O", "Ctrl+Shift+O"), k),
+                set_row_shortcut("Search projects and threads", "Open the sidebar search palette from anywhere in the app.", platform_shortcut_label("\u{2318}K", "Ctrl+K"), k),
+                set_row_shortcut("Toggle Activity", "Show or hide running tasks, completed work, and items that need attention.", platform_shortcut_label("\u{2325}\u{2318}U", "Ctrl+Alt+U"), k),
+                set_row_shortcut("Import thread", "Bring an existing conversation into the current workspace.", platform_shortcut_label("\u{2318}I", "Ctrl+I"), k),
+                set_row_shortcut("Previous space", "Switch to the previous project space and restore its last working context.", platform_shortcut_label("\u{2325}\u{2318}\u{2190}", "Ctrl+Alt+Left"), k),
+                set_row_shortcut("Next space", "Switch to the next project space and restore its last working context.", platform_shortcut_label("\u{2325}\u{2318}\u{2192}", "Ctrl+Alt+Right"), k),
+                set_row_shortcut("New thread", "Start a fresh thread in the current project, or the most recent one.", platform_shortcut_label("\u{2318}N", "Ctrl+N"), k),
+                set_row_shortcut("New thread in latest project", "Jump back into the most recently used project with a new thread.", platform_shortcut_label("\u{21e7}\u{2318}N", "Ctrl+Shift+N"), k),
+                set_row_shortcut("New chat", "Open the empty chat landing view.", platform_shortcut_label("\u{2325}\u{2318}N", "Ctrl+Alt+N"), k),
+                set_row_shortcut("New terminal thread", "Create a thread that opens directly into terminal mode.", platform_shortcut_label("\u{21e7}\u{2318}T", "Ctrl+Shift+T"), k),
+                set_row_shortcut("New Claude thread", "Start a fresh thread with Claude selected.", platform_shortcut_label("\u{2325}\u{2318}C", "Ctrl+Alt+C"), k),
+                set_row_shortcut("New Codex thread", "Start a fresh thread with Codex selected.", platform_shortcut_label("\u{2325}\u{2318}X", "Ctrl+Alt+X"), k),
+                set_row_shortcut("Close tab", "Close the current thread tab.", platform_shortcut_label("\u{2318}W", "Ctrl+W"), k),
+                set_row_shortcut("Change model", "Open the composer model picker.", platform_shortcut_label("\u{2318}M", "Ctrl+M"), k),
+                set_row_shortcut("Send message", "Send the composer contents.", platform_shortcut_label("\u{23ce}", "Enter"), k),
                 set_row_shortcut("Insert suggestion", "Insert the predicted next message as a draft.", "Tab", k),
             ]))
             .into(),
@@ -7419,7 +7419,7 @@ fn settings_body(section: &str, k: &Kit, s_providers_failed: &[String], s_models
             .child(set_subhead("AppSnap", k))
             .child(set_card("sb-appsnap-main", k, vec![
                 set_tog("appsnap-sound", "Capture sound", "Play a sound when an AppSnap is captured.", k, toggles),
-                settings_row("Capture shortcut", "\u{2318}\u{21e7}S", k),
+                settings_row("Capture shortcut", platform_shortcut_label("\u{2318}\u{21e7}S", "Ctrl+Shift+S"), k),
                 settings_row("Screen recording", "Permission granted", k),
                 settings_row("Input Monitoring", "Grant", k),
                 settings_caption("Lets Synara notice the double-Option chord while another app owns the keyboard. Use Grant next to a permission to walk through setup.", k),
@@ -7731,6 +7731,10 @@ fn theme_thumb(kind: &str, active: bool, current_dark: bool, k: &Kit) -> El {
                 ),
             ),
     )
+}
+
+fn platform_shortcut_label(mac: &'static str, non_mac: &'static str) -> &'static str {
+    if cfg!(target_os = "macos") { mac } else { non_mac }
 }
 
 fn settings_row(label: &str, value: &str, k: &Kit) -> El {
@@ -11047,6 +11051,14 @@ fn main() {
         s_alto.surface = "settings".into();
         s_alto.settings_section = "alto".into();
         save("settings-alto-dark", s_alto);
+        let mut s_shortcuts_dark = base(true);
+        s_shortcuts_dark.surface = "settings".into();
+        s_shortcuts_dark.settings_section = "shortcuts".into();
+        save("settings-shortcuts-dark", s_shortcuts_dark);
+        let mut s_shortcuts_light = base(false);
+        s_shortcuts_light.surface = "settings".into();
+        s_shortcuts_light.settings_section = "shortcuts".into();
+        save("settings-shortcuts-light", s_shortcuts_light);
         let mut s_design_ed = base(true);
         s_design_ed.surface = "design".into();
         s_design_ed.canvas.unlocked_local = true;
@@ -11204,7 +11216,7 @@ fn main() {
     fn app_keys(s: &mut ShellState, ev: &rune::KeyEvent, tx: &mut rune::Tx) -> bool {
         let _ = tx;
         // upstream app-level equivalents: Esc dismisses popovers/dialogs,
-        // picker Tab/⌘1-9 shortcuts, new thread, close tab, settings toggle.
+        // picker Tab/Ctrl+1-9 shortcuts, new thread, close tab, settings toggle.
         if ev.key == rune::Key::Escape {
             let mut closed = false;
             if s.picker_open { s.picker_open = false; closed = true; }
