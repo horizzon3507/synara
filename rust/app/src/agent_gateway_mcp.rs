@@ -1556,14 +1556,8 @@ fn attach_workspace_root(thread: Option<&str>) -> Result<std::path::PathBuf, Str
     };
     let conn = crate::orchestration_engine::open_state_rw_pub()
         .map_err(|_| "state.sqlite is unavailable".to_string())?;
-    let root: Option<String> = conn
-        .query_row(
-            "SELECT COALESCE(t.worktree_path, t.working_directory,              (SELECT p.workspace_root FROM projection_projects p WHERE p.project_id = t.project_id))              FROM projection_threads t WHERE t.thread_id = ?1",
-            rusqlite::params![thread_id],
-            |r| r.get(0),
-        )
-        .ok();
-    root.map(std::path::PathBuf::from)
+    crate::orchestration_engine::resolve_thread_workspace_cwd(&conn, thread_id)
+        .map(std::path::PathBuf::from)
         .filter(|p| !p.as_os_str().is_empty())
         .ok_or_else(|| "The caller thread has no workspace root.".to_string())
 }

@@ -2822,6 +2822,137 @@ fn project_thread_created(conn: &Connection, p: &Map<String, Value>) -> Result<(
     Ok(())
 }
 
+fn nonempty_path(value: Option<String>) -> Option<String> {
+    value.and_then(|path| {
+        let trimmed = path.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_string())
+    })
+}
+
+fn normalize_workspace_root(value: &str) -> String {
+    let value = value.trim().replace('\\', "/");
+    let unc = value.starts_with("//");
+    let rooted = value.starts_with('/');
+    let mut body = value.as_str();
+    if unc {
+        body = &body[2..];
+    } else if rooted {
+        body = &body[1..];
+    }
+    let mut parts: Vec<&str> = Vec::new();
+    for part in body.split('/') {
+        if part.is_empty() {
+            continue;
+        }
+        parts.push(part);
+    }
+    let prefix = if unc {
+        "//"
+    } else if rooted {
+        "/"
+    } else {
+        ""
+    };
+    let mut normalized = format!("{prefix}{}", parts.join("/"));
+    if normalized.len() > 1 {
+        normalized = normalized.trim_end_matches('/').to_string();
+    }
+    if normalized.is_empty() && rooted {
+        normalized = prefix.to_string();
+    }
+    let windows = normalized.as_bytes().get(1) == Some(&b':') || normalized.starts_with("//");
+    if windows {
+        normalized.to_lowercase()
+    } else {
+        normalized
+    }
+}
+
+fn workspace_root_within(candidate: &str, ancestor: &str) -> bool {
+    let candidate = normalize_workspace_root(candidate);
+    let ancestor = normalize_workspace_root(ancestor);
+    if candidate.is_empty() || ancestor.is_empty() {
+        return false;
+    }
+    if candidate == ancestor {
+        return true;
+    }
+    let prefix = if ancestor.ends_with('/') {
+        ancestor
+    } else {
+        format!("{ancestor}/")
+    };
+    candidate.starts_with(&prefix)
+}
+
+/// Runtime cwd resolution ported from upstream `threadEnvironment.ts`:
+/// materialized worktrees win over the project root, while a monorepo
+/// `workingDirectory` is reused only when it is inside that same worktree.
+pub(crate) fn resolve_thread_workspace_cwd_values(
+    project_kind: Option<&str>,
+    workspace_root: Option<&str>,
+    env_mode: Option<&str>,
+    worktree_path: Option<&str>,
+    working_directory: Option<&str>,
+) -> Option<String> {
+    let worktree_path = nonempty_path(worktree_path.map(str::to_string));
+    let working_directory = nonempty_path(working_directory.map(str::to_string));
+    let workspace_root = nonempty_path(workspace_root.map(str::to_string));
+    let mode = if worktree_path.is_some() {
+        "worktree"
+    } else {
+        env_mode.unwrap_or("local")
+    };
+    let project_cwd = if project_kind == Some("chat") && worktree_path.is_none() {
+        None
+    } else {
+        workspace_root
+    };
+    if mode == "worktree" {
+        if let (Some(worktree), Some(working)) = (worktree_path.as_ref(), working_directory.as_ref())
+        {
+            let escapes = working.replace('\\', "/").split('/').any(|part| part == "..");
+            if !escapes && workspace_root_within(working, worktree) {
+                return Some(working.clone());
+            }
+        }
+        return worktree_path;
+    }
+    working_directory.or(project_cwd)
+}
+
+pub(crate) fn resolve_thread_workspace_cwd(
+    conn: &rusqlite::Connection,
+    thread_id: &str,
+) -> Option<String> {
+    conn.query_row(
+        "SELECT t.env_mode, t.worktree_path, t.working_directory, p.kind, p.workspace_root \
+         FROM projection_threads t \
+         LEFT JOIN projection_projects p ON p.project_id = t.project_id \
+         WHERE t.thread_id = ?1",
+        params![thread_id],
+        |r| {
+            Ok((
+                r.get::<_, Option<String>>(0)?,
+                r.get::<_, Option<String>>(1)?,
+                r.get::<_, Option<String>>(2)?,
+                r.get::<_, Option<String>>(3)?,
+                r.get::<_, Option<String>>(4)?,
+            ))
+        },
+    )
+    .ok()
+    .and_then(|(env_mode, worktree_path, working_directory, kind, root)| {
+        resolve_thread_workspace_cwd_values(
+            kind.as_deref(),
+            root.as_deref(),
+            env_mode.as_deref(),
+            worktree_path.as_deref(),
+            working_directory.as_deref(),
+        )
+    })
+}
+
 /// Upstream threadResumePreconditionViolation: the precondition holds only
 /// while the thread's latest turn is exactly the recorded one. Checked inside
 /// the serialized dispatch so concurrent writers cannot slip past it.
@@ -3359,15 +3490,7 @@ fn thread_turn_start(command: &Map<String, Value>) -> Result<Value, WsErr> {
                 .as_deref()
                 .is_some_and(crate::acp_runner::supports_provider)
         {
-            let cwd: Option<String> = conn
-                .query_row(
-                    "SELECT p.workspace_root FROM projection_projects p \
-                     JOIN projection_threads t ON t.project_id = p.project_id \
-                     WHERE t.thread_id = ?1",
-                    params![thread_id],
-                    |r| r.get(0),
-                )
-                .ok();
+            let cwd = resolve_thread_workspace_cwd(&conn, &thread_id);
             if let Some(cwd) = cwd {
                 let pname = provider.clone().expect("supported provider");
                 if crate::codex_runner::supports_provider(&pname) {
@@ -3512,13 +3635,7 @@ fn thread_turn_resume(command: &Map<String, Value>) -> Result<Value, WsErr> {
     if !supported {
         return Err(err(format!("Provider '{provider}' cannot resume turns.")));
     }
-    let cwd: Option<String> = conn
-        .query_row(
-            "SELECT p.workspace_root FROM projection_projects p              JOIN projection_threads t ON t.project_id = p.project_id              WHERE t.thread_id = ?1",
-            params![thread_id],
-            |r| r.get(0),
-        )
-        .ok();
+    let cwd = resolve_thread_workspace_cwd(&conn, &thread_id);
     let Some(cwd) = cwd else {
         return Err(err(format!(
             "Thread '{thread_id}' has no workspace to resume in."
@@ -4187,13 +4304,7 @@ pub(crate) fn continue_queued_turn(thread_id: &str) {
                 .and_then(serde_json::Value::as_str)
                 .map(str::to_string)
         });
-    let cwd: Option<String> = conn
-        .query_row(
-            "SELECT p.workspace_root FROM projection_projects p              JOIN projection_threads t ON t.project_id = p.project_id              WHERE t.thread_id = ?1",
-            params![thread_id],
-            |r| r.get(0),
-        )
-        .ok();
+    let cwd = resolve_thread_workspace_cwd(&conn, &thread_id);
     let (Some(provider), Some(cwd)) = (provider, cwd) else {
         return;
     };
@@ -5530,13 +5641,7 @@ fn checkpoint_revert(command: &Map<String, Value>) -> Result<Value, WsErr> {
     // Execute the actual worktree restore off-thread (upstream does this in
     // the CheckpointReactor); completion is reported back through
     // `thread.revert.complete` internally.
-    let workspace: Option<String> = conn
-        .query_row(
-            "SELECT p.workspace_root FROM projection_projects p              JOIN projection_threads t ON t.project_id = p.project_id              WHERE t.thread_id = ?1",
-            params![thread_id],
-            |r| r.get(0),
-        )
-        .ok();
+    let workspace = resolve_thread_workspace_cwd(&conn, &thread_id);
     if let Some(root) = workspace {
         crate::checkpointing::spawn_revert(
             thread_id.clone(),
@@ -7440,15 +7545,7 @@ fn dispatch_queued(command: &Map<String, Value>) -> Result<Value, WsErr> {
                 |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
             )
             .ok();
-        let cwd: Option<String> = conn
-            .query_row(
-                "SELECT p.workspace_root FROM projection_projects p \
-                 JOIN projection_threads t ON t.project_id = p.project_id \
-                 WHERE t.thread_id = ?1",
-                params![thread_id],
-                |r| r.get(0),
-            )
-            .ok();
+        let cwd = resolve_thread_workspace_cwd(&conn, &thread_id);
         if let (Some((message_id, text)), Some(cwd)) = (message, cwd) {
             let pname = provider.clone().expect("supported provider");
             if crate::codex_runner::supports_provider(&pname) {
@@ -10452,6 +10549,81 @@ mod runtime_mode_tests {
             );
             assert_eq!(issue.is_some(), expected, "{provider}: {issue:?}");
         }
+    }
+}
+
+#[cfg(test)]
+mod workspace_resolution_tests {
+    use super::resolve_thread_workspace_cwd_values;
+
+    #[test]
+    fn local_threads_prefer_their_working_directory() {
+        assert_eq!(
+            resolve_thread_workspace_cwd_values(
+                Some("project"),
+                Some("/repo"),
+                Some("local"),
+                None,
+                Some("/repo/subproject"),
+            ),
+            Some("/repo/subproject".to_string())
+        );
+    }
+
+    #[test]
+    fn chat_projects_do_not_use_placeholder_roots_before_a_worktree() {
+        assert_eq!(
+            resolve_thread_workspace_cwd_values(
+                Some("chat"),
+                Some("/scratch/home"),
+                Some("local"),
+                None,
+                None,
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn materialized_worktrees_override_project_and_stale_directories() {
+        assert_eq!(
+            resolve_thread_workspace_cwd_values(
+                Some("project"),
+                Some("/repo"),
+                Some("local"),
+                Some("/repo/.synara/worktrees/thread-1"),
+                Some("/repo/subproject"),
+            ),
+            Some("/repo/.synara/worktrees/thread-1".to_string())
+        );
+    }
+
+    #[test]
+    fn monorepo_working_directories_inside_the_worktree_survive() {
+        assert_eq!(
+            resolve_thread_workspace_cwd_values(
+                Some("project"),
+                Some("/repo"),
+                Some("worktree"),
+                Some("/repo/.synara/worktrees/thread-1"),
+                Some("/repo/.synara/worktrees/thread-1/packages/app"),
+            ),
+            Some("/repo/.synara/worktrees/thread-1/packages/app".to_string())
+        );
+    }
+
+    #[test]
+    fn sibling_paths_are_not_inside_the_worktree() {
+        assert_eq!(
+            resolve_thread_workspace_cwd_values(
+                Some("project"),
+                Some("/repo"),
+                Some("worktree"),
+                Some("/repo/.synara/worktrees/thread"),
+                Some("/repo/.synara/worktrees/thread-other/pkg"),
+            ),
+            Some("/repo/.synara/worktrees/thread".to_string())
+        );
     }
 }
 

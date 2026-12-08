@@ -3247,13 +3247,8 @@ fn library_add(args: &Value, caller_thread: Option<&str>) -> Result<Value, Strin
     let conn = state_conn()?;
     conn.execute_batch("PRAGMA busy_timeout = 5000;")
         .map_err(|e| e.to_string())?;
-    let workspace: String = conn
-        .query_row(
-            "SELECT COALESCE(t.worktree_path, t.working_directory, (SELECT p.workspace_root FROM projection_projects p WHERE p.project_id = t.project_id)) FROM projection_threads t WHERE t.thread_id = ?1",
-            [caller],
-            |r| r.get(0),
-        )
-        .map_err(|_| "This thread does not belong to a Hub.".to_string())?;
+    let workspace = crate::orchestration_engine::resolve_thread_workspace_cwd(&conn, caller)
+        .ok_or("This thread does not belong to a Hub.")?;
     let source_raw = std::path::Path::new(&source_path);
     let source = if source_raw.is_absolute() {
         source_raw.to_path_buf()
@@ -4117,15 +4112,7 @@ fn import_mcp_servers(caller_thread: Option<&str>) -> Result<Value, String> {
     // Workspace .mcp.json relative to the caller thread's working directory.
     if let Some(thread) = caller_thread {
         if let Ok(conn) = state_conn() {
-            let cwd: Option<String> = conn
-                .query_row(
-                    "SELECT COALESCE(t.worktree_path, t.working_directory, \
-                     (SELECT p.workspace_root FROM projection_projects p WHERE p.project_id = t.project_id)) \
-                     FROM projection_threads t WHERE t.thread_id = ?1",
-                    [thread],
-                    |r| r.get(0),
-                )
-                .ok();
+            let cwd = crate::orchestration_engine::resolve_thread_workspace_cwd(&conn, thread);
             if let Some(cwd) = cwd {
                 scan_mcp_config_file(
                     std::path::Path::new(&cwd).join(".mcp.json").as_path(),

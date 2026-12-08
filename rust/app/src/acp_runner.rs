@@ -332,15 +332,7 @@ pub(crate) fn set_turn_state(
 ) -> Result<(), WsErr> {
     let now = iso_now_ms();
     let format_context = if completed {
-        let workspace: Option<String> = conn
-            .query_row(
-                "SELECT p.workspace_root FROM projection_projects p \
-                 JOIN projection_threads t ON t.project_id = p.project_id \
-                 WHERE t.thread_id = ?1",
-                params![thread_id],
-                |row| row.get(0),
-            )
-            .ok();
+        let workspace = crate::orchestration_engine::resolve_thread_workspace_cwd(conn, thread_id);
         let started_at: Option<String> = conn
             .query_row(
                 "SELECT started_at FROM projection_turns WHERE thread_id = ?1 AND turn_id = ?2",
