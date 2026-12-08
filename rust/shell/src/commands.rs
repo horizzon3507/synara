@@ -1131,6 +1131,19 @@ fn paste_cache_attachment_path(name: &str) -> Option<std::path::PathBuf> {
     paste_cache_attachment_path_in(&crate::desktop_identity::configured_home_dir(), name)
 }
 
+fn restored_failed_draft(current: &str, draft: &str) -> String {
+    if draft.trim().is_empty() {
+        return current.to_string();
+    }
+    if current.trim().is_empty() {
+        return draft.to_string();
+    }
+    if current.starts_with(draft) {
+        return current.to_string();
+    }
+    format!("{draft}\n{current}")
+}
+
 fn upload_paste_cache_attachments(
     client: &Arc<Client>,
     thread_id: &str,
@@ -1169,11 +1182,16 @@ fn send_message(
         Ok(attachments) => attachments,
         Err(error) => {
             let restore = attachment_names.clone();
+            let draft = text.clone();
             handle.update(move |s, _tx| {
                 for name in restore {
                     if !s.attachments.contains(&name) {
                         s.attachments.push(name);
                     }
+                }
+                let restored = restored_failed_draft(&s.prompt.text, &draft);
+                if restored != s.prompt.text {
+                    s.prompt = rune::TextEdit::new(restored);
                 }
                 s.status = error.clone();
             });
@@ -1802,7 +1820,15 @@ pub(crate) fn relative_time_pub(iso: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::paste_cache_attachment_path_in;
+    use super::{paste_cache_attachment_path_in, restored_failed_draft};
+
+    #[test]
+    fn failed_upload_restores_draft_without_clobbering_newer_text() {
+        assert_eq!(restored_failed_draft("", "hello"), "hello");
+        assert_eq!(restored_failed_draft("hello", "hello"), "hello");
+        assert_eq!(restored_failed_draft("new draft", "hello"), "hello\nnew draft");
+        assert_eq!(restored_failed_draft("keep", ""), "keep");
+    }
 
     #[test]
     fn paste_cache_attachment_lookup_stays_inside_cache() {
