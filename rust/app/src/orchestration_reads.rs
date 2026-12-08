@@ -230,9 +230,17 @@ fn replay_events(payload: &Value) -> Result<Value, WsErr> {
     ))
 }
 
-/// `orchestration.getTurnDiff` / `getFullThreadDiff`: diffs are stored
-/// precomputed in `checkpoint_diff_blobs` keyed by (thread, from, to) —
-/// a full-thread diff is the range 0..toTurnCount.
+fn ignore_whitespace(payload: &Value) -> bool {
+    // Upstream `CheckpointDiffQuery` defaults an omitted flag to true.
+    payload
+        .get("ignoreWhitespace")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true)
+}
+
+/// `orchestration.getTurnDiff` / `getFullThreadDiff`: recompute the hidden
+/// checkpoint refs like upstream instead of trusting the capture-time blob.
+/// Live recomputation is what makes `ignoreWhitespace` semantics exact.
 fn turn_diff(payload: &Value, full: bool) -> Result<Value, WsErr> {
     let thread_id = str_opt(payload, "threadId").unwrap_or_default().to_string();
     if thread_id.is_empty() {
@@ -249,30 +257,50 @@ fn turn_diff(payload: &Value, full: bool) -> Result<Value, WsErr> {
             "fromTurnCount must be less than or equal to toTurnCount",
         ));
     }
-    let ignore_ws = payload
-        .get("ignoreWhitespace")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
-    if ignore_ws {
-        return Err(err(
-            "ignoreWhitespace requires a live checkpoint recompute, unavailable natively",
-        ));
+    if from_turn == to_turn {
+        return Ok(json!({
+            "threadId": thread_id,
+            "fromTurnCount": from_turn,
+            "toTurnCount": to_turn,
+            "diff": "",
+        }));
     }
     let Some(copy) = open_state_copy() else {
         return Err(err("state.sqlite is unavailable"));
     };
-    let diff: Option<String> = copy
-        .conn
+    let conn = &copy.conn;
+    let max_turn: i64 = conn
         .query_row(
-            "SELECT diff FROM checkpoint_diff_blobs \
-             WHERE thread_id = ?1 AND from_turn_count = ?2 AND to_turn_count = ?3",
-            params![thread_id, from_turn, to_turn],
+            "SELECT COALESCE(MAX(checkpoint_turn_count), 0) FROM projection_turns WHERE thread_id = ?1",
+            params![thread_id],
             |r| r.get(0),
         )
-        .ok();
+        .unwrap_or(0);
+    if max_turn == 0 {
+        return Err(err(format!("Thread '{thread_id}' not found.")));
+    }
+    if to_turn > max_turn {
+        return Err(err(format!(
+            "Turn diff range exceeds current turn count: requested {to_turn}, current {max_turn}."
+        )));
+    }
+    let cwd = crate::orchestration_engine::resolve_thread_workspace_cwd(conn, &thread_id);
+    let Some(cwd) = cwd else {
+        return Err(err(format!(
+            "Workspace path missing for thread '{thread_id}' when computing turn diff."
+        )));
+    };
+    let from_ref = crate::checkpointing::checkpoint_ref_for_turn(&thread_id, from_turn);
+    let to_ref = crate::checkpointing::checkpoint_ref_for_turn(&thread_id, to_turn);
+    let diff = crate::checkpointing::diff_refs_with_options(
+        std::path::Path::new(&cwd),
+        &from_ref,
+        &to_ref,
+        ignore_whitespace(payload),
+    );
     let Some(diff) = diff else {
         return Err(err(format!(
-            "no checkpoint diff recorded for turns {from_turn}..{to_turn}"
+            "Checkpoint ref is unavailable for turns {from_turn}..{to_turn}."
         )));
     };
     Ok(json!({
@@ -649,6 +677,13 @@ mod tests {
             params![sequence, event_type, payload],
         )
         .unwrap();
+    }
+
+    #[test]
+    fn ignore_whitespace_defaults_true_like_upstream() {
+        assert!(ignore_whitespace(&json!({})));
+        assert!(ignore_whitespace(&json!({"ignoreWhitespace": true})));
+        assert!(!ignore_whitespace(&json!({"ignoreWhitespace": false})));
     }
 
     #[test]

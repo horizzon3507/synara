@@ -183,19 +183,28 @@ fn capture(cwd: &Path, reference: &str) -> Result<Option<String>, WsErr> {
     result
 }
 
+pub(crate) fn checkpoint_ref_for_turn(thread_id: &str, turn_count: i64) -> String {
+    ref_for_turn(thread_id, turn_count)
+}
+
 /// `git diff` between two refs, bounded like upstream
 /// (`CHECKPOINT_DIFF_MAX_OUTPUT_BYTES`); empty-string diff when the refs
 /// resolve to the same tree. None when either ref is missing.
-fn diff_refs(cwd: &Path, from_ref: &str, to_ref: &str) -> Option<String> {
+pub(crate) fn diff_refs_with_options(
+    cwd: &Path,
+    from_ref: &str,
+    to_ref: &str,
+    ignore_whitespace: bool,
+) -> Option<String> {
     if ref_commit(cwd, from_ref).is_none() || ref_commit(cwd, to_ref).is_none() {
         return None;
     }
-    let out = Command::new("git")
-        .arg("-C")
-        .arg(cwd)
-        .args(["diff", "--no-color", from_ref, to_ref])
-        .output()
-        .ok()?;
+    let mut cmd = Command::new("git");
+    cmd.arg("-C").arg(cwd).args(["diff", "--no-color"]);
+    if ignore_whitespace {
+        cmd.arg("--ignore-all-space");
+    }
+    let out = cmd.args([from_ref, to_ref]).output().ok()?;
     if !out.status.success() {
         return None;
     }
@@ -205,6 +214,10 @@ fn diff_refs(cwd: &Path, from_ref: &str, to_ref: &str) -> Option<String> {
         out.stdout
     };
     Some(String::from_utf8_lossy(&bytes).to_string())
+}
+
+fn diff_refs(cwd: &Path, from_ref: &str, to_ref: &str) -> Option<String> {
+    diff_refs_with_options(cwd, from_ref, to_ref, false)
 }
 
 /// Names of files differing between two refs, newline-free `-z` parsing.
@@ -636,6 +649,31 @@ mod tests {
             "refs/synara/checkpoints/t/turn/1",
         );
         assert_eq!(files[0].get("path").and_then(Value::as_str), Some("a.txt"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn diff_refs_can_ignore_whitespace_like_upstream() {
+        let dir = temp_repo();
+        capture(&dir, "refs/synara/checkpoints/t/turn/0").unwrap();
+        std::fs::write(dir.join("a.txt"), "  one  ").unwrap();
+        capture(&dir, "refs/synara/checkpoints/t/turn/1").unwrap();
+        let whitespace_sensitive = diff_refs_with_options(
+            &dir,
+            "refs/synara/checkpoints/t/turn/0",
+            "refs/synara/checkpoints/t/turn/1",
+            false,
+        )
+        .unwrap();
+        assert!(whitespace_sensitive.contains("a.txt"));
+        let whitespace_insensitive = diff_refs_with_options(
+            &dir,
+            "refs/synara/checkpoints/t/turn/0",
+            "refs/synara/checkpoints/t/turn/1",
+            true,
+        )
+        .unwrap();
+        assert_eq!(whitespace_insensitive, "");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
