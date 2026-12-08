@@ -1446,7 +1446,7 @@ fn terminal_open(client: &Arc<Client>, handle: &AppHandle<ShellState>) {
 fn capture_window(handle: &AppHandle<ShellState>) {
     // interactive macOS window picker: the user clicks a window and the shot lands
     // as a composer attachment, matching upstream AppSnap capture behavior.
-    let path = "/tmp/synara-appsnap.png".to_string();
+    let path = format!("/tmp/synara-appsnap-{}.png", uuid());
     let p = path.clone();
     let handle = handle.clone();
     std::thread::spawn(move || {
