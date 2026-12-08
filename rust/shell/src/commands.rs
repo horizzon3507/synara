@@ -1190,6 +1190,24 @@ fn restored_failed_draft(current: &str, draft: &str) -> String {
     format!("{draft}\n{current}")
 }
 
+fn validate_attachment_size(
+    path: &std::path::Path,
+    name: &str,
+    kind: &str,
+) -> Result<(), String> {
+    let size = std::fs::metadata(path)
+        .map_err(|error| format!("failed to inspect attachment {name}: {error}"))?
+        .len();
+    let limit = if kind == "image" { 10 * 1024 * 1024 } else { 25 * 1024 * 1024 };
+    if size > limit {
+        return Err(format!(
+            "attachment {name} is too large ({} MiB maximum)",
+            limit / 1024 / 1024
+        ));
+    }
+    Ok(())
+}
+
 fn upload_composer_attachments(
     client: &Arc<Client>,
     thread_id: &str,
@@ -1201,9 +1219,10 @@ fn upload_composer_attachments(
         let Some((path, name)) = composer_attachment_source_in(&root, value)? else {
             continue;
         };
+        let (kind, mime) = attachment_upload_type(&path);
+        validate_attachment_size(&path, &name, kind)?;
         let bytes = std::fs::read(&path)
             .map_err(|error| format!("failed to read attachment {name}: {error}"))?;
-        let (kind, mime) = attachment_upload_type(&path);
         let attachment = client
             .upload_attachment(thread_id, kind, &name, mime, &bytes)
             .ok_or_else(|| format!("failed to upload attachment {name}"))?;
@@ -1872,7 +1891,7 @@ pub(crate) fn relative_time_pub(iso: &str) -> String {
 mod tests {
     use super::{
         attachment_upload_type, composer_attachment_source_in, paste_cache_attachment_path_in,
-        restored_failed_draft,
+        restored_failed_draft, validate_attachment_size,
     };
 
     #[test]
@@ -1927,6 +1946,29 @@ mod tests {
             attachment_upload_type(std::path::Path::new("shot.png")),
             ("image", "image/png")
         );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn attachment_size_validation_rejects_over_limit_before_reading() {
+        let root = std::env::temp_dir().join(format!(
+            "synara-attachment-size-test-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&root).expect("root");
+        let file = root.join("large.pdf");
+        std::fs::write(&file, b"x").expect("file");
+        let handle = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&file)
+            .expect("open");
+        handle.set_len(25 * 1024 * 1024 + 1).expect("len");
+
+        let error = validate_attachment_size(&file, "large.pdf", "file")
+            .expect_err("oversized file must fail before upload");
+        assert!(error.contains("25 MiB"));
+        assert!(validate_attachment_size(std::path::Path::new("missing.pdf"), "missing.pdf", "file").is_err());
 
         let _ = std::fs::remove_dir_all(&root);
     }
