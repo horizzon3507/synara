@@ -24,7 +24,8 @@ use std::path::PathBuf;
 use crate::todo::state_dir;
 
 const MAX_IMAGE_BYTES: usize = 10 * 1024 * 1024;
-const MAX_FILE_BYTES: usize = 25 * 1024 * 1024;
+pub(crate) const MAX_FILE_BYTES: usize = 25 * 1024 * 1024;
+pub(crate) const MAX_UPLOAD_BODY_BYTES: usize = MAX_FILE_BYTES + 1024 * 1024;
 
 const SERVE_EXTENSIONS: &[&str] = &[
     ".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".pdf", ".txt", ".md", ".json", ".bin",

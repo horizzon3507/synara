@@ -379,7 +379,9 @@ async fn main() {
         )
         .route(
             "/api/attachments/upload",
-            axum::routing::post(attachments_http::upload),
+            axum::routing::post(attachments_http::upload).layer(
+                axum::extract::DefaultBodyLimit::max(attachments_http::MAX_UPLOAD_BODY_BYTES),
+            ),
         )
         .route(
             "/api/attachments/cancel",
