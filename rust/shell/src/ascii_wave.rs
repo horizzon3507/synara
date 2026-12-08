@@ -15,8 +15,8 @@ const PATCH_THRESHOLD_LOW: f64 = 0.4;
 const PATCH_THRESHOLD_HIGH: f64 = 0.78;
 const INK_ALPHA_MAX: f64 = 0.18;
 
-pub const ASCII_SCENE_WIDTH: f32 = 1024.0;
-pub const ASCII_SCENE_HEIGHT: f32 = 832.0;
+pub const ASCII_TILE_WIDTH: f32 = 1024.0;
+pub const ASCII_TILE_HEIGHT: f32 = 832.0;
 
 #[inline]
 fn smoothstep(edge0: f64, edge1: f64, value: f64) -> f64 {
@@ -94,11 +94,11 @@ fn atlas() -> &'static image::RgbaImage {
 }
 
 /// Build the single backing bitmap at logical resolution. `ink` is the theme ink RGB.
-/// The hero applies the upstream center fade analytically; keeping it out of this small
-/// scene lets Rune retain one cached shelf texture instead of re-uploading a full-pane bitmap.
+/// The hero applies the upstream center fade analytically; keeping it out of this
+/// shelf-sized tile lets Rune retain one cached shelf texture instead of re-uploading a full-pane bitmap.
 pub fn build_ascii_wave(ink: (u8, u8, u8)) -> AsciiWave {
-    let pane_w = ASCII_SCENE_WIDTH as f64;
-    let pane_h = ASCII_SCENE_HEIGHT as f64;
+    let pane_w = ASCII_TILE_WIDTH as f64;
+    let pane_h = ASCII_TILE_HEIGHT as f64;
     let width = (pane_w * SCALE as f64).round().max(1.0) as usize;
     let height = (pane_h * SCALE as f64).round().max(1.0) as usize;
     let cols = (pane_w / FONT_CELL_W_LOGICAL).ceil().max(1.0) as usize;
@@ -167,7 +167,7 @@ mod tests {
     }
 
     #[test]
-    fn wave_scene_has_sparse_visible_glyph_cells() {
+    fn wave_tile_has_sparse_visible_glyph_cells() {
         let wave = build_ascii_wave((245, 245, 245));
         assert_eq!(wave.width, 1024);
         assert_eq!(wave.height, 832);
