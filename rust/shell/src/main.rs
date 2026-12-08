@@ -11008,7 +11008,7 @@ fn app_shell(s: &ShellState, k: &Kit, win_h: f32) -> El {
         col().key("main")
             .grow(1.0)
             .min_h(0.0)
-            .child(if s.selected_thread.is_some() && !s.messages.is_empty() {
+            .child(if s.selected_thread.is_some() {
                 transcript(s, &k, win_h)
             } else {
                 hero(s, &k, win_h)
@@ -11030,7 +11030,7 @@ fn app_shell(s: &ShellState, k: &Kit, win_h: f32) -> El {
                                 .child(text(s.status.clone()).font(type_::LABEL).color(crate::theme::c("#f59e0b")))
                                 .into()
                         })
-                        .child(if s.selected_thread.is_some() && !s.messages.is_empty() {
+                        .child(if s.selected_thread.is_some() {
                             composer::composer_wrap(s, &crate::theme::of(s.dark_theme))
                         } else {
                             el().key("composer-in-hero").h(0.0).into()

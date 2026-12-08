@@ -882,6 +882,21 @@ fn pill_composer_presents_attachment_chips() {
 }
 
 #[test]
+fn selected_thread_stays_on_thread_surface_while_loading() {
+    let mut s = crate::state::ShellState::default();
+    s.dark_theme = true;
+    s.tour_step = -1;
+    s.surface = "chat".into();
+    s.selected_thread = Some("loading-thread".into());
+    s.messages.clear();
+
+    let mut rt = rune::Runtime::new(s, crate::view, (1200.0, 800.0), rune::Env::new(true, 1.0));
+    rt.frame(0.0);
+    assert!(rt.presented("transcript").is_some());
+    assert!(rt.presented("hero").is_none());
+}
+
+#[test]
 fn create_project_dialog_presents_inputs_and_actions() {
     let mut s = crate::state::ShellState::default();
     s.dark_theme = true;
