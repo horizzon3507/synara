@@ -196,6 +196,7 @@ fn claim_staged(
 
 fn live_managed_attachment_references(
     conn: &rusqlite::Connection,
+    excluding_thread_id: &str,
 ) -> Option<std::collections::HashSet<String>> {
     let mut stmt = conn
         .prepare(
@@ -204,11 +205,31 @@ fn live_managed_attachment_references(
              JOIN projection_threads t ON t.thread_id = m.thread_id \
              JOIN json_each(COALESCE(m.attachments_json, '[]')) a \
              WHERE t.deleted_at IS NULL \
+               AND m.thread_id <> ?1 \
                AND json_extract(a.value, '$.id') LIKE 'att_v2_%'",
         )
         .ok()?;
     let rows = stmt
-        .query_map([], |row| row.get::<_, String>(0))
+        .query_map(params![excluding_thread_id], |row| row.get::<_, String>(0))
+        .ok()?;
+    rows.collect::<Result<std::collections::HashSet<_>, _>>().ok()
+}
+
+fn thread_managed_attachment_references(
+    conn: &rusqlite::Connection,
+    thread_id: &str,
+) -> Option<std::collections::HashSet<String>> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT DISTINCT json_extract(a.value, '$.id') \
+             FROM projection_thread_messages m \
+             JOIN json_each(COALESCE(m.attachments_json, '[]')) a \
+             WHERE m.thread_id = ?1 \
+               AND json_extract(a.value, '$.id') LIKE 'att_v2_%'",
+        )
+        .ok()?;
+    let rows = stmt
+        .query_map(params![thread_id], |row| row.get::<_, String>(0))
         .ok()?;
     rows.collect::<Result<std::collections::HashSet<_>, _>>().ok()
 }
@@ -232,7 +253,8 @@ pub(crate) fn mark_thread_attachments_for_cleanup(
 ) {
     ensure_managed_schema(conn);
     let now = now_iso();
-    let retained = live_managed_attachment_references(conn);
+    let retained = live_managed_attachment_references(conn, thread_id);
+    let removed = thread_managed_attachment_references(conn, thread_id);
     if let Ok(mut stmt) = conn.prepare(
         "SELECT attachment_id, state FROM managed_attachment_blobs WHERE owner_thread_id=?1 AND state <> 'deleted'",
     ) {
@@ -252,18 +274,16 @@ pub(crate) fn mark_thread_attachments_for_cleanup(
         }
     }
     // Forks, handoffs and sidechats copy attachment metadata without copying
-    // the managed blob row. Recompute global references after every deletion so
-    // a blob retained for a copied message is retired once its last live
-    // transcript reference disappears.
-    if let Some(refs) = retained.as_ref()
-        && let Ok(mut stmt) =
-            conn.prepare("SELECT attachment_id FROM managed_attachment_blobs WHERE state='claimed'")
-    {
-        if let Ok(rows) = stmt.query_map([], |row| row.get::<_, String>(0)) {
-            for attachment_id in rows.flatten() {
-                if !refs.contains(&attachment_id) {
-                    mark_attachment_for_cleanup(conn, &attachment_id, reason, &now);
-                }
+    // the managed blob row. Retire only references removed with this thread;
+    // unrelated claimed rows may be temporarily unreferenced while projection
+    // repair replays a rollback and must not be swept here.
+    if let (Some(refs), Some(removed_refs)) = (retained.as_ref(), removed.as_ref()) {
+        for attachment_id in removed_refs {
+            if !refs.contains(attachment_id) {
+                let _ = conn.execute(
+                    "UPDATE managed_attachment_blobs SET state='deleting', delete_reason=COALESCE(delete_reason,?2), delete_requested_at=COALESCE(delete_requested_at,?3), updated_at=?3 WHERE attachment_id=?1 AND state='claimed'",
+                    params![attachment_id, reason, now],
+                );
             }
         }
     }
@@ -823,6 +843,44 @@ mod tests {
             )
             .unwrap();
         assert_eq!(state, "deleting");
+    }
+
+    #[test]
+    fn thread_cleanup_does_not_sweep_unrelated_temporarily_unreferenced_blobs() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        ensure_managed_schema(&conn);
+        projection_tables(&conn);
+        conn.execute(
+            "INSERT INTO projection_threads (thread_id, deleted_at) VALUES ('deleted-thread', 'now'), ('repair-thread', NULL)",
+            [],
+        )
+        .unwrap();
+        for (id, thread) in [
+            ("att_v2_owned_by_deleted", "deleted-thread"),
+            ("att_v2_unrelated_repair", "repair-thread"),
+        ] {
+            conn.execute(
+                "INSERT INTO managed_attachment_blobs (attachment_id, owner_thread_id, owner_kind, owner_id, kind, original_name, mime_type, reserved_bytes, size_bytes, sha256, relative_path, state, created_at, updated_at) VALUES (?1,?2,'local-loopback','local-loopback','image','a.png','image/png',1,1,'x',?3,'claimed','now','now')",
+                params![id, thread, format!("objects/aa/{id}.png")],
+            ).unwrap();
+        }
+
+        mark_thread_attachments_for_cleanup(&conn, "deleted-thread", "thread-deleted");
+
+        let states: Vec<(String, String)> = conn
+            .prepare("SELECT attachment_id, state FROM managed_attachment_blobs ORDER BY attachment_id")
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .map(|row| row.unwrap())
+            .collect();
+        assert_eq!(
+            states,
+            vec![
+                ("att_v2_owned_by_deleted".to_string(), "deleting".to_string()),
+                ("att_v2_unrelated_repair".to_string(), "claimed".to_string()),
+            ]
+        );
     }
 
     #[test]
