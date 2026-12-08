@@ -417,10 +417,32 @@ fn latest_turn_count(conn: &Connection, thread_id: &str) -> i64 {
 /// precomputed diff blobs for `checkpoint_diff_blobs` (turn range and full
 /// thread range). Runs synchronously; callers spawn it off the runner thread.
 pub(crate) fn capture_turn_checkpoint(thread_id: &str, turn_id: &str, root: PathBuf) {
-    let _ = capture_turn_checkpoint_inner(thread_id, turn_id, &root);
+    capture_turn_checkpoint_with_status(thread_id, turn_id, root, "ready");
 }
 
-fn capture_turn_checkpoint_inner(thread_id: &str, turn_id: &str, root: &Path) -> Result<(), WsErr> {
+pub(crate) fn status_for_terminal_turn_state(state: &str) -> &'static str {
+    match state {
+        "interrupted" | "cancelled" => "missing",
+        "error" | "failed" => "error",
+        _ => "ready",
+    }
+}
+
+pub(crate) fn capture_turn_checkpoint_with_status(
+    thread_id: &str,
+    turn_id: &str,
+    root: PathBuf,
+    checkpoint_status: &str,
+) {
+    let _ = capture_turn_checkpoint_inner(thread_id, turn_id, &root, checkpoint_status);
+}
+
+fn capture_turn_checkpoint_inner(
+    thread_id: &str,
+    turn_id: &str,
+    root: &Path,
+    checkpoint_status: &str,
+) -> Result<(), WsErr> {
     if !is_git_repo(root) {
         return Ok(());
     }
@@ -470,6 +492,12 @@ fn capture_turn_checkpoint_inner(thread_id: &str, turn_id: &str, root: &Path) ->
     } else {
         prev_ref
     };
+    let baseline_exists = checkpoint_ref_exists(root, &from_ref);
+    let effective_checkpoint_status = if baseline_exists {
+        checkpoint_status
+    } else {
+        "missing"
+    };
     let diff = diff_refs(root, &from_ref, &reference).unwrap_or_default();
     let diff_ignore_whitespace =
         diff_refs_with_options(root, &from_ref, &reference, true).unwrap_or_default();
@@ -479,9 +507,16 @@ fn capture_turn_checkpoint_inner(thread_id: &str, turn_id: &str, root: &Path) ->
 
     conn.execute(
         "UPDATE projection_turns SET checkpoint_turn_count = ?3, checkpoint_ref = ?4, \
-         checkpoint_status = 'ready', checkpoint_files_json = ?5 \
+         checkpoint_status = ?6, checkpoint_files_json = ?5 \
          WHERE thread_id = ?1 AND turn_id = ?2",
-        params![thread_id, turn_id, turn_count, reference, files_json],
+        params![
+            thread_id,
+            turn_id,
+            turn_count,
+            reference,
+            files_json,
+            effective_checkpoint_status
+        ],
     )
     .map_err(|e| err(format!("checkpoint projection: {e}")))?;
 
@@ -876,6 +911,16 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+
+
+    #[test]
+    fn terminal_turn_states_map_to_upstream_checkpoint_statuses() {
+        assert_eq!(status_for_terminal_turn_state("completed"), "ready");
+        assert_eq!(status_for_terminal_turn_state("interrupted"), "missing");
+        assert_eq!(status_for_terminal_turn_state("cancelled"), "missing");
+        assert_eq!(status_for_terminal_turn_state("error"), "error");
+        assert_eq!(status_for_terminal_turn_state("failed"), "error");
+    }
 
     #[test]
     fn diff_blob_encoding_preserves_both_whitespace_modes() {

@@ -1923,13 +1923,13 @@ fn run_turn(thread_id: &str, message_id: &str, text: &str, cwd: &str) -> Result<
                 None,
             );
             set_turn_state(&conn, thread_id, &turn_id, state, true)?;
-            if state == "completed" {
-                crate::checkpointing::capture_turn_checkpoint(
-                    thread_id,
-                    &turn_id,
-                    std::path::PathBuf::from(&cwd),
-                );
-            }
+            let checkpoint_status = crate::checkpointing::status_for_terminal_turn_state(state);
+            crate::checkpointing::capture_turn_checkpoint_with_status(
+                thread_id,
+                &turn_id,
+                std::path::PathBuf::from(&cwd),
+                checkpoint_status,
+            );
             set_session(
                 &conn,
                 thread_id,
@@ -1962,6 +1962,13 @@ fn run_turn(thread_id: &str, message_id: &str, text: &str, cwd: &str) -> Result<
                 Some(&format!("{:?}", e)),
             );
             set_turn_state(&conn, thread_id, &turn_id, state, true)?;
+            let checkpoint_status = crate::checkpointing::status_for_terminal_turn_state(state);
+            crate::checkpointing::capture_turn_checkpoint_with_status(
+                thread_id,
+                &turn_id,
+                std::path::PathBuf::from(&cwd),
+                checkpoint_status,
+            );
             // Usage-limit evidence: schedule automatic recovery while the
             // session still carries the active turn (`source` requires it).
             if !cancelled_flag {
