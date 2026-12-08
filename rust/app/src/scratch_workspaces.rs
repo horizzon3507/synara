@@ -111,6 +111,46 @@ pub(crate) fn scratch_workspaces_root() -> Option<PathBuf> {
 }
 
 #[cfg(unix)]
+fn existing_private_dir(path: &Path) -> bool {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let Ok(metadata) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    metadata.is_dir()
+        && !metadata.file_type().is_symlink()
+        && metadata.uid() == unsafe { libc::getuid() }
+        && metadata.permissions().mode() & 0o777 == 0o700
+}
+
+#[cfg(not(unix))]
+fn existing_private_dir(path: &Path) -> bool {
+    std::fs::symlink_metadata(path)
+        .map(|metadata| metadata.is_dir() && !metadata.file_type().is_symlink())
+        .unwrap_or(false)
+}
+
+fn existing_thread_workspace_in_home(thread_id: &str, home: &Path) -> Option<PathBuf> {
+    let cache = cache_root(home);
+    let owner_container = cache.join(format!(".synara-{}", owner_segment(home)));
+    let root = scratch_workspaces_root_in_home(home);
+    let workspace = root.join(workspace_segment(thread_id));
+    for path in [&cache, &owner_container, &root, &workspace] {
+        if !existing_private_dir(path) {
+            return None;
+        }
+    }
+    Some(workspace)
+}
+
+/// Return the thread scratch cwd only when it already exists as a valid
+/// private workspace. Unlike `ensure_thread_workspace`, this never creates a
+/// directory merely because a read or checkpoint operation looked at a chat.
+pub(crate) fn existing_thread_workspace(thread_id: &str) -> Option<PathBuf> {
+    let home = home_dir()?;
+    existing_thread_workspace_in_home(thread_id, &home)
+}
+
+#[cfg(unix)]
 fn ensure_private_dir(path: &Path) -> std::io::Result<()> {
     use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 
@@ -199,6 +239,26 @@ mod tests {
         assert_ne!(stable, beta);
         assert!(stable.to_string_lossy().contains("synara"));
         assert!(beta.to_string_lossy().contains("beta"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn existing_scratch_workspace_requires_private_chain() {
+        let base = std::env::temp_dir().join(format!(
+            "synara-scratch-existing-{}-{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default()
+        ));
+        let home = base.join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        assert!(existing_thread_workspace_in_home("thread/one", &home).is_none());
+        let workspace = ensure_thread_workspace_in_home("thread/one", &home)
+            .expect("scratch workspace created");
+        assert_eq!(
+            existing_thread_workspace_in_home("thread/one", &home),
+            Some(workspace)
+        );
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[cfg(unix)]

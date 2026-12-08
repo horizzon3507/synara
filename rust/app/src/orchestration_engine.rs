@@ -2960,6 +2960,10 @@ pub(crate) fn resolve_thread_workspace_cwd(
             worktree_path.as_deref(),
             working_directory.as_deref(),
         )
+        .or_else(|| {
+            crate::scratch_workspaces::existing_thread_workspace(thread_id)
+                .map(|path| path.to_string_lossy().into_owned())
+        })
     })
 }
 
