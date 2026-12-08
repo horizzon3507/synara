@@ -3222,6 +3222,14 @@ fn thread_turn_start(command: &Map<String, Value>) -> Result<Value, WsErr> {
         ],
     )
     .map_err(|e| err(format!("insert message: {e}")))?;
+    let attachment_ids = managed_attachment_ids(&attachments);
+    if !attachment_ids.is_empty() {
+        crate::attachments_http::claim_attachments_for_message(
+            &message_id,
+            &thread_id,
+            &attachment_ids,
+        );
+    }
 
     let mut sets: Vec<(&'static str, Value)> = Vec::new();
     let created_v = json!(created_at);
@@ -8482,6 +8490,18 @@ fn sidechat_expire(command: &Map<String, Value>) -> Result<Value, WsErr> {
 
 // ---- thread.messages.import / message.* ----
 
+fn managed_attachment_ids(attachments: &Value) -> Vec<String> {
+    attachments
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|a| a.get("id").and_then(Value::as_str).map(str::to_string))
+                .filter(|id| id.starts_with("att_v2_"))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 fn project_message_sent(conn: &Connection, thread_id: &str, p: &Value) -> Result<(), WsErr> {
     let g = |k: &str| p.get(k).cloned().unwrap_or(Value::Null);
     let message_id = g("messageId");
@@ -8552,16 +8572,10 @@ fn project_message_sent(conn: &Connection, thread_id: &str, p: &Value) -> Result
     // Managed attachment claim: a persisted message carrying attachment ids
     // claims the staged blobs so the sweep never reclaims media a turn
     // actually references — mirrors upstream claim semantics.
-    if let Some(arr) = g("attachments").as_array() {
-        let ids: Vec<String> = arr
-            .iter()
-            .filter_map(|a| a.get("id").and_then(Value::as_str).map(str::to_string))
-            .filter(|id| id.starts_with("att_v2_"))
-            .collect();
-        if !ids.is_empty() {
-            if let Some(mid) = message_id.as_str() {
-                crate::attachments_http::claim_attachments_for_message(mid, thread_id, &ids);
-            }
+    let ids = managed_attachment_ids(&g("attachments"));
+    if !ids.is_empty() {
+        if let Some(mid) = message_id.as_str() {
+            crate::attachments_http::claim_attachments_for_message(mid, thread_id, &ids);
         }
     }
     Ok(())
