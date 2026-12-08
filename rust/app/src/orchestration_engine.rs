@@ -2921,9 +2921,26 @@ pub(crate) fn resolve_thread_workspace_cwd_values(
     working_directory.or(project_cwd)
 }
 
-fn capture_pre_turn_checkpoint(thread_id: &str, message_id: &str, cwd: &str) {
+fn mark_started_without_git_workspace(
+    conn: &rusqlite::Connection,
+    thread_id: &str,
+    message_id: &str,
+) {
+    let _ = conn.execute(
+        "UPDATE projection_turns SET started_without_git_workspace = 1          WHERE thread_id = ?1 AND pending_message_id = ?2 AND state = 'pending'",
+        params![thread_id, message_id],
+    );
+}
+
+fn capture_pre_turn_checkpoint(
+    conn: &rusqlite::Connection,
+    thread_id: &str,
+    message_id: &str,
+    cwd: &str,
+) {
     let root = std::path::Path::new(cwd);
     if !crate::checkpointing::is_git_repo(root) {
+        mark_started_without_git_workspace(conn, thread_id, message_id);
         return;
     }
     if let Err(error) = crate::checkpointing::capture_message_start(root, thread_id, message_id) {
@@ -3521,7 +3538,7 @@ fn thread_turn_start(command: &Map<String, Value>) -> Result<Value, WsErr> {
             let cwd = resolve_thread_provider_cwd(&conn, &thread_id);
             if let Some(cwd) = cwd {
                 if dispatch_mode != "steer" {
-                    capture_pre_turn_checkpoint(&thread_id, &message_id, &cwd);
+                    capture_pre_turn_checkpoint(&conn, &thread_id, &message_id, &cwd);
                 }
                 let pname = provider.clone().expect("supported provider");
                 if crate::codex_runner::supports_provider(&pname) {
@@ -4346,7 +4363,7 @@ pub(crate) fn continue_queued_turn(thread_id: &str) {
         return;
     };
     if queued_dispatch_mode != "steer" {
-        capture_pre_turn_checkpoint(thread_id, &message_id, &cwd);
+        capture_pre_turn_checkpoint(&conn, thread_id, &message_id, &cwd);
     }
     let tid = thread_id.to_string();
     if crate::codex_runner::supports_provider(&provider) {
@@ -7587,7 +7604,7 @@ fn dispatch_queued(command: &Map<String, Value>) -> Result<Value, WsErr> {
             .ok();
         let cwd = resolve_thread_provider_cwd(&conn, &thread_id);
         if let (Some((message_id, text)), Some(cwd)) = (message, cwd) {
-            capture_pre_turn_checkpoint(&thread_id, &message_id, &cwd);
+            capture_pre_turn_checkpoint(&conn, &thread_id, &message_id, &cwd);
             let pname = provider.clone().expect("supported provider");
             if crate::codex_runner::supports_provider(&pname) {
                 crate::codex_runner::start_turn(thread_id.clone(), message_id, text, cwd);
@@ -10595,7 +10612,7 @@ mod runtime_mode_tests {
 
 #[cfg(test)]
 mod workspace_resolution_tests {
-    use super::resolve_thread_workspace_cwd_values;
+    use super::{mark_started_without_git_workspace, resolve_thread_workspace_cwd_values};
 
     #[test]
     fn local_threads_prefer_their_working_directory() {
@@ -10609,6 +10626,36 @@ mod workspace_resolution_tests {
             ),
             Some("/repo/subproject".to_string())
         );
+    }
+
+
+    #[test]
+    fn non_git_turn_start_marks_pending_workspace_classification() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE projection_turns (
+              thread_id TEXT,
+              turn_id TEXT,
+              pending_message_id TEXT,
+              state TEXT,
+              started_without_git_workspace INTEGER NOT NULL DEFAULT 0
+            )",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO projection_turns              (thread_id, turn_id, pending_message_id, state, started_without_git_workspace)              VALUES ('t', NULL, 'm', 'pending', 0)",
+            [],
+        )
+        .unwrap();
+        mark_started_without_git_workspace(&conn, "t", "m");
+        let marked: i64 = conn
+            .query_row(
+                "SELECT started_without_git_workspace FROM projection_turns                  WHERE thread_id = 't' AND pending_message_id = 'm'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(marked, 1);
     }
 
     #[test]
