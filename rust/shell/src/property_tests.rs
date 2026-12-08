@@ -1013,6 +1013,20 @@ fn wide_home_ascii_backdrop_uses_bounded_permuted_variants() {
     let first_block: Vec<_> = (0..4).map(|col| crate::hero_tile_variant(col, 0)).collect();
     let second_block: Vec<_> = (0..4).map(|col| crate::hero_tile_variant(col + 4, 0)).collect();
     assert_ne!(first_block, second_block, "adjacent macroblocks must not reuse one obvious tile order");
+
+    assert_eq!(crate::hero_tile_variant(7, 0), crate::hero_tile_variant(2, 3), "regression positions should exercise a repeated variant");
+    assert_ne!(
+        crate::hero_tile_phase(7, 0, 9),
+        crate::hero_tile_phase(2, 3, 9),
+        "a repeated variant must not repeat the exact same toroidal crop"
+    );
+    let mut phases = std::collections::HashSet::new();
+    for row in 0..9 {
+        for col in 0..9 {
+            let phase = crate::hero_tile_phase(col, row, 9);
+            assert!(phases.insert((phase.0 as i32, phase.1 as i32)), "duplicate phase at {col},{row}");
+        }
+    }
 }
 
 #[cfg(target_os = "linux")]

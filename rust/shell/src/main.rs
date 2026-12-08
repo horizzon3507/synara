@@ -1937,6 +1937,18 @@ fn hero_tile_variant(col_i: usize, row_i: usize) -> usize {
     py * 4 + px
 }
 
+fn hero_tile_phase(col_i: usize, row_i: usize, cols: usize) -> (f32, f32) {
+    // A variant necessarily recurs on large windows, but the exact drawn crop
+    // must not. 197 is coprime with 512, so the first 512 cells receive unique
+    // positions in the 32×16 toroidal glyph-cell phase space.
+    let cell = row_i * cols + col_i;
+    let phase = (cell * 197) % 512;
+    (
+        ((phase % 32) * 8) as f32,
+        (((phase / 32) % 16) * 13) as f32,
+    )
+}
+
 fn hero_backdrop(dark: bool, win_h: f32, pane_width: f32) -> El {
     let width = pane_width.max(1.0);
     let height = (win_h - 44.0).max(1.0);
@@ -1953,13 +1965,14 @@ fn hero_backdrop(dark: bool, win_h: f32, pane_width: f32) -> El {
             let w = (width - x).min(tile_w);
             let h = (height - y).min(tile_h);
             let variant = hero_tile_variant(col_i, row_i) % tiles.len();
+            let (x_phase, y_phase) = hero_tile_phase(col_i, row_i, cols);
             segments.push(
                 el().key(format!("hero-backdrop-tile-{col_i}-{row_i}"))
                     .pin(Some(x), Some(y), None, None)
                     .size(w, h)
                     .pixels_wrap(
                         &tiles[variant],
-                        [0.0, 0.0, tile_w, tile_h],
+                        [-x_phase, -y_phase, tile_w, tile_h],
                         rune::PixelsWrap::Repeat,
                     ),
             );
