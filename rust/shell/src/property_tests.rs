@@ -731,6 +731,23 @@ fn rich_composer_mentions_browser_dock_and_provider_quota() {
     let _ = std::fs::remove_dir_all(&project_root);
 }
 
+
+#[test]
+fn system_theme_uses_last_known_portal_preference() {
+    let mut s = crate::state::ShellState::default();
+    s.theme_mode = "dark".into();
+    s.dark_theme = true;
+    crate::remember_portal_dark_theme(&mut s, false);
+    assert!(s.dark_theme, "manual Dark must override the portal value");
+
+    s.theme_mode = "system".into();
+    s.dark_theme = crate::system_theme_dark(&s);
+    assert!(!s.dark_theme, "System must reuse the cached portal preference");
+
+    crate::remember_portal_dark_theme(&mut s, true);
+    assert!(s.dark_theme, "a later portal change must apply while System is selected");
+}
+
 #[test]
 fn composer_typed_text_uses_theme_ink_in_light_mode() {
     let mut s = crate::state::ShellState::default();

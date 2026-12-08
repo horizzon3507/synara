@@ -249,6 +249,7 @@ mod state {
         pub dark_theme: bool,
         pub window_translucent: bool,
         pub theme_mode: String,
+        pub portal_dark_theme: Option<bool>,
         pub tour_step: i32,
         pub transcript_visible_limit: usize,
     }
@@ -573,6 +574,7 @@ mod state {
                 dark_theme: crate::system_dark_mode(),
                 window_translucent: !matches!(crate::linux_desktop::window_translucency(), crate::linux_desktop::WindowTranslucency::Opaque),
                 theme_mode: "system".to_string(),
+                portal_dark_theme: None,
                 tour_step: if crate::tour_seen() { -1 } else { 0 },
                 transcript_visible_limit: 80,
             }
@@ -7703,7 +7705,7 @@ fn theme_thumb(kind: &str, active: bool, current_dark: bool, k: &Kit) -> El {
             s.dark_theme = match kind_owned.as_str() {
                 "Light" => false,
                 "Dark" => true,
-                _ => crate::system_dark_mode(),
+                _ => crate::system_theme_dark(s),
             };
             let scheme = match kind_owned.as_str() {
                 "Light" => rune::ColorScheme::Light,
@@ -10908,6 +10910,17 @@ pub fn system_dark_mode() -> bool {
     true
 }
 
+fn remember_portal_dark_theme(s: &mut ShellState, dark: bool) {
+    s.portal_dark_theme = Some(dark);
+    if s.theme_mode == "system" {
+        s.dark_theme = dark;
+    }
+}
+
+fn system_theme_dark(s: &ShellState) -> bool {
+    s.portal_dark_theme.unwrap_or_else(system_dark_mode)
+}
+
 fn ui_font_family() -> &'static str {
     if cfg!(target_os = "macos") {
         ".AppleSystemUIFont"
@@ -10940,13 +10953,8 @@ fn watch_system_appearance(handle: rune::AppHandle<ShellState>) -> rune::Desktop
     rune::desktop_setting("org.freedesktop.appearance", "color-scheme", move |value| {
         let Some(scheme) = value.as_i64() else { return };
         let dark = scheme == 1;
-        handle.update_if(move |s, _tx| {
-            if s.theme_mode == "system" && s.dark_theme != dark {
-                s.dark_theme = dark;
-                true
-            } else {
-                false
-            }
+        handle.update(move |s, _tx| {
+            remember_portal_dark_theme(s, dark);
         });
     })
 }
