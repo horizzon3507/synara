@@ -194,6 +194,37 @@ fn claim_staged(
     ).unwrap_or(0) == 1
 }
 
+fn live_managed_attachment_references(
+    conn: &rusqlite::Connection,
+) -> Option<std::collections::HashSet<String>> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT DISTINCT json_extract(a.value, '$.id') \
+             FROM projection_thread_messages m \
+             JOIN projection_threads t ON t.thread_id = m.thread_id \
+             JOIN json_each(COALESCE(m.attachments_json, '[]')) a \
+             WHERE t.deleted_at IS NULL \
+               AND json_extract(a.value, '$.id') LIKE 'att_v2_%'",
+        )
+        .ok()?;
+    let rows = stmt
+        .query_map([], |row| row.get::<_, String>(0))
+        .ok()?;
+    rows.collect::<Result<std::collections::HashSet<_>, _>>().ok()
+}
+
+fn mark_attachment_for_cleanup(
+    conn: &rusqlite::Connection,
+    attachment_id: &str,
+    reason: &str,
+    now: &str,
+) {
+    let _ = conn.execute(
+        "UPDATE managed_attachment_blobs SET state='deleting', delete_reason=COALESCE(delete_reason,?2), delete_requested_at=COALESCE(delete_requested_at,?3), updated_at=?3 WHERE attachment_id=?1 AND state <> 'deleted'",
+        params![attachment_id, reason, now],
+    );
+}
+
 pub(crate) fn mark_thread_attachments_for_cleanup(
     conn: &rusqlite::Connection,
     thread_id: &str,
@@ -201,10 +232,41 @@ pub(crate) fn mark_thread_attachments_for_cleanup(
 ) {
     ensure_managed_schema(conn);
     let now = now_iso();
-    let _ = conn.execute(
-        "UPDATE managed_attachment_blobs SET state='deleting', delete_reason=COALESCE(delete_reason,?2), delete_requested_at=COALESCE(delete_requested_at,?3), updated_at=?3 WHERE owner_thread_id=?1 AND state <> 'deleted'",
-        params![thread_id, reason, now],
-    );
+    let retained = live_managed_attachment_references(conn);
+    if let Ok(mut stmt) = conn.prepare(
+        "SELECT attachment_id, state FROM managed_attachment_blobs WHERE owner_thread_id=?1 AND state <> 'deleted'",
+    ) {
+        if let Ok(rows) = stmt.query_map(params![thread_id], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        }) {
+            for row in rows.flatten() {
+                let (attachment_id, state) = row;
+                if state != "claimed"
+                    || retained
+                        .as_ref()
+                        .is_some_and(|refs| !refs.contains(&attachment_id))
+                {
+                    mark_attachment_for_cleanup(conn, &attachment_id, reason, &now);
+                }
+            }
+        }
+    }
+    // Forks, handoffs and sidechats copy attachment metadata without copying
+    // the managed blob row. Recompute global references after every deletion so
+    // a blob retained for a copied message is retired once its last live
+    // transcript reference disappears.
+    if let Some(refs) = retained.as_ref()
+        && let Ok(mut stmt) =
+            conn.prepare("SELECT attachment_id FROM managed_attachment_blobs WHERE state='claimed'")
+    {
+        if let Ok(rows) = stmt.query_map([], |row| row.get::<_, String>(0)) {
+            for attachment_id in rows.flatten() {
+                if !refs.contains(&attachment_id) {
+                    mark_attachment_for_cleanup(conn, &attachment_id, reason, &now);
+                }
+            }
+        }
+    }
 }
 
 pub(crate) fn claim_attachments_for_message(
@@ -561,6 +623,14 @@ pub async fn serve(Path(id): Path<String>, headers: axum::http::HeaderMap) -> Re
 mod tests {
     use super::*;
 
+    fn projection_tables(conn: &rusqlite::Connection) {
+        conn.execute_batch(
+            "CREATE TABLE projection_threads (thread_id TEXT PRIMARY KEY, deleted_at TEXT);
+             CREATE TABLE projection_thread_messages (message_id TEXT, thread_id TEXT, attachments_json TEXT);",
+        )
+        .unwrap();
+    }
+
     #[test]
     fn thread_segment_matches_upstream_rules() {
         assert_eq!(safe_thread_segment("abc-def").as_deref(), Some("abc-def"));
@@ -667,10 +737,21 @@ mod tests {
     fn thread_cleanup_marks_only_that_threads_live_blobs() {
         let conn = rusqlite::Connection::open_in_memory().unwrap();
         ensure_managed_schema(&conn);
+        projection_tables(&conn);
+        conn.execute(
+            "INSERT INTO projection_threads (thread_id, deleted_at) VALUES ('thread-1', 'now'), ('thread-2', NULL)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO projection_thread_messages (message_id, thread_id, attachments_json) VALUES ('m-other', 'thread-2', '[{\"id\":\"att_v2_other\"}]')",
+            [],
+        )
+        .unwrap();
         for (id, thread, state) in [
-            ("att-claimed", "thread-1", "claimed"),
-            ("att-staged", "thread-1", "staged"),
-            ("att-other", "thread-2", "claimed"),
+            ("att_v2_claimed", "thread-1", "claimed"),
+            ("att_v2_staged", "thread-1", "staged"),
+            ("att_v2_other", "thread-2", "claimed"),
         ] {
             conn.execute(
                 "INSERT INTO managed_attachment_blobs (attachment_id, owner_thread_id, owner_kind, owner_id, kind, original_name, mime_type, reserved_bytes, size_bytes, sha256, relative_path, state, created_at, updated_at) VALUES (?1,?2,'local-loopback','local-loopback','image','a.png','image/png',1,1,'x',?3,?4,'now','now')",
@@ -690,11 +771,58 @@ mod tests {
         assert_eq!(
             states,
             vec![
-                ("att-claimed".to_string(), "deleting".to_string(), Some("thread-deleted".to_string())),
-                ("att-other".to_string(), "claimed".to_string(), None),
-                ("att-staged".to_string(), "deleting".to_string(), Some("thread-deleted".to_string())),
+                ("att_v2_claimed".to_string(), "deleting".to_string(), Some("thread-deleted".to_string())),
+                ("att_v2_other".to_string(), "claimed".to_string(), None),
+                ("att_v2_staged".to_string(), "deleting".to_string(), Some("thread-deleted".to_string())),
             ]
         );
+    }
+
+    #[test]
+    fn copied_attachment_reference_survives_source_delete_until_last_reference() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        ensure_managed_schema(&conn);
+        projection_tables(&conn);
+        conn.execute(
+            "INSERT INTO projection_threads (thread_id, deleted_at) VALUES ('source', 'now'), ('fork', NULL)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO projection_thread_messages (message_id, thread_id, attachments_json) VALUES ('m-fork', 'fork', '[{\"id\":\"att_v2_shared\"}]')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO managed_attachment_blobs (attachment_id, owner_thread_id, owner_kind, owner_id, kind, original_name, mime_type, reserved_bytes, size_bytes, sha256, relative_path, state, created_at, updated_at) VALUES ('att_v2_shared','source','local-loopback','local-loopback','image','a.png','image/png',1,1,'x','objects/aa/att_v2_shared.png','claimed','now','now')",
+            [],
+        )
+        .unwrap();
+
+        mark_thread_attachments_for_cleanup(&conn, "source", "thread-deleted");
+        let state: String = conn
+            .query_row(
+                "SELECT state FROM managed_attachment_blobs WHERE attachment_id='att_v2_shared'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(state, "claimed");
+
+        conn.execute(
+            "UPDATE projection_threads SET deleted_at='now' WHERE thread_id='fork'",
+            [],
+        )
+        .unwrap();
+        mark_thread_attachments_for_cleanup(&conn, "fork", "thread-deleted");
+        let state: String = conn
+            .query_row(
+                "SELECT state FROM managed_attachment_blobs WHERE attachment_id='att_v2_shared'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(state, "deleting");
     }
 
     #[test]
