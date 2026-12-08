@@ -594,26 +594,33 @@ fn revert_inner(thread_id: &str, turn_count: i64, root: &Path) -> Result<(), WsE
     );
     let _ = capture(root, &rescue);
 
-    // read-tree --reset -u syncs index and worktree to the checkpoint tree.
-    // Because captures record `git add -A`, every non-ignored file present at
-    // capture time is tracked afterward; `git clean -fd` then removes exactly
-    // the files created after the checkpoint, which is the revert semantic.
-    let reset = Command::new("git")
+    // Upstream `restoreCheckpoint` is intentionally pathspec-scoped to the
+    // thread cwd. A monorepo package thread must not rewrite sibling packages
+    // merely because its checkpoint tree does not track their live edits.
+    let restore = Command::new("git")
         .arg("-C")
         .arg(root)
-        .args(["read-tree", "--reset", "-u", &reference])
+        .args([
+            "restore",
+            "--source",
+            &reference,
+            "--worktree",
+            "--staged",
+            "--",
+            ".",
+        ])
         .output()
-        .map_err(|e| err(format!("read-tree spawn: {e}")))?;
-    if !reset.status.success() {
+        .map_err(|e| err(format!("restore spawn: {e}")))?;
+    if !restore.status.success() {
         return Err(err(format!(
-            "read-tree --reset failed: {}",
-            String::from_utf8_lossy(&reset.stderr).trim()
+            "git restore failed: {}",
+            String::from_utf8_lossy(&restore.stderr).trim()
         )));
     }
     let clean = Command::new("git")
         .arg("-C")
         .arg(root)
-        .args(["clean", "-fd"])
+        .args(["clean", "-fd", "--", "."])
         .output()
         .map_err(|e| err(format!("clean spawn: {e}")))?;
     if !clean.status.success() {
@@ -621,6 +628,20 @@ fn revert_inner(thread_id: &str, turn_count: i64, root: &Path) -> Result<(), WsE
             "git clean failed: {}",
             String::from_utf8_lossy(&clean.stderr).trim()
         )));
+    }
+    if head_commit(root).is_some() {
+        let reset = Command::new("git")
+            .arg("-C")
+            .arg(root)
+            .args(["reset", "--quiet", "--", "."])
+            .output()
+            .map_err(|e| err(format!("reset spawn: {e}")))?;
+        if !reset.status.success() {
+            return Err(err(format!(
+                "git reset failed: {}",
+                String::from_utf8_lossy(&reset.stderr).trim()
+            )));
+        }
     }
     // The rescue ref stays in place — it is the user's only copy of the
     // pre-revert state. Upstream deletes it after the conversation rollback
@@ -689,6 +710,47 @@ mod tests {
         assert!(head_commit(&dir).as_deref() != Some(commit.as_str()));
         let status = git_stdout(&dir, &["status", "--porcelain"]).unwrap();
         assert!(status.contains("new.txt") || status.contains("a.txt"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn revert_inside_monorepo_package_preserves_sibling_worktree_edits() {
+        let dir = temp_repo();
+        std::fs::create_dir_all(dir.join("pkg/a")).unwrap();
+        std::fs::create_dir_all(dir.join("pkg/b")).unwrap();
+        std::fs::write(dir.join("pkg/a/file.txt"), "base").unwrap();
+        std::fs::write(dir.join("pkg/b/file.txt"), "sibling base").unwrap();
+        for args in [
+            vec!["add", "pkg/a/file.txt", "pkg/b/file.txt"],
+            vec!["commit", "-q", "-m", "packages"],
+        ] {
+            let out = Command::new("git")
+                .arg("-C")
+                .arg(&dir)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        }
+        let package = dir.join("pkg/a");
+        std::fs::write(package.join("file.txt"), "captured").unwrap();
+        let reference = ref_for_turn("t", 1);
+        capture(&package, &reference).unwrap();
+        std::fs::write(package.join("file.txt"), "after capture").unwrap();
+        std::fs::write(package.join("new-after-capture.txt"), "new").unwrap();
+        std::fs::write(dir.join("pkg/b/file.txt"), "sibling dirty").unwrap();
+
+        revert_inner("t", 1, &package).unwrap();
+
+        assert_eq!(
+            std::fs::read_to_string(package.join("file.txt")).unwrap(),
+            "captured"
+        );
+        assert!(!package.join("new-after-capture.txt").exists());
+        assert_eq!(
+            std::fs::read_to_string(dir.join("pkg/b/file.txt")).unwrap(),
+            "sibling dirty"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
