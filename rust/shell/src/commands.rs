@@ -1246,6 +1246,7 @@ fn send_message(
             return;
         }
     };
+    let optimistic_attachments = attachments.clone();
     let cmd = json!({
         "type": "thread.turn.start",
         "commandId": uuid(),
@@ -1268,6 +1269,7 @@ fn send_message(
             role: "user".into(),
             body: optimistic,
             created_at: now_iso(),
+            attachments: optimistic_attachments,
         });
     });
     let result = client.call_result("orchestration.dispatchCommand", cmd);

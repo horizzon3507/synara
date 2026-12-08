@@ -363,6 +363,7 @@ mod state {
         pub role: String,
         pub body: String,
         pub created_at: String,
+        pub attachments: Vec<Value>,
     }
 
     #[derive(Clone)]
@@ -594,7 +595,12 @@ mod state {
             .filter_map(|m| {
                 let role = m.get("role").and_then(Value::as_str).unwrap_or("assistant");
                 let body = m.get("text").and_then(Value::as_str).unwrap_or("");
-                if body.trim().is_empty() {
+                let attachments = m
+                    .get("attachments")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                if body.trim().is_empty() && attachments.is_empty() {
                     return None;
                 }
                 let created = m
@@ -608,6 +614,7 @@ mod state {
                         role: role.to_string(),
                         body: body.to_string(),
                         created_at: created,
+                        attachments,
                     },
                 ))
             })
@@ -622,9 +629,9 @@ mod state {
             if local.role != "user" {
                 continue;
             }
-            let present = merged
-                .iter()
-                .any(|m| m.role == local.role && m.body == local.body);
+            let present = merged.iter().any(|m| {
+                m.role == local.role && m.body == local.body && m.attachments == local.attachments
+            });
             if !present {
                 merged.push(local.clone());
             }
@@ -2487,7 +2494,7 @@ fn transcript(s: &ShellState, k: &Kit, win_h: f32) -> El {
             }
         }
         if m.role == "user" {
-            let bubble = col()
+            let mut bubble = col()
                 .key(format!("msg-{i}-bubble"))
                 .w_fit()
                 .max_w(588.0)
@@ -2495,16 +2502,46 @@ fn transcript(s: &ShellState, k: &Kit, win_h: f32) -> El {
                 .fill(user_bubble_fill(s.dark_theme))
                 .radius(16.0)
                 .px(14.0)
-                .py(10.0)
-                .child({
-                // upstream UserMessageCollapsibleText: collapsed clamp at 12 lines
-                // with a Show more/less toggle under the text.
-                let expanded = s.user_msg_expanded.as_deref() == Some(m.created_at.as_str());
-                let t = text(m.body.clone()).font(type_::BODY).color(k.c.text_base).wrap();
-                let t = if !expanded { t.max_lines(12) } else { t };
-                t.max_w(560.0).min_w(0.0)
-            })
-            .child({
+                .py(10.0);
+            if !m.body.trim().is_empty() {
+                bubble = bubble.child({
+                    // upstream UserMessageCollapsibleText: collapsed clamp at 12 lines
+                    // with a Show more/less toggle under the text.
+                    let expanded = s.user_msg_expanded.as_deref() == Some(m.created_at.as_str());
+                    let t = text(m.body.clone()).font(type_::BODY).color(k.c.text_base).wrap();
+                    let t = if !expanded { t.max_lines(12) } else { t };
+                    t.max_w(560.0).min_w(0.0)
+                });
+            }
+            for (attachment_index, attachment) in m.attachments.iter().enumerate() {
+                let label = attachment
+                    .get("name")
+                    .and_then(|value| value.as_str())
+                    .or_else(|| attachment.get("mimeType").and_then(|value| value.as_str()))
+                    .unwrap_or("Attachment")
+                    .to_string();
+                bubble = bubble.child(
+                    row().key(format!("msg-{i}-attachment-{attachment_index}"))
+                        .w_fit()
+                        .max_w(560.0)
+                        .mt(if attachment_index == 0 && m.body.trim().is_empty() { 0.0 } else { 4.0 })
+                        .px(7.0)
+                        .py(3.0)
+                        .gap(5.0)
+                        .items_center()
+                        .radius(9999.0)
+                        .border(1.0, k.c.border_base)
+                        .fill(k.c.layer_01)
+                        .child(rune::icon(&rune_theme_opencode::icons::FILE_DOCUMENT, 10.0).color(k.c.text_muted))
+                        .child(
+                            text(label)
+                                .font(type_::LABEL)
+                                .color(k.c.text_base)
+                                .truncate(),
+                        ),
+                );
+            }
+            let bubble = bubble.child({
                 // rough line estimate: chars per line at 7px/char over the 560 cap
                 let est_lines = (m.body.chars().count() as f32 * 7.0 / 560.0).ceil() as usize + m.body.matches('\n').count();
                 if est_lines > 12 {
@@ -11019,18 +11056,32 @@ fn main() {
         let mut s_typed_dark = base(true);
         s_typed_dark.prompt = rune::TextEdit::new("abc typed in dark mode");
         save("composer-typed-dark", s_typed_dark);
-        let mut s_thread = base(true);
-        s_thread.selected_thread = Some("t1".into());
-        s_thread.messages = vec![
-            state::MessageRow { role: "user".into(), body: "Bring the Rune shell to 1:1 parity with Electron including motion and animations.".into(), created_at: "2026-12-07T21:55:00Z".into() },
-            state::MessageRow { role: "assistant".into(), body: "Wired upstream motion tokens (`220ms ease-out`, stepped spinner, matched tab indicator, popover & dialog pops) and upgraded the composer to multiline auto-grow.".into(), created_at: "2026-12-07T21:56:00Z".into() },
-        ];
-        s_thread.working = true;
-        s_thread.model_explicit = true;
-        s_thread.model_slug = "opencode/deepseek-v4.1-flash".into();
-        s_thread.model_name = "DeepSeek V4.1 Flash".into();
-        s_thread.fast_mode = true;
-        save("thread-dark", s_thread);
+        let thread_fixture = |dark: bool| {
+            let mut s_thread = base(dark);
+            s_thread.selected_thread = Some("t1".into());
+            s_thread.messages = vec![
+                state::MessageRow {
+                    role: "user".into(),
+                    body: "Bring the Rune shell to 1:1 parity with Electron including motion and animations.".into(),
+                    created_at: "2026-12-07T21:55:00Z".into(),
+                    attachments: vec![serde_json::json!({
+                        "id": "att_v2_snapshot",
+                        "type": "image",
+                        "name": "paste-proof.png",
+                        "mimeType": "image/png"
+                    })],
+                },
+                state::MessageRow { role: "assistant".into(), body: "Wired upstream motion tokens (`220ms ease-out`, stepped spinner, matched tab indicator, popover & dialog pops) and upgraded the composer to multiline auto-grow.".into(), created_at: "2026-12-07T21:56:00Z".into(), attachments: Vec::new() },
+            ];
+            s_thread.working = true;
+            s_thread.model_explicit = true;
+            s_thread.model_slug = "opencode/deepseek-v4.1-flash".into();
+            s_thread.model_name = "DeepSeek V4.1 Flash".into();
+            s_thread.fast_mode = true;
+            s_thread
+        };
+        save("thread-dark", thread_fixture(true));
+        save("thread-light", thread_fixture(false));
         let mut s_picker = base(true);
         s_picker.picker_open = true;
         s_picker.picker_tab = "starred".into();
@@ -11071,8 +11122,8 @@ fn main() {
         s.surface = "chat".into();
         s.selected_thread = Some("t1".into());
         s.messages = vec![
-            state::MessageRow { role: "user".into(), body: "this is a fairly long user message that should definitely wrap inside the bubble instead of overflowing past the right edge of the window like before".into(), created_at: "2026-12-07T00:00:00Z".into() },
-            state::MessageRow { role: "assistant".into(), body: "answer text".into(), created_at: "2026-12-07T00:01:00Z".into() },
+            state::MessageRow { role: "user".into(), body: "this is a fairly long user message that should definitely wrap inside the bubble instead of overflowing past the right edge of the window like before".into(), created_at: "2026-12-07T00:00:00Z".into(), attachments: Vec::new() },
+            state::MessageRow { role: "assistant".into(), body: "answer text".into(), created_at: "2026-12-07T00:01:00Z".into(), attachments: Vec::new() },
         ];
         s.working = true;
         let mut rt = rune::Runtime::new(s, view, (1200.0, 800.0), rune::Env::new(true, 1.0));
@@ -11158,11 +11209,13 @@ fn main() {
                     role: "user".into(),
                     body: "so this will be part of the synara mcp right? so a model can understand when to activate on its own right?".into(),
                     created_at: "2026-12-08T01:40:00Z".into(),
+                    attachments: Vec::new(),
                 },
                 state::MessageRow {
                     role: "assistant".into(),
                     body: "The scope extension is queued on the Codex thread (it'll pick it up when the current turn finishes, so it can fold it in rather than redo work). Summary of what changed:\n\n• New requirement 8: a synara_set_thread_goal MCP tool in the agent gateway, modeled on the existing thread-scoped tools (synara_set_thread_title pattern), defaulting to the caller's own thread, with clear-via-null and the char-limit validation. Goal readability rides on the existing thread-read surface rather than a new get tool.\n• Same write path as the slash command (thread.meta.update) — one code path, no parallel logic.\n• The guardrail you and Codex both care about: the tool description explicitly forbids inferring goals — a model may only set one when the user explicitly expresses an objective (\"keep working until X\") or when a thread was created specifically to pursue one. That's lifted directly from Codex's own create_goal guardrail.\n\nSo the end state answers your question: yes, it'll be part of the Synara MCP, and a model can activate it from natural language — but \"on its own\" is bounded to recognizing an explicitly stated goal, never inventing one. If you later want fully self-directed goal setting, that's a single-sentence change to the tool description.".into(),
                     created_at: "2026-12-08T01:41:00Z".into(),
+                    attachments: Vec::new(),
                 },
             ];
             s.prompt = rune::TextEdit::new("/");

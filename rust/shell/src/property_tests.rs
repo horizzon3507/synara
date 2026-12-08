@@ -820,6 +820,54 @@ fn composer_image_paste_attaches_png() {
 }
 
 #[test]
+fn thread_detail_preserves_image_only_message_attachments() {
+    let mut s = crate::state::ShellState::default();
+    s.dark_theme = true;
+    s.tour_step = -1;
+    s.surface = "chat".into();
+    s.selected_thread = Some("thread-attachments".into());
+    crate::state::apply_thread_detail(
+        &mut s,
+        &json!({
+            "thread": {
+                "id": "thread-attachments",
+                "messages": [
+                    {
+                        "role": "user",
+                        "text": "",
+                        "createdAt": "2026-12-08T00:00:00Z",
+                        "attachments": [{
+                            "id": "att_v2_image",
+                            "type": "image",
+                            "name": "paste-proof.png",
+                            "mimeType": "image/png"
+                        }]
+                    },
+                    {
+                        "role": "assistant",
+                        "text": "",
+                        "createdAt": "2026-12-08T00:01:00Z",
+                        "attachments": []
+                    }
+                ],
+                "activities": []
+            }
+        }),
+    );
+
+    assert_eq!(s.messages.len(), 1, "empty rows without attachments stay hidden");
+    assert_eq!(s.messages[0].body, "");
+    assert_eq!(
+        s.messages[0].attachments[0].get("name").and_then(|v| v.as_str()),
+        Some("paste-proof.png")
+    );
+
+    let mut rt = rune::Runtime::new(s, crate::view, (1200.0, 800.0), rune::Env::new(true, 1.0));
+    rt.frame(0.0);
+    assert!(rt.presented("msg-0-attachment-0").is_some());
+}
+
+#[test]
 fn transcript_tail_window_bounds_2000_messages() {
     let mut s = crate::state::ShellState::default();
     s.dark_theme = true;
@@ -831,6 +879,7 @@ fn transcript_tail_window_bounds_2000_messages() {
             role: if i % 2 == 0 { "user" } else { "assistant" }.into(),
             body: format!("Message #{i}: Reviewing Rust diff.\nfn step_{i}(x: usize) -> usize {{ x + {i} }}"),
             created_at: "2026-12-08T00:00:00Z".into(),
+            attachments: Vec::new(),
         });
     }
     let mut rt = rune::Runtime::new(s, crate::view, (1200.0, 800.0), rune::Env::new(true, 1.0));
