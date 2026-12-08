@@ -519,7 +519,7 @@ fn run_turn(thread_id: &str, message_id: &str, text: &str, cwd: &str) -> Result<
         prompt_text = crate::provider_attachments::append_file_attachments_prompt_block(
             &prompt_text,
             &attachments,
-            false,
+            true,
         );
         if prompt_text.trim().is_empty() {
             return Err(err("A prompt or file attachment is required."));
