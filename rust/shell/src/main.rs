@@ -1904,7 +1904,7 @@ fn hero_pixels(dark: bool) -> &'static rune::Pixels {
     static LIGHT: OnceLock<rune::Pixels> = OnceLock::new();
     // Current upstream `AsciiWaveBackground`: sparse alphanumeric cells in
     // noise blotches and diagonal bands. The browser version animates slowly;
-    // the native backing is one settled deterministic repeat tile so returning
+    // the native backing is one settled deterministic shelf-sized scene so returning
     // Home does not re-upload a full-pane raster on software GPU stacks.
     let cell = if dark { &DARK } else { &LIGHT };
     cell.get_or_init(|| {
@@ -1931,10 +1931,7 @@ fn hero(s: &ShellState, _k: &Kit, win_h: f32, pane_width: f32) -> El {
         .child(if ascii_background {
             el().key("hero-backdrop")
                 .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-                .pixels_tile(
-                    hero_pixels(s.dark_theme),
-                    [ascii_wave::ASCII_TILE_WIDTH, ascii_wave::ASCII_TILE_HEIGHT],
-                )
+                .pixels_fit(hero_pixels(s.dark_theme), rune::SurfaceFit::Fill)
                 .into()
         } else {
             el().key("hero-backdrop-off").into()
