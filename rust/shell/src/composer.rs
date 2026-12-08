@@ -101,38 +101,50 @@ pub fn mention_candidates(s: &ShellState, query: &str) -> Vec<(String, String)> 
     out
 }
 
-/// Capture an image from the macOS pasteboard (PNG/TIFF) into `~/.synara/paste-cache/`
-/// and return the saved file path if the clipboard contains an image.
-pub fn paste_clipboard_image() -> Option<String> {
-    let home = std::env::var("HOME").ok()?;
-    let dir = std::path::PathBuf::from(home).join(".synara").join("paste-cache");
+/// Save clipboard PNG bytes into the flavor-owned paste-cache and return the
+/// saved file name. Rune has already decoded and size-capped the clipboard
+/// image; the header check remains as a narrow invariant before writing it.
+pub fn save_clipboard_image_png(bytes: &[u8]) -> Option<String> {
+    if bytes.len() < 8 || &bytes[..8] != b"\x89PNG\r\n\x1a\n" {
+        return None;
+    }
+    let dir = crate::desktop_identity::configured_home_dir().join("paste-cache");
     let _ = std::fs::create_dir_all(&dir);
     let ts = chrono::Utc::now().timestamp_millis();
-    let out = dir.join(format!("paste-{ts}.png"));
-    let script = format!(
-        "try\nset img to the clipboard as «class PNGf»\nset fp to open for access POSIX file \"{}\" with write permission\nwrite img to fp\nclose access fp\nreturn \"ok\"\non error\nreturn \"none\"\nend try",
-        out.display()
-    );
-    let output = std::process::Command::new("osascript")
-        .arg("-e")
-        .arg(&script)
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
+    for attempt in 0..100 {
+        let suffix = if attempt == 0 { String::new() } else { format!("-{attempt}") };
+        let out = dir.join(format!("paste-{ts}{suffix}.png"));
+        let written = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&out)
+            .and_then(|mut file| std::io::Write::write_all(&mut file, bytes))
+            .is_ok();
+        if written {
+            return Some(out.file_name()?.to_string_lossy().to_string());
+        }
     }
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    if stdout.trim() != "ok" {
-        let _ = std::fs::remove_file(&out);
-        return None;
+    None
+}
+
+pub fn attach_clipboard_image(
+    s: &mut crate::state::ShellState,
+    content: &rune::ClipboardContent,
+) -> bool {
+    let Some(image) = content.image() else { return false };
+    let Some(name) = save_clipboard_image_png(image.png()) else {
+        return false;
+    };
+    if !s.attachments.contains(&name) {
+        s.attachments.push(name.clone());
     }
-    let bytes = std::fs::read(&out).ok()?;
-    if bytes.len() >= 8 && &bytes[..8] == b"\x89PNG\r\n\x1a\n" {
-        Some(out.file_name()?.to_string_lossy().to_string())
-    } else {
-        let _ = std::fs::remove_file(&out);
-        None
-    }
+    s.toasts.push(crate::state::ToastRow {
+        id: s.toasts.len() as u64 + 1,
+        title: "Image pasted".into(),
+        body: format!("Attached {name} from clipboard."),
+        provider_actions: false,
+    });
+    true
 }
 
 fn mentions_popover(s: &ShellState, t: &Synara) -> El {
@@ -363,6 +375,10 @@ fn input_editor(s: &ShellState, t: &Synara, placeholder: &str, min_lines: usize,
         .w_full()
         .placeholder(placeholder, placeholder_color)
         .on_edit(|s: &mut ShellState| &mut s.prompt)
+        .on_input_paste(|s: &mut ShellState, content, _tx| {
+            attach_clipboard_image(s, content);
+            false
+        })
         .on_submit(|s: &mut ShellState, _tx| {
             let text = s.prompt.text.clone();
             if !text.trim().is_empty() {

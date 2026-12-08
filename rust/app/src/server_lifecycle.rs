@@ -95,8 +95,14 @@ pub fn get_config() -> Value {
     })
 }
 
+enum PowerAssertion {
+    Child(std::process::Child),
+    #[cfg(target_os = "linux")]
+    Session(LinuxPowerAssertion),
+}
+
 struct KeepAwakeProcess {
-    child: Option<std::process::Child>,
+    assertion: Option<PowerAssertion>,
     restarts: u32,
     active: bool,
     error: Option<String>,
@@ -106,7 +112,7 @@ struct KeepAwakeProcess {
 impl Default for KeepAwakeProcess {
     fn default() -> Self {
         Self {
-            child: None,
+            assertion: None,
             restarts: 0,
             active: false,
             error: None,
@@ -121,12 +127,157 @@ fn keep_awake_process() -> &'static std::sync::Mutex<KeepAwakeProcess> {
     PROCESS.get_or_init(|| std::sync::Mutex::new(KeepAwakeProcess::default()))
 }
 
-fn caffeinate_available() -> bool {
-    std::env::consts::OS == "macos"
-        && (Path::new("/usr/bin/caffeinate").exists()
-            || std::env::var_os("PATH").is_some_and(|paths| {
-                std::env::split_paths(&paths).any(|dir| dir.join("caffeinate").exists())
-            }))
+fn executable_available(name: &str) -> bool {
+    std::env::var_os("PATH").is_some_and(|paths| {
+        std::env::split_paths(&paths).any(|dir| dir.join(name).is_file())
+    })
+}
+
+#[cfg(target_os = "linux")]
+struct LinuxPowerAssertion {
+    connection: zbus::blocking::Connection,
+    service: &'static str,
+    path: &'static str,
+    interface: &'static str,
+    cookie: u32,
+    uninhibit: &'static str,
+}
+
+#[cfg(target_os = "linux")]
+impl LinuxPowerAssertion {
+    fn acquire() -> Result<Self, String> {
+        let connection = zbus::blocking::Connection::session()
+            .map_err(|error| format!("session bus unavailable: {error}"))?;
+        let reason = "Synara is keeping the computer awake";
+        let mut errors = Vec::new();
+
+        // Chromium/Electron first use the GNOME session inhibitor because one
+        // cookie can block session suspend. Flag 4 is `suspend session`.
+        match Self::inhibit_gnome(&connection, reason) {
+            Ok(cookie) => {
+                return Ok(Self {
+                    connection,
+                    service: "org.gnome.SessionManager",
+                    path: "/org/gnome/SessionManager",
+                    interface: "org.gnome.SessionManager",
+                    cookie,
+                    uninhibit: "Uninhibit",
+                });
+            }
+            Err(error) => errors.push(format!("org.gnome.SessionManager: {error}")),
+        }
+
+        // KDE and several smaller desktops expose the freedesktop power
+        // management service instead. This is the same fallback Chromium uses
+        // for prevent-app-suspension wake locks.
+        match Self::inhibit_freedesktop_power(&connection, reason) {
+            Ok(cookie) => {
+                return Ok(Self {
+                    connection,
+                    service: "org.freedesktop.PowerManagement",
+                    path: "/org/freedesktop/PowerManagement/Inhibit",
+                    interface: "org.freedesktop.PowerManagement.Inhibit",
+                    cookie,
+                    uninhibit: "UnInhibit",
+                });
+            }
+            Err(error) => errors.push(format!("org.freedesktop.PowerManagement: {error}")),
+        }
+
+        Err(errors.join("; "))
+    }
+
+    fn inhibit_gnome(
+        connection: &zbus::blocking::Connection,
+        reason: &str,
+    ) -> zbus::Result<u32> {
+        let proxy = zbus::blocking::Proxy::new(
+            connection,
+            "org.gnome.SessionManager",
+            "/org/gnome/SessionManager",
+            "org.gnome.SessionManager",
+        )?;
+        proxy.call("Inhibit", &("synara", 0u32, reason, 4u32))
+    }
+
+    fn inhibit_freedesktop_power(
+        connection: &zbus::blocking::Connection,
+        reason: &str,
+    ) -> zbus::Result<u32> {
+        let proxy = zbus::blocking::Proxy::new(
+            connection,
+            "org.freedesktop.PowerManagement",
+            "/org/freedesktop/PowerManagement/Inhibit",
+            "org.freedesktop.PowerManagement.Inhibit",
+        )?;
+        proxy.call("Inhibit", &("synara", reason))
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for LinuxPowerAssertion {
+    fn drop(&mut self) {
+        if let Ok(proxy) = zbus::blocking::Proxy::new(
+            &self.connection,
+            self.service,
+            self.path,
+            self.interface,
+        ) {
+            let _: zbus::Result<()> = proxy.call(self.uninhibit, &(self.cookie,));
+        }
+    }
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Debug, Eq, PartialEq)]
+struct PowerAssertionCommand {
+    program: &'static str,
+    args: Vec<String>,
+}
+
+fn power_assertion_command(platform: &str) -> Option<PowerAssertionCommand> {
+    match platform {
+        "macos" => Some(PowerAssertionCommand {
+            program: "caffeinate",
+            args: vec!["-dims".into(), "-w".into(), std::process::id().to_string()],
+        }),
+        // Fallback for minimal Linux sessions without GNOME/KDE power
+        // services. Keeping a `systemd-inhibit` child alive owns the logind
+        // inhibitor fd; when the backend exits or crashes the fd closes and
+        // the machine can sleep again.
+        "linux" => Some(PowerAssertionCommand {
+            program: "systemd-inhibit",
+            args: vec![
+                "--what=idle:sleep".into(),
+                "--who=Synara".into(),
+                "--why=Synara is keeping the computer awake".into(),
+                "--mode=block".into(),
+                "sleep".into(),
+                "infinity".into(),
+            ],
+        }),
+        _ => None,
+    }
+}
+
+fn linux_session_bus_probably_available() -> bool {
+    std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_some()
+        || std::env::var_os("XDG_RUNTIME_DIR").is_some_and(|dir| {
+            !dir.is_empty() && Path::new(&dir).join("bus").exists()
+        })
+        || Path::new(&format!("/run/user/{}/bus", unsafe { libc::getuid() })).exists()
+}
+
+fn power_assertion_available() -> bool {
+    power_assertion_command(std::env::consts::OS).is_some_and(|command| {
+        if command.program == "caffeinate" {
+            Path::new("/usr/bin/caffeinate").exists() || executable_available(command.program)
+        } else if command.program == "systemd-inhibit" {
+            linux_session_bus_probably_available() || executable_available(command.program)
+        } else {
+            executable_available(command.program)
+        }
+    })
 }
 
 fn active_turn_count() -> usize {
@@ -148,7 +299,7 @@ fn desired_keep_awake(mode: &str) -> bool {
     mode == "always" || (mode == "agent" && active_turn_count() > 0)
 }
 
-fn stop_caffeinate(child: &mut std::process::Child) {
+fn stop_power_assertion(child: &mut std::process::Child) {
     #[cfg(unix)]
     unsafe {
         libc::kill(child.id() as i32, libc::SIGTERM);
@@ -170,13 +321,59 @@ fn stop_caffeinate(child: &mut std::process::Child) {
     }
 }
 
+fn spawn_power_assertion_command(command: PowerAssertionCommand) -> Result<PowerAssertion, String> {
+    std::process::Command::new(command.program)
+        .args(command.args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map(PowerAssertion::Child)
+        .map_err(|error| format!("power assertion spawn failed: {error}"))
+}
+
+fn acquire_power_assertion() -> Result<PowerAssertion, String> {
+    let Some(command) = power_assertion_command(std::env::consts::OS) else {
+        return Err("power assertion is unavailable on this platform".into());
+    };
+    #[cfg(target_os = "linux")]
+    if command.program == "systemd-inhibit" {
+        match LinuxPowerAssertion::acquire() {
+            Ok(assertion) => return Ok(PowerAssertion::Session(assertion)),
+            Err(session_error) => {
+                if !executable_available(command.program) {
+                    return Err(format!("no desktop power inhibition service is available ({session_error})"));
+                }
+            }
+        }
+    }
+    spawn_power_assertion_command(command)
+}
+
+fn assertion_exited(assertion: &mut PowerAssertion) -> Result<bool, String> {
+    match assertion {
+        PowerAssertion::Child(child) => child
+            .try_wait()
+            .map(|status| status.is_some())
+            .map_err(|error| format!("power assertion wait failed: {error}")),
+        #[cfg(target_os = "linux")]
+        PowerAssertion::Session(_) => Ok(false),
+    }
+}
+
+fn stop_power_assertion_instance(assertion: &mut PowerAssertion) {
+    if let PowerAssertion::Child(child) = assertion {
+        stop_power_assertion(child);
+    }
+}
+
 fn reconcile_keep_awake() {
     let mode = crate::server_settings::current()
         .get("keepAwakeMode")
         .and_then(Value::as_str)
         .unwrap_or("off")
         .to_string();
-    let desired = caffeinate_available() && desired_keep_awake(&mode);
+    let desired = power_assertion_available() && desired_keep_awake(&mode);
     let mut process = match keep_awake_process().lock() {
         Ok(process) => process,
         Err(_) => return,
@@ -189,21 +386,20 @@ fn reconcile_keep_awake() {
     process.last_desired = desired;
 
     let mut exited_unexpectedly = false;
-    if let Some(child) = process.child.as_mut() {
-        match child.try_wait() {
-            Ok(Some(_)) => exited_unexpectedly = true,
-            Ok(None) => {}
-            Err(error) => process.error = Some(format!("caffeinate wait failed: {error}")),
+    if let Some(assertion) = process.assertion.as_mut() {
+        match assertion_exited(assertion) {
+            Ok(exited) => exited_unexpectedly = exited,
+            Err(error) => process.error = Some(error),
         }
     }
     if exited_unexpectedly {
-        process.child = None;
+        process.assertion = None;
         process.active = false;
         if desired {
             process.restarts += 1;
             if process.restarts > 5 {
                 process.error = Some(
-                    "caffeinate exited unexpectedly 6 times; giving up until the mode changes"
+                    "power assertion exited unexpectedly 6 times; giving up until the mode changes"
                         .into(),
                 );
             }
@@ -211,8 +407,8 @@ fn reconcile_keep_awake() {
     }
 
     if !desired {
-        if let Some(mut child) = process.child.take() {
-            stop_caffeinate(&mut child);
+        if let Some(mut assertion) = process.assertion.take() {
+            stop_power_assertion_instance(&mut assertion);
         }
         process.active = false;
         if mode == "off" {
@@ -221,38 +417,34 @@ fn reconcile_keep_awake() {
         return;
     }
 
-    if process.error.is_some() || process.child.is_some() {
+    if process.error.is_some() || process.assertion.is_some() {
         return;
     }
-    match std::process::Command::new("caffeinate")
-        .args(["-dims", "-w", &std::process::id().to_string()])
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-    {
-        Ok(child) => {
-            process.child = Some(child);
+    match acquire_power_assertion() {
+        Ok(assertion) => {
+            process.assertion = Some(assertion);
             process.active = true;
         }
         Err(error) => {
             process.active = false;
-            process.error = Some(format!("caffeinate spawn failed: {error}"));
+            process.error = Some(error);
         }
     }
 }
 
-/// Start the small power-assertion supervisor. `caffeinate -w <server pid>`
-/// is deliberately tied to this process so a crashed backend cannot leave the
-/// computer awake forever.
+/// Start the small power-assertion supervisor. On macOS this is
+/// `caffeinate -w <server pid>`; on Linux it prefers the desktop session
+/// inhibition service and falls back to a `systemd-inhibit` child. Every
+/// mechanism is deliberately tied to this process so a crashed backend cannot
+/// leave the computer awake forever. A dedicated thread is used because the
+/// blocking D-Bus API must not run inside Tokio.
 pub fn start_keep_awake() {
-    tokio::spawn(async move {
-        reconcile_keep_awake();
-        loop {
-            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    let _ = std::thread::Builder::new()
+        .name("synara-keep-awake".into())
+        .spawn(|| loop {
             reconcile_keep_awake();
-        }
-    });
+            std::thread::sleep(std::time::Duration::from_millis(500));
+        });
 }
 
 /// `ServerKeepAwakeState`: the native server can keep the OS awake via the
@@ -267,9 +459,45 @@ pub fn keep_awake_state() -> Value {
         .unwrap_or("off");
     let process = keep_awake_process().lock().ok();
     json!({
-        "available": caffeinate_available(),
+        "available": power_assertion_available(),
         "mode": mode,
         "active": process.as_ref().is_some_and(|process| process.active),
         "error": process.as_ref().and_then(|process| process.error.clone()).map(Value::String).unwrap_or(Value::Null),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn linux_power_assertion_falls_back_to_logind_inhibit_child() {
+        let command = power_assertion_command("linux").expect("linux command");
+        assert_eq!(command.program, "systemd-inhibit");
+        assert_eq!(
+            command.args,
+            vec![
+                "--what=idle:sleep",
+                "--who=Synara",
+                "--why=Synara is keeping the computer awake",
+                "--mode=block",
+                "sleep",
+                "infinity",
+            ]
+        );
+    }
+
+    #[test]
+    fn macos_power_assertion_stays_caffeinate() {
+        let command = power_assertion_command("macos").expect("macos command");
+        assert_eq!(command.program, "caffeinate");
+        assert_eq!(command.args[0], "-dims");
+        assert_eq!(command.args[1], "-w");
+        assert_eq!(command.args[2], std::process::id().to_string());
+    }
+
+    #[test]
+    fn unsupported_platforms_have_no_power_assertion() {
+        assert_eq!(power_assertion_command("windows"), None);
+    }
 }

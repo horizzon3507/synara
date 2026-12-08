@@ -19,6 +19,7 @@ mod commands;
 mod backend;
 mod bridge;
 mod desktop_identity;
+mod linux_desktop;
 mod reliability;
 mod ws_client;
 #[cfg(test)]
@@ -246,6 +247,7 @@ mod state {
         pub providers_failed: Vec<String>,
         pub provider_rows: Vec<ProviderRow>,
         pub dark_theme: bool,
+        pub window_translucent: bool,
         pub theme_mode: String,
         pub tour_step: i32,
         pub transcript_visible_limit: usize,
@@ -569,6 +571,7 @@ mod state {
                 providers_failed: Vec::new(),
                 provider_rows: Vec::new(),
                 dark_theme: crate::system_dark_mode(),
+                window_translucent: !matches!(crate::linux_desktop::window_translucency(), crate::linux_desktop::WindowTranslucency::Opaque),
                 theme_mode: "system".to_string(),
                 tour_step: if crate::tour_seen() { -1 } else { 0 },
                 transcript_visible_limit: 80,
@@ -1676,6 +1679,7 @@ fn rail(s: &ShellState, k: &Kit) -> El {
         &rail_icons::RAIL_MORE,
     ];
     let surfaces = ["chat", "inbox", "design", "spaces", "tasks", "codereview", "automations", "hubs", "more"];
+    let surface_labels = ["Home", "Inbox", "Design", "Spaces", "Tasks", "Code review", "Automations", "Hubs", "More"];
     let any_auto_running = s.automations.iter().any(|a| a.status == "running");
     for (i, ic) in top.iter().enumerate() {
         let surface = surfaces.get(i).unwrap_or(&"chat").to_string();
@@ -1683,7 +1687,7 @@ fn rail(s: &ShellState, k: &Kit) -> El {
         strip = strip.child(
             el().key(format!("rail-{i}"))
                 .role("button")
-                .label(surface.clone())
+                .label(surface_labels.get(i).unwrap_or(&"Home").to_string())
                 .size(36.0, 36.0)
                 .center()
                 .radius(9.0)
@@ -1777,6 +1781,7 @@ fn rail(s: &ShellState, k: &Kit) -> El {
         strip = strip.child(
             el().key(format!("rail-bottom-{i}"))
                 .role("button")
+                .label(if i == 0 { "Help" } else { "Account" }.to_string())
                 .size(36.0, 36.0)
                 .center()
                 .radius(8.0)
@@ -4234,7 +4239,7 @@ fn codereview_surface(s: &ShellState, k: &Kit) -> El {
                                             let parts: Vec<&str> = sel3.splitn(3, ':').collect();
                                             if parts.len() == 3 {
                                                 let url = format!("https://github.com/{}/pull/{}", parts[1], parts[2]);
-                                                let _ = std::process::Command::new("open").arg(url).spawn();
+                                                let _ = crate::linux_desktop::open_external_url(&url);
                                             }
                                         })
                                         .child(rune::icon(&crate::central_icons::CI_EXTERNAL, 14.0).color(k.c.text_muted))
@@ -6065,10 +6070,11 @@ col().key("synbot-sidebar")
         .into()
 }
 fn translucent_sidebar_on(s: &ShellState) -> bool {
-    s.settings_toggles
-        .get("translucent-sidebar")
-        .copied()
-        .unwrap_or(true)
+    s.window_translucent
+        && s.settings_toggles
+            .get("translucent-sidebar")
+            .copied()
+            .unwrap_or(true)
 }
 
 /// Wraps a sidebar/rail surface in native macOS vibrancy (`SystemMaterial::Sidebar`)
@@ -7017,7 +7023,7 @@ fn settings_body(section: &str, k: &Kit, s_providers_failed: &[String], s_models
             ]))
             .child(set_subhead("Power", k))
             .child(set_card("sb-gen-power", k, vec![
-                set_row_segmented("Keep computer awake", "Uses macOS caffeinate. On: Keep this computer awake at all times. Agent: Keep this computer awake while an agent is working. Off: Let the system sleep normally.", &["On", "Agent", "Off"], 2, k),
+                set_row_segmented("Keep computer awake", crate::linux_desktop::power_management_caption(), &["On", "Agent", "Off"], 2, k),
             ]))
             .child(settings_caption("Off · Idle", k))
             .child(set_subhead("Time", k))
@@ -7333,7 +7339,7 @@ fn settings_body(section: &str, k: &Kit, s_providers_failed: &[String], s_models
             };
             let cur_eng = s_browser_engine.to_string();
             let mut eng_pills = row().key("sb-comp-eng-pills").gap(6.0).items_center();
-            for (eid, elabel) in [("obscura", "Obscura"), ("ego-lite", "Ego Lite"), ("webview", "WKWebView")] {
+            for &(eid, elabel) in crate::linux_desktop::browser_engines() {
                 let active = cur_eng == eid;
                 let ev = eid.to_string();
                 eng_pills = eng_pills.child(
@@ -7373,7 +7379,7 @@ fn settings_body(section: &str, k: &Kit, s_providers_failed: &[String], s_models
                     settings_row("Cursor colors", "#rrggbb", k),
                     settings_caption("The agent pointer follows your theme accent by default. Custom colors override it per cursor role.", k),
                     settings_row("Audit history", "View", k),
-                    settings_caption("The agent shares your Mac desktop and works in the background. Every computer action the agent takes is logged with a screenshot.", k),
+                    settings_caption(crate::linux_desktop::computer_control_caption(), k),
                 ]))
                 .child(set_subhead("Desktop abilities", k))
                 .child(set_card("sb-computer-abilities", k, vec![
@@ -7847,7 +7853,7 @@ fn cr_detail_menu_overlay(s: &ShellState, k: &Kit) -> El {
             .child(text("Open on GitHub").font(type_::LABEL).color(k.c.text_base))
             .on_press(move |s: &mut ShellState| {
                 s.cr_detail_menu_open = false;
-                let _ = std::process::Command::new("open").arg(url_open.clone()).spawn();
+                let _ = crate::linux_desktop::open_external_url(&url_open);
             }),
     );
     if s.review_detail_state == "open" || s.review_detail_state == "closed" {
@@ -8572,10 +8578,12 @@ fn extras_menu_overlay(s: &ShellState, k: &Kit) -> El {
         text("Add".to_string()).font(type_::MONO_CAPTION).color(k.c.text_faint),
     );
     panel = panel.child(
-        menu_hint_row("paste-img", &rune_theme_opencode::icons::FILE_DOCUMENT, "Paste image", "⌘V", k)
-            .on_press(|s: &mut ShellState| {
+        menu_hint_row("paste-img", &rune_theme_opencode::icons::FILE_DOCUMENT, "Paste image", if cfg!(target_os = "macos") { "⌘V" } else { "Ctrl+V" }, k)
+            .on_press_tx(|s: &mut ShellState, tx: &mut rune::Tx| {
                 s.extras_menu_open = false;
-                crate::commands::send(crate::commands::ShellCommand::PasteClipboardImage);
+                tx.read_clipboard(|s: &mut ShellState, content, _| {
+                    crate::composer::attach_clipboard_image(s, content);
+                });
             }),
     );
     panel = panel.child(
@@ -10413,11 +10421,7 @@ fn dock_browser(s: &ShellState, k: &Kit) -> El {
         .gap(6.0)
         .items_center()
         .border_sides([0.0, 0.0, 0.0, 1.0], k.c.border_base);
-    for (eng_id, eng_label, eng_desc) in [
-        ("obscura", "Obscura", "Headless Chrome CDP"),
-        ("ego-lite", "Ego Lite", "Visible Chrome CDP"),
-        ("webview", "WKWebView", "Native macOS WebView"),
-    ] {
+    for &(eng_id, eng_label, eng_desc) in crate::linux_desktop::browser_engine_descriptions() {
         let active = s.browser_engine == eng_id;
         let eid = eng_id.to_string();
         let active_border = if s.dark_theme { crate::theme::c("#0169cc") } else { crate::theme::c("#0169cc") };
@@ -10877,22 +10881,73 @@ fn app_shell(s: &ShellState, k: &Kit, win_h: f32) -> El {
 }
 
 
-/// macOS system appearance: `defaults read -g AppleInterfaceStyle` yields
-/// "Dark" only when dark mode is on; anything else means light.
+/// Startup appearance seed. Linux follows the same GSettings/GTK/KDE fallback
+/// chain browsers use; after startup the XDG portal watch below keeps the shell
+/// in sync when the desktop changes. macOS reads `AppleInterfaceStyle`.
 pub fn system_dark_mode() -> bool {
     // test override: SYNARA_FORCE_DARK=1/0 wins over the system appearance
     if let Ok(v) = std::env::var("SYNARA_FORCE_DARK") {
         return v != "0";
     }
-    std::process::Command::new("defaults")
+    #[cfg(target_os = "linux")]
+    if let Some(dark) = linux_desktop::read_color_scheme_fallback() {
+        return dark;
+    }
+    #[cfg(target_os = "macos")]
+    return std::process::Command::new("defaults")
         .args(["read", "-g", "AppleInterfaceStyle"])
         .output()
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().eq_ignore_ascii_case("dark"))
-        .unwrap_or(true)
+        .unwrap_or(true);
+    #[allow(unreachable_code)]
+    true
+}
+
+fn ui_font_family() -> &'static str {
+    if cfg!(target_os = "macos") {
+        ".AppleSystemUIFont"
+    } else if cfg!(target_os = "windows") {
+        "Segoe UI, sans-serif"
+    } else {
+        "system-ui, sans-serif"
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn linux_app_icon_bytes(flavor: &str) -> &'static [u8] {
+    match flavor {
+        "beta" => include_bytes!("../../assets/app-icon-beta-linux.png").as_slice(),
+        _ => include_bytes!("../../assets/app-icon-linux.png").as_slice(),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn install_linux_desktop_identity() {
+    let flavor = desktop_identity::runtime_flavor();
+    rune::set_app_id(desktop_identity::linux_desktop_entry_name(flavor));
+    if let Err(error) = rune::set_app_icon(linux_app_icon_bytes(flavor).to_vec()) {
+        eprintln!("linux app icon unavailable: {error}");
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn watch_system_appearance(handle: rune::AppHandle<ShellState>) -> rune::DesktopSettingWatch {
+    rune::desktop_setting("org.freedesktop.appearance", "color-scheme", move |value| {
+        let Some(scheme) = value.as_i64() else { return };
+        let dark = scheme == 1;
+        handle.update_if(move |s, _tx| {
+            if s.theme_mode == "system" && s.dark_theme != dark {
+                s.dark_theme = dark;
+                true
+            } else {
+                false
+            }
+        });
+    })
 }
 
 fn main() {
-    if let Some(pos) = std::env::args().position(|a| a == "--snap") {
+    if let Some(pos) = std::env::args().position(|a| a == "--snapshots") {
         let out_dir = std::env::args().nth(pos + 1).unwrap_or_else(|| "/tmp/synara-snap".to_string());
         let _ = std::fs::create_dir_all(&out_dir);
         let save = |name: &str, s: ShellState| {
@@ -10902,7 +10957,7 @@ fn main() {
             rt.add_font(include_bytes!("../assets/Inter-Regular.ttf").as_slice());
             rt.add_font(include_bytes!("../assets/Inter-Medium.ttf").as_slice());
             rt.add_font(include_bytes!("../assets/Inter-SemiBold.ttf").as_slice());
-            rt.set_font_families(".AppleSystemUIFont", "ui-monospace");
+            rt.set_font_families(ui_font_family(), "ui-monospace");
             rt.frame(0.0);
             rt.frame(0.35);
             match rt.capture_subtree_pixels("kit-root") {
@@ -11124,13 +11179,13 @@ fn main() {
         // upstream fonts: the UI renders in the platform system face (SF on macOS);
         // display elements (wordmark, panel titles, empty-state titles) use Cal Sans.
         fonts: FONTS,
-        families: (".AppleSystemUIFont", "ui-monospace"),
+        families: (ui_font_family(), "ui-monospace"),
         ..AppSpec::new("Synara", (1320.0, 820.0), init_state, view)
     };
     fn app_keys(s: &mut ShellState, ev: &rune::KeyEvent, tx: &mut rune::Tx) -> bool {
+        let _ = tx;
         // upstream app-level equivalents: Esc dismisses popovers/dialogs,
         // picker Tab/⌘1-9 shortcuts, new thread, close tab, settings toggle.
-        let _ = tx;
         if ev.key == rune::Key::Escape {
             let mut closed = false;
             if s.picker_open { s.picker_open = false; closed = true; }
@@ -11180,10 +11235,6 @@ fn main() {
                 }
             }
         }
-        if ev.is_command('v') && s.surface == "chat" {
-            crate::commands::send(crate::commands::ShellCommand::PasteClipboardImage);
-            return false;
-        }
         if ev.is_command('n') {
             crate::commands::send(crate::commands::ShellCommand::NewThread);
             return true;
@@ -11205,20 +11256,26 @@ fn main() {
         }
         false
     }
+    let window_translucent = !matches!(linux_desktop::window_translucency(), linux_desktop::WindowTranslucency::Opaque);
     let win_opts = rune::WindowOptions {
-        transparent: true,
+        transparent: window_translucent,
         ..Default::default()
     };
+    let initial_scheme = match std::env::var("SYNARA_FORCE_DARK").ok().as_deref() {
+        Some("1") => rune::ColorScheme::Dark,
+        Some("0") => rune::ColorScheme::Light,
+        _ => rune::ColorScheme::System,
+    };
+    #[cfg(target_os = "linux")]
+    install_linux_desktop_identity();
     let app = App::new(spec)
         .window_options(win_opts)
-        .color_scheme(if system_dark_mode() {
-            rune::ColorScheme::Dark
-        } else {
-            rune::ColorScheme::Light
-        })
+        .color_scheme(initial_scheme)
         .prewarm_effects(true)
         .on_key_capture(app_keys);
     let handle = app.handle();
+    #[cfg(target_os = "linux")]
+    let _appearance_watch = watch_system_appearance(handle.clone());
     let app = app.init(move || {
         if std::env::var("SYNARA_DEMO_SPLIT").as_deref() != Ok("1") {
             bridge::start(handle.clone());
@@ -11226,6 +11283,7 @@ fn main() {
         commands::start_executor(handle.clone());
         init_state()
     });
+    #[cfg(not(target_os = "linux"))]
     rune::set_app_id("dev.synara.shell");
     app.run();
 }

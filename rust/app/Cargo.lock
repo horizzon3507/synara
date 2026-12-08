@@ -2049,6 +2049,7 @@ dependencies = [
  "tokio-tungstenite 0.26.2",
  "usageanalyticsstats-rs",
  "x509-parser",
+ "zbus",
 ]
 
 [[package]]

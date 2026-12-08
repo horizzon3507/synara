@@ -53,7 +53,6 @@ pub enum ShellCommand {
         page: crate::design_canvas::CanvasPage,
         dark: bool,
     },
-    PasteClipboardImage,
     BrowserNavigate(String),
     BrowserOpenNative(String),
     FetchProviderUsage,
@@ -850,21 +849,6 @@ pub fn start_executor(handle: AppHandle<ShellState>) {
                 ShellCommand::CanvasGet(id) => canvas_get(&client, &handle, id),
                 ShellCommand::CanvasSaveLayout(payload) => canvas_save_layout(&client, &handle, payload),
                 ShellCommand::CanvasExportPng { page, dark } => canvas_export_png(&handle, page, dark),
-                ShellCommand::PasteClipboardImage => {
-                    if let Some(name) = crate::composer::paste_clipboard_image() {
-                        handle.update(move |s, _tx| {
-                            if !s.attachments.contains(&name) {
-                                s.attachments.push(name.clone());
-                            }
-                            s.toasts.push(crate::state::ToastRow {
-                                id: s.toasts.len() as u64 + 1,
-                                title: "Image pasted".into(),
-                                body: format!("Attached {name} from clipboard."),
-                                provider_actions: false,
-                            });
-                        });
-                    }
-                }
                 ShellCommand::BrowserNavigate(url) => browser_navigate(&handle, url),
                 ShellCommand::BrowserOpenNative(url) => {
                     if url.starts_with("https://") || url.starts_with("http://") {
@@ -873,7 +857,7 @@ pub fn start_executor(handle: AppHandle<ShellState>) {
                         let launched = helper.is_file()
                             && std::process::Command::new(&helper).arg(&url).spawn().is_ok();
                         if !launched {
-                            let _ = std::process::Command::new("open").arg(&url).spawn();
+                            let _ = crate::linux_desktop::open_external_url(&url);
                         }
                     }
                 }
@@ -1410,7 +1394,7 @@ fn billing_redirect(client: &Arc<Client>, handle: &AppHandle<ShellState>, tag: &
         Ok(Some(v)) => {
             let url = v.get("url").and_then(Value::as_str).unwrap_or("").to_string();
             if url.starts_with("https://") || url.starts_with("http://") {
-                let _ = std::process::Command::new("open").arg(&url).spawn();
+                let _ = crate::linux_desktop::open_external_url(&url);
                 let msg = ok_msg.to_string();
                 handle.update(move |s, _tx| {
                     s.billing_busy = false;

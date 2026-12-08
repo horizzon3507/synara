@@ -700,6 +700,14 @@ fn rich_composer_mentions_browser_dock_and_provider_quota() {
     assert!(crate::commands::parse_provider_quota_tile(&serde_json::json!({})).is_none());
 
     // 4. Headless render: @ mention popover in composer & Browser dock pane
+    let project_root = std::env::temp_dir().join(format!(
+        "synara-mention-test-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&project_root);
+    std::fs::create_dir_all(&project_root).expect("mention fixture dir");
+    std::fs::write(project_root.join("Cargo.toml"), "[package]\nname = 'fixture'\n")
+        .expect("mention fixture file");
     let mut s = crate::state::ShellState::default();
     s.dark_theme = true;
     s.tour_step = -1;
@@ -707,7 +715,7 @@ fn rich_composer_mentions_browser_dock_and_provider_quota() {
     s.projects = vec![crate::state::ProjectRow {
         id: "p1".into(),
         name: "Rust-Synara".into(),
-        root: "/Users/devin/repos/Rust-Synara/rust/shell".into(),
+        root: project_root.to_string_lossy().into_owned(),
         kind: "git".into(),
     }];
     s.prompt = rune::TextEdit::new("inspect @Cargo");
@@ -720,6 +728,48 @@ fn rich_composer_mentions_browser_dock_and_provider_quota() {
     assert!(rt.presented("dock-browser").is_some());
     assert!(rt.presented("dock-browser-url-input").is_some());
     assert!(rt.presented("dock-browser-open-ext").is_some());
+    let _ = std::fs::remove_dir_all(&project_root);
+}
+
+#[test]
+fn composer_image_paste_attaches_png() {
+    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = ENV_LOCK.lock().expect("env lock");
+    let home = std::env::temp_dir().join(format!(
+        "synara-paste-test-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&home);
+    std::fs::create_dir_all(&home).expect("paste fixture dir");
+    let previous_home = std::env::var_os("SYNARA_HOME");
+    std::env::set_var("SYNARA_HOME", &home);
+
+    let rgba: Vec<u8> = (0..4u8).flat_map(|i| [i * 60, 20, 200, 255]).collect();
+    let image = rune::clipboard::ClipboardImage::from_rgba(2, 2, &rgba).expect("clipboard png");
+    let board = rune::clipboard::memory();
+    board.set_content(rune::ClipboardContent::new("").with_image(image));
+
+    let mut s = crate::state::ShellState::default();
+    s.dark_theme = true;
+    s.tour_step = -1;
+    s.surface = "chat".into();
+    s.prompt.focused = true;
+    let mut rt = rune::Runtime::new(s, crate::view, (1200.0, 800.0), rune::Env::new(true, 1.0));
+    rt.use_clipboard(&board);
+    rt.frame(0.0);
+    rt.update(|_, tx| tx.request_paste());
+    rt.frame(0.0);
+
+    assert_eq!(rt.state.attachments.len(), 1, "image paste must add one attachment");
+    let pasted = home.join("paste-cache").join(&rt.state.attachments[0]);
+    assert!(pasted.is_file(), "image paste must save the PNG in the flavor paste-cache");
+    assert!(rt.state.toasts.iter().any(|toast| toast.title == "Image pasted"));
+
+    match previous_home {
+        Some(value) => std::env::set_var("SYNARA_HOME", value),
+        None => std::env::remove_var("SYNARA_HOME"),
+    }
+    let _ = std::fs::remove_dir_all(&home);
 }
 
 #[test]
@@ -746,6 +796,7 @@ fn transcript_tail_window_bounds_2000_messages() {
 #[test]
 fn translucent_sidebar_material_and_appearance_toggle() {
     let mut s = crate::state::ShellState::default();
+    s.window_translucent = true;
     assert!(crate::translucent_sidebar_on(&s));
     s.dark_theme = true;
     s.tour_step = -1;
@@ -759,6 +810,7 @@ fn translucent_sidebar_material_and_appearance_toggle() {
     );
 
     let mut s_set = crate::state::ShellState::default();
+    s_set.window_translucent = true;
     s_set.dark_theme = true;
     s_set.tour_step = -1;
     s_set.surface = "settings".into();
@@ -799,7 +851,11 @@ fn obscura_ego_lite_plugins_and_composer_chips_render() {
     rt.frame(0.0);
     assert!(rt.presented("dock-br-eng-obscura").is_some(), "Obscura engine pill must render");
     assert!(rt.presented("dock-br-eng-ego-lite").is_some(), "Ego Lite engine pill must render");
-    assert!(rt.presented("dock-br-eng-webview").is_some(), "WKWebView engine pill must render");
+    if cfg!(target_os = "macos") {
+        assert!(rt.presented("dock-br-eng-webview").is_some(), "WKWebView engine pill must render on macOS");
+    } else {
+        assert!(rt.presented("dock-br-eng-webview").is_none(), "WKWebView engine pill must not render off macOS");
+    }
     assert!(rt.presented("projchip-host").is_some(), "This computer chip must render");
     assert!(rt.presented("projchip-branch").is_some(), "Git branch chip must render");
     assert!(rt.presented("projchip-mode").is_some(), "Worktree/Local/Temporary chip must render");

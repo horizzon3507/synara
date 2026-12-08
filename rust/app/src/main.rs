@@ -1,4 +1,5 @@
 #![recursion_limit = "256"]
+mod linux_compat;
 mod account;
 mod account_usage;
 mod acp_runner;
