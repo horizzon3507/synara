@@ -11303,6 +11303,16 @@ fn main() {
                 state::MessageRow { role: "assistant".into(), body: "Done.".into(), created_at: "2026-12-07T21:56:00Z".into(), attachments: Vec::new() },
             ];
             save(if dark { "thread-row-dark" } else { "thread-row-light" }, s_row);
+
+            let mut s_narrow = base(dark);
+            s_narrow.selected_thread = Some("t1".into());
+            s_narrow.messages = vec![
+                state::MessageRow { role: "user".into(), body: "Ship the front parity pass.".into(), created_at: "2026-12-07T21:55:00Z".into(), attachments: Vec::new() },
+                state::MessageRow { role: "assistant".into(), body: "Done.".into(), created_at: "2026-12-07T21:56:00Z".into(), attachments: Vec::new() },
+            ];
+            s_narrow.dock_panes = vec!["browser".into()];
+            s_narrow.dock_active = "browser".into();
+            save(if dark { "thread-narrow-dark" } else { "thread-narrow-light" }, s_narrow);
         }
         let mut s_project_dark = base(true);
         s_project_dark.create_project_open = true;
