@@ -282,6 +282,32 @@ fn diff_refs(cwd: &Path, from_ref: &str, to_ref: &str) -> Option<String> {
     diff_refs_with_options(cwd, from_ref, to_ref, false)
 }
 
+/// Encode both whitespace semantics in the capture-time fallback blob without
+/// changing the SQLite schema. Legacy plain blobs are only valid for
+/// whitespace-sensitive reads because their capture mode is ambiguous.
+pub(crate) fn encode_diff_blob(diff: &str, diff_ignore_whitespace: &str) -> String {
+    json!({
+        "synaraCheckpointDiffBlob": 1,
+        "diff": diff,
+        "diffIgnoreWhitespace": diff_ignore_whitespace,
+    })
+    .to_string()
+}
+
+pub(crate) fn decode_diff_blob(stored: &str, ignore_whitespace: bool) -> Option<String> {
+    if let Ok(value) = serde_json::from_str::<Value>(stored) {
+        if value.get("synaraCheckpointDiffBlob").and_then(Value::as_i64) == Some(1) {
+            let key = if ignore_whitespace {
+                "diffIgnoreWhitespace"
+            } else {
+                "diff"
+            };
+            return value.get(key).and_then(Value::as_str).map(str::to_string);
+        }
+    }
+    (!ignore_whitespace).then(|| stored.to_string())
+}
+
 /// Names of files differing between two refs, newline-free `-z` parsing.
 /// Upstream turnSummary files carry per-file stats; capture them at write
 /// time via --numstat + --name-status so readers never re-parse the diff.
@@ -445,6 +471,8 @@ fn capture_turn_checkpoint_inner(thread_id: &str, turn_id: &str, root: &Path) ->
         prev_ref
     };
     let diff = diff_refs(root, &from_ref, &reference).unwrap_or_default();
+    let diff_ignore_whitespace =
+        diff_refs_with_options(root, &from_ref, &reference, true).unwrap_or_default();
     let files = changed_files(root, &from_ref, &reference);
     let files_json = json!(files).to_string();
     let now = crate::todo::iso_now_ms();
@@ -467,17 +495,27 @@ fn capture_turn_checkpoint_inner(thread_id: &str, turn_id: &str, root: &Path) ->
         .map_err(|e| err(format!("diff blob: {e}")))?;
         Ok(())
     };
-    insert_blob(turn_count - 1, turn_count, &diff)?;
+    insert_blob(
+        turn_count - 1,
+        turn_count,
+        &encode_diff_blob(&diff, &diff_ignore_whitespace),
+    )?;
     if turn_count > 1 {
         // Refresh the full-thread range cheaply: previous full diff plus this
         // turn's diff concatenated is not valid unified-diff arithmetic, so
         // recompute against the base ref when it exists.
         let base_ref = ref_for_turn(thread_id, 0);
         if let Some(full) = diff_refs(root, &base_ref, &reference) {
-            insert_blob(0, turn_count, &full)?;
+            let full_ignore = diff_refs_with_options(root, &base_ref, &reference, true)
+                .unwrap_or_default();
+            insert_blob(0, turn_count, &encode_diff_blob(&full, &full_ignore))?;
         }
     } else {
-        insert_blob(0, turn_count, &diff)?;
+        insert_blob(
+            0,
+            turn_count,
+            &encode_diff_blob(&diff, &diff_ignore_whitespace),
+        )?;
     }
     Ok(())
 }
@@ -797,6 +835,25 @@ mod tests {
         let content = git_stdout(&dir, &["show", &format!("{turn_start}:a.txt")]).unwrap();
         assert_eq!(content, "one");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+
+    #[test]
+    fn diff_blob_encoding_preserves_both_whitespace_modes() {
+        let encoded = encode_diff_blob("diff --git sensitive", "");
+        assert_eq!(
+            decode_diff_blob(&encoded, false).as_deref(),
+            Some("diff --git sensitive")
+        );
+        assert_eq!(decode_diff_blob(&encoded, true).as_deref(), Some(""));
+        assert_eq!(
+            decode_diff_blob("diff --git legacy", false).as_deref(),
+            Some("diff --git legacy")
+        );
+        assert_eq!(decode_diff_blob("diff --git legacy", true), None);
+        let identical = encode_diff_blob("same", "same");
+        assert_eq!(decode_diff_blob(&identical, false).as_deref(), Some("same"));
+        assert_eq!(decode_diff_blob(&identical, true).as_deref(), Some("same"));
     }
 
     #[test]

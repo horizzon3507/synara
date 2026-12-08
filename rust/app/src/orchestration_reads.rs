@@ -393,8 +393,10 @@ fn turn_diff(payload: &Value, full: bool) -> Result<Value, WsErr> {
     let from_ref = live_from_checkpoint_ref(conn, &candidates, &thread_id, from_turn, to_turn);
     let to_ref = crate::checkpointing::checkpoint_ref_for_turn(&thread_id, to_turn);
     let ignore_ws = ignore_whitespace(payload);
-    let diff = live_diff_from_candidates(&candidates, &from_ref, &to_ref, ignore_ws)
-        .or_else(|| stored_diff_blob(conn, &thread_id, from_turn, to_turn));
+    let diff = live_diff_from_candidates(&candidates, &from_ref, &to_ref, ignore_ws).or_else(|| {
+        stored_diff_blob(conn, &thread_id, from_turn, to_turn)
+            .and_then(|stored| crate::checkpointing::decode_diff_blob(&stored, ignore_ws))
+    });
     let Some(diff) = diff else {
         return Err(err(format!(
             "Checkpoint ref is unavailable for turns {from_turn}..{to_turn}."
