@@ -15,8 +15,9 @@ const PATCH_THRESHOLD_LOW: f64 = 0.4;
 const PATCH_THRESHOLD_HIGH: f64 = 0.78;
 const INK_ALPHA_MAX: f64 = 0.18;
 
-pub const ASCII_TILE_WIDTH: f32 = 1024.0;
-pub const ASCII_TILE_HEIGHT: f32 = 832.0;
+pub const ASCII_TILE_WIDTH: f32 = 256.0;
+pub const ASCII_TILE_HEIGHT: f32 = 208.0;
+pub const ASCII_TILE_VARIANTS: usize = 16;
 
 #[inline]
 fn smoothstep(edge0: f64, edge1: f64, value: f64) -> f64 {
@@ -93,10 +94,11 @@ fn atlas() -> &'static image::RgbaImage {
     })
 }
 
-/// Build the single backing bitmap at logical resolution. `ink` is the theme ink RGB.
-/// The hero applies the upstream center fade analytically; keeping it out of this
-/// shelf-sized tile lets Rune retain one cached shelf texture instead of re-uploading a full-pane bitmap.
-pub fn build_ascii_wave(ink: (u8, u8, u8)) -> AsciiWave {
+/// Build one backing tile at logical resolution. `ink` is the theme ink RGB.
+/// Sixteen independent shelf-sized variants exactly fill the first 1024×1024
+/// atlas page, so wide windows can permute distinct fields without making the
+/// atlas evict and re-upload a viewport-sized bitmap.
+pub fn build_ascii_wave(ink: (u8, u8, u8), variant: usize) -> AsciiWave {
     let pane_w = ASCII_TILE_WIDTH as f64;
     let pane_h = ASCII_TILE_HEIGHT as f64;
     let width = (pane_w * SCALE as f64).round().max(1.0) as usize;
@@ -113,12 +115,24 @@ pub fn build_ascii_wave(ink: (u8, u8, u8)) -> AsciiWave {
         for col in 0..cols {
             let x = (col as f64 + 0.5) * FONT_CELL_W_LOGICAL;
             let y = (row as f64 + 0.5) * LINE_HEIGHT_LOGICAL;
-            let (patch, wave) = sample_field(x, y, t);
+            // Variants are exact 256×208 crops of one continuous 1024×832
+            // upstream noise field. The hero permutes those crops per macroblock,
+            // so a wide window gets distinct fields while the first macroblock
+            // keeps the original continuous noise and wave bands.
+            let vx = variant % 4;
+            let vy = variant / 4;
+            let ox = vx as f64 * ASCII_TILE_WIDTH as f64;
+            let oy = vy as f64 * ASCII_TILE_HEIGHT as f64;
+            let (patch, wave) = sample_field(x + ox, y + oy, t);
             let alpha = INK_ALPHA_MAX * patch * patch * (0.4 + 0.6 * wave);
             if alpha < 0.01 {
                 continue;
             }
-            let glyph_index = (hash3(col as i32, row as i32, 99) * GLYPH_COUNT as f64) as usize;
+            let glyph_index = (hash3(
+                col as i32 + vx as i32 * 32,
+                row as i32 + vy as i32 * 16,
+                99,
+            ) * GLYPH_COUNT as f64) as usize;
             let glyph_x = glyph_index.min(GLYPH_COUNT - 1) * CELL_W;
             let base_x = col * CELL_W;
             let base_y = row * CELL_H;
@@ -168,32 +182,41 @@ mod tests {
 
     #[test]
     fn wave_tile_has_sparse_visible_glyph_cells() {
-        let wave = build_ascii_wave((245, 245, 245));
-        assert_eq!(wave.width, 1024);
-        assert_eq!(wave.height, 832);
+        let wave = build_ascii_wave((245, 245, 245), 0);
+        assert_eq!(wave.width, 256);
+        assert_eq!(wave.height, 208);
         let cell_w = 16usize;
         let cell_h = 26usize;
         let cols = wave.width as usize / cell_w;
         let rows = wave.height as usize / cell_h;
         let mut visible = 0usize;
-
-        for row in 0..rows {
-            for col in 0..cols {
-                let mut any = false;
-                'px: for yy in (row * cell_h)..((row + 1) * cell_h).min(wave.height as usize) {
-                    for xx in (col * cell_w)..((col + 1) * cell_w).min(wave.width as usize) {
-                        if wave.rgba[(yy * wave.width as usize + xx) * 4 + 3] > 0 {
-                            any = true;
-                            break 'px;
+        for variant in 0..ASCII_TILE_VARIANTS {
+            let wave = build_ascii_wave((245, 245, 245), variant);
+            for row in 0..rows {
+                for col in 0..cols {
+                    let mut any = false;
+                    'px: for yy in (row * cell_h)..((row + 1) * cell_h).min(wave.height as usize) {
+                        for xx in (col * cell_w)..((col + 1) * cell_w).min(wave.width as usize) {
+                            if wave.rgba[(yy * wave.width as usize + xx) * 4 + 3] > 0 {
+                                any = true;
+                                break 'px;
+                            }
                         }
                     }
-                }
-                if any {
-                    visible += 1;
+                    if any {
+                        visible += 1;
+                    }
                 }
             }
         }
         assert!(visible > 120, "visible cells: {visible}");
-        assert!(visible < cols * rows / 2, "too dense: {visible}");
+        assert!(visible < cols * rows * ASCII_TILE_VARIANTS / 2, "too dense: {visible}");
+    }
+
+    #[test]
+    fn wave_variants_are_distinct() {
+        let first = build_ascii_wave((245, 245, 245), 0);
+        let second = build_ascii_wave((245, 245, 245), 1);
+        assert_ne!(first.rgba, second.rgba, "variants must not reuse one obvious noise field");
     }
 }

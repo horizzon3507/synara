@@ -1898,20 +1898,70 @@ fn display_font(size: f32) -> rune::TextStyle {
     rune::TextStyle::new(size, 400.0).family(rune::Family::Named("Cal Sans"))
 }
 
-fn hero_pixels(dark: bool) -> &'static rune::Pixels {
+fn hero_pixels(dark: bool) -> &'static [rune::Pixels] {
     use std::sync::OnceLock;
-    static DARK: OnceLock<rune::Pixels> = OnceLock::new();
-    static LIGHT: OnceLock<rune::Pixels> = OnceLock::new();
+    static DARK: OnceLock<Vec<rune::Pixels>> = OnceLock::new();
+    static LIGHT: OnceLock<Vec<rune::Pixels>> = OnceLock::new();
     // Current upstream `AsciiWaveBackground`: sparse alphanumeric cells in
-    // noise blotches and diagonal bands. The browser version animates slowly;
-    // the native backing is one settled deterministic shelf-sized tile so returning
-    // Home does not re-upload a full-pane raster on software GPU stacks.
+    // noise blotches and diagonal bands. Sixteen small variants fill one
+    // shelf-sized atlas page, so returning Home does not re-upload a full-pane
+    // raster on software GPU stacks.
     let cell = if dark { &DARK } else { &LIGHT };
     cell.get_or_init(|| {
         let ink = if dark { (245, 245, 245) } else { (23, 23, 23) };
-        let scene = ascii_wave::build_ascii_wave(ink);
-        rune::Pixels::from_rgba(scene.width, scene.height, scene.rgba)
-    })
+        (0..ascii_wave::ASCII_TILE_VARIANTS)
+            .map(|variant| {
+                let scene = ascii_wave::build_ascii_wave(ink, variant);
+                rune::Pixels::from_rgba(scene.width, scene.height, scene.rgba)
+            })
+            .collect()
+    }).as_slice()
+}
+
+fn hero_tile_variant(col_i: usize, row_i: usize) -> usize {
+    let macro_x = col_i / 4;
+    let macro_y = row_i / 4;
+    let local_x = col_i % 4;
+    let local_y = row_i % 4;
+    // Every 4×4 macroblock contains all sixteen variants once. XOR-permuting
+    // the axes differently in adjacent macroblocks avoids the obvious repeated
+    // blotch grid while the 256×208 tile size preserves exact glyph-cell seams.
+    let px = local_x ^ ((macro_x + 2 * macro_y) % 4);
+    let py = local_y ^ ((3 * macro_x + macro_y) % 4);
+    py * 4 + px
+}
+
+fn hero_backdrop(dark: bool, win_h: f32, pane_width: f32) -> El {
+    let width = pane_width.max(1.0);
+    let height = (win_h - 44.0).max(1.0);
+    let tile_w = ascii_wave::ASCII_TILE_WIDTH;
+    let tile_h = ascii_wave::ASCII_TILE_HEIGHT;
+    let cols = (width / tile_w).ceil().max(1.0) as usize;
+    let rows = (height / tile_h).ceil().max(1.0) as usize;
+    let tiles = hero_pixels(dark);
+    let mut segments = Vec::with_capacity(cols * rows);
+    for row_i in 0..rows {
+        for col_i in 0..cols {
+            let x = col_i as f32 * tile_w;
+            let y = row_i as f32 * tile_h;
+            let w = (width - x).min(tile_w);
+            let h = (height - y).min(tile_h);
+            let variant = hero_tile_variant(col_i, row_i) % tiles.len();
+            segments.push(
+                el().key(format!("hero-backdrop-tile-{col_i}-{row_i}"))
+                    .pin(Some(x), Some(y), None, None)
+                    .size(w, h)
+                    .pixels_wrap(
+                        &tiles[variant],
+                        [0.0, 0.0, tile_w, tile_h],
+                        rune::PixelsWrap::Repeat,
+                    ),
+            );
+        }
+    }
+    el().key("hero-backdrop")
+        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+        .children(segments)
 }
 
 fn hero(s: &ShellState, _k: &Kit, win_h: f32, pane_width: f32) -> El {
@@ -1929,13 +1979,7 @@ fn hero(s: &ShellState, _k: &Kit, win_h: f32, pane_width: f32) -> El {
         .grow(1.0)
         .w_full()
         .child(if ascii_background {
-            el().key("hero-backdrop")
-                .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-                .pixels_tile(
-                    hero_pixels(s.dark_theme),
-                    [ascii_wave::ASCII_TILE_WIDTH, ascii_wave::ASCII_TILE_HEIGHT],
-                )
-                .into()
+            hero_backdrop(s.dark_theme, win_h, pane_width).into()
         } else {
             el().key("hero-backdrop-off").into()
         })
@@ -11232,9 +11276,9 @@ fn main() {
     if let Some(pos) = std::env::args().position(|a| a == "--snapshots") {
         let out_dir = std::env::args().nth(pos + 1).unwrap_or_else(|| "/tmp/synara-snap".to_string());
         let _ = std::fs::create_dir_all(&out_dir);
-        let save = |name: &str, s: ShellState| {
+        let save_at = |name: &str, s: ShellState, size: (f32, f32)| {
             let dark = s.dark_theme;
-            let mut rt = rune::Runtime::new(s, view, (1200.0, 800.0), rune::Env::new(dark, 2.0));
+            let mut rt = rune::Runtime::new(s, view, size, rune::Env::new(dark, 2.0));
             rt.add_font(include_bytes!("../assets/cal-sans.ttf").as_slice());
             rt.add_font(include_bytes!("../assets/Inter-Regular.ttf").as_slice());
             rt.add_font(include_bytes!("../assets/Inter-Medium.ttf").as_slice());
@@ -11258,6 +11302,7 @@ fn main() {
                 Err(e) => eprintln!("capture {name} failed: {e}"),
             }
         };
+        let save = |name: &str, s: ShellState| save_at(name, s, (1200.0, 800.0));
         let base = |dark: bool| {
             let mut s = ShellState::default();
             s.dark_theme = dark;
@@ -11278,6 +11323,8 @@ fn main() {
         };
         save("home-dark", base(true));
         save("home-light", base(false));
+        save_at("home-wide-dark", base(true), (2560.0, 1500.0));
+        save_at("home-wide-light", base(false), (2560.0, 1500.0));
         let mut s_typed_light = base(false);
         s_typed_light.prompt = rune::TextEdit::new("abc typed in light mode");
         save("composer-typed-light", s_typed_light);

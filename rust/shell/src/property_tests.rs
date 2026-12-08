@@ -986,6 +986,36 @@ fn translucent_sidebar_material_and_appearance_toggle() {
 }
 
 #[test]
+fn wide_home_ascii_backdrop_uses_bounded_permuted_variants() {
+    let mut s = crate::state::ShellState::default();
+    s.dark_theme = true;
+    s.tour_step = -1;
+    s.surface = "chat".into();
+    let mut rt = rune::Runtime::new(s, crate::view, (2560.0, 1500.0), rune::Env::new(true, 1.0));
+    rt.frame(0.0);
+    let first = rt.presented("hero-backdrop-tile-0-0").expect("first ASCII segment").0;
+    let right = rt.presented("hero-backdrop-tile-1-0").expect("right ASCII segment").0;
+    let below = rt.presented("hero-backdrop-tile-0-1").expect("lower ASCII segment").0;
+    for rect in [first, right, below] {
+        assert!(rect[2] <= crate::ascii_wave::ASCII_TILE_WIDTH, "segment width must never repeat inside itself: {rect:?}");
+        assert!(rect[3] <= crate::ascii_wave::ASCII_TILE_HEIGHT, "segment height must never repeat inside itself: {rect:?}");
+    }
+    assert!(right[0] > first[0], "right segment must be horizontally positioned: {first:?} {right:?}");
+    assert!(below[1] > first[1], "lower segment must be vertically positioned: {first:?} {below:?}");
+
+    let mut variants = std::collections::HashSet::new();
+    for row in 0..4 {
+        for col in 0..4 {
+            variants.insert(crate::hero_tile_variant(col, row));
+        }
+    }
+    assert_eq!(variants.len(), crate::ascii_wave::ASCII_TILE_VARIANTS, "each macroblock must use every tile once");
+    let first_block: Vec<_> = (0..4).map(|col| crate::hero_tile_variant(col, 0)).collect();
+    let second_block: Vec<_> = (0..4).map(|col| crate::hero_tile_variant(col + 4, 0)).collect();
+    assert_ne!(first_block, second_block, "adjacent macroblocks must not reuse one obvious tile order");
+}
+
+#[test]
 fn home_composer_matches_current_upstream_glass_structure() {
     let mut s = crate::state::ShellState::default();
     s.dark_theme = true;
