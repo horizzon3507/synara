@@ -322,11 +322,26 @@ fn stop_power_assertion(child: &mut std::process::Child) {
 }
 
 fn spawn_power_assertion_command(command: PowerAssertionCommand) -> Result<PowerAssertion, String> {
-    std::process::Command::new(command.program)
+    let mut process = std::process::Command::new(command.program);
+    process
         .args(command.args)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    #[cfg(target_os = "linux")]
+    if command.program == "systemd-inhibit" {
+        use std::os::unix::process::CommandExt;
+        unsafe {
+            process.pre_exec(|| {
+                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM, 0, 0, 0) == 0 {
+                    Ok(())
+                } else {
+                    Err(std::io::Error::last_os_error())
+                }
+            });
+        }
+    }
+    process
         .spawn()
         .map(PowerAssertion::Child)
         .map_err(|error| format!("power assertion spawn failed: {error}"))
