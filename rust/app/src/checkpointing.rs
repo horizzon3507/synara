@@ -630,7 +630,20 @@ fn revert_inner(thread_id: &str, turn_count: i64, root: &Path) -> Result<(), WsE
         thread_token(thread_id),
         uuid_v4()
     );
-    let _ = capture(root, &rescue);
+    match capture(root, &rescue) {
+        Ok(Some(_)) => {}
+        Ok(None) => {
+            return Err(err(
+                "The pre-revert workspace snapshot could not be captured, so the revert was refused",
+            ));
+        }
+        Err(e) => {
+            return Err(err(format!(
+                "The pre-revert workspace snapshot could not be captured, so the revert was refused: {}",
+                e.0
+            )));
+        }
+    }
 
     // Upstream `restoreCheckpoint` is intentionally pathspec-scoped to the
     // thread cwd. A monorepo package thread must not rewrite sibling packages
@@ -817,6 +830,32 @@ mod tests {
         revert_inner("t", 1, &package).unwrap();
 
         assert!(!package.join("created-after.txt").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+
+    #[cfg(unix)]
+    #[test]
+    fn revert_refuses_cleanup_when_rescue_capture_fails() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp_repo();
+        let package = dir.join("pkg/empty");
+        std::fs::create_dir_all(&package).unwrap();
+        let reference = ref_for_turn("t", 1);
+        capture(&package, &reference).unwrap();
+        std::fs::write(package.join("created-after.txt"), "new").unwrap();
+        let unreadable = package.join("unreadable.txt");
+        std::fs::write(&unreadable, "secret").unwrap();
+        std::fs::set_permissions(&unreadable, std::fs::Permissions::from_mode(0)).unwrap();
+
+        let error = revert_inner("t", 1, &package).expect_err("revert refused");
+
+        assert!(error.0.contains("pre-revert workspace snapshot"));
+        assert_eq!(
+            std::fs::read_to_string(package.join("created-after.txt")).unwrap(),
+            "new"
+        );
+        std::fs::set_permissions(&unreadable, std::fs::Permissions::from_mode(0o600)).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
 
