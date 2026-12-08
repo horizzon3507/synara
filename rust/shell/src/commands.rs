@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 pub enum ShellCommand {
     OpenThread(String),
-    SendMessage(String),
+    SendMessage(String, Vec<String>),
     NewThread,
     TerminalOpen,
     CaptureWindow,
@@ -802,7 +802,7 @@ pub fn start_executor(handle: AppHandle<ShellState>) {
             s.transcript_visible_limit = 80;
                     });
                 }
-                ShellCommand::SendMessage(text) => send_message(&client, &handle, text),
+                ShellCommand::SendMessage(text, attachments) => send_message(&client, &handle, text, attachments),
                 ShellCommand::StopTurn => stop_turn(&client, &handle),
                 ShellCommand::RenameThread(tid, title) => {
                     let cmd = json!({
@@ -1119,7 +1119,44 @@ fn model_selection(handle: &AppHandle<ShellState>) -> Value {
     rx.recv().unwrap_or_else(|_| json!({"provider": "commandcode"}))
 }
 
-fn send_message(client: &Arc<Client>, handle: &AppHandle<ShellState>, text: String) {
+fn paste_cache_attachment_path_in(root: &std::path::Path, name: &str) -> Option<std::path::PathBuf> {
+    if std::path::Path::new(name).file_name()?.to_str()? != name {
+        return None;
+    }
+    let path = root.join("paste-cache").join(name);
+    path.is_file().then_some(path)
+}
+
+fn paste_cache_attachment_path(name: &str) -> Option<std::path::PathBuf> {
+    paste_cache_attachment_path_in(&crate::desktop_identity::configured_home_dir(), name)
+}
+
+fn upload_paste_cache_attachments(
+    client: &Arc<Client>,
+    thread_id: &str,
+    names: &[String],
+) -> Result<Vec<Value>, String> {
+    let mut uploaded = Vec::new();
+    for name in names {
+        let Some(path) = paste_cache_attachment_path(name) else {
+            continue;
+        };
+        let bytes = std::fs::read(&path)
+            .map_err(|error| format!("failed to read pasted image {name}: {error}"))?;
+        let attachment = client
+            .upload_attachment(thread_id, "image", name, "image/png", &bytes)
+            .ok_or_else(|| format!("failed to upload pasted image {name}"))?;
+        uploaded.push(attachment);
+    }
+    Ok(uploaded)
+}
+
+fn send_message(
+    client: &Arc<Client>,
+    handle: &AppHandle<ShellState>,
+    text: String,
+    attachment_names: Vec<String>,
+) {
     let tid = handle_thread_target(handle);
     let tid = match tid {
         Some(t) => t,
@@ -1127,6 +1164,21 @@ fn send_message(client: &Arc<Client>, handle: &AppHandle<ShellState>, text: Stri
             Some(t) => t,
             None => return,
         },
+    };
+    let attachments = match upload_paste_cache_attachments(client, &tid, &attachment_names) {
+        Ok(attachments) => attachments,
+        Err(error) => {
+            let restore = attachment_names.clone();
+            handle.update(move |s, _tx| {
+                for name in restore {
+                    if !s.attachments.contains(&name) {
+                        s.attachments.push(name);
+                    }
+                }
+                s.status = error.clone();
+            });
+            return;
+        }
     };
     let cmd = json!({
         "type": "thread.turn.start",
@@ -1136,7 +1188,7 @@ fn send_message(client: &Arc<Client>, handle: &AppHandle<ShellState>, text: Stri
             "messageId": uuid(),
             "role": "user",
             "text": text,
-            "attachments": [],
+            "attachments": attachments,
         },
         "runtimeMode": runtime_mode(handle),
         "interactionMode": interaction_mode(handle),
@@ -1745,4 +1797,31 @@ pub(crate) fn parse_iso_seconds_pub(iso: &str) -> Option<i64> {
 
 pub(crate) fn relative_time_pub(iso: &str) -> String {
     relative_time(iso)
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::paste_cache_attachment_path_in;
+
+    #[test]
+    fn paste_cache_attachment_lookup_stays_inside_cache() {
+        let root = std::env::temp_dir().join(format!(
+            "synara-attachment-path-test-{}",
+            std::process::id()
+        ));
+        let cache = root.join("paste-cache");
+        std::fs::create_dir_all(&cache).expect("cache dir");
+        let file = cache.join("paste-test.png");
+        std::fs::write(&file, b"png").expect("paste fixture");
+
+        assert_eq!(
+            paste_cache_attachment_path_in(&root, "paste-test.png"),
+            Some(file)
+        );
+        assert_eq!(paste_cache_attachment_path_in(&root, "../paste-test.png"), None);
+        assert_eq!(paste_cache_attachment_path_in(&root, "missing.png"), None);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

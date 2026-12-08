@@ -284,8 +284,12 @@ fn model_chip(s: &ShellState, t: &Synara) -> El {
     })
 }
 
+fn has_sendable_attachment(s: &ShellState) -> bool {
+    s.attachments.iter().any(|name| !name.starts_with('@'))
+}
+
 fn send_button(s: &ShellState, t: &Synara) -> El {
-    let has_text = !s.prompt.text.trim().is_empty();
+    let has_content = !s.prompt.text.trim().is_empty() || has_sendable_attachment(s);
     if s.working {
         // upstream: while a turn runs the send circle becomes a stop control —
         // prominent fill with a small filled square glyph inside
@@ -311,7 +315,7 @@ fn send_button(s: &ShellState, t: &Synara) -> El {
         .size(28.0, 28.0)
         .radius(9999.0)
         .center()
-        .fill(if has_text {
+        .fill(if has_content {
             t.foreground
         } else {
             // measured upstream disabled prominent circle: #3a3a3a dark / #cdcdcd light
@@ -320,7 +324,7 @@ fn send_button(s: &ShellState, t: &Synara) -> El {
         .press_scale(0.94)
         .press_motion(crate::motion::press_in(), crate::motion::press_out())
         .child(
-            rune::icon(&ARROW_UP, 14.0).color(if has_text {
+            rune::icon(&ARROW_UP, 14.0).color(if has_content {
                 t.background
             } else {
                 crate::theme::c(if s.dark_theme { "#141414" } else { "#ffffff" })
@@ -328,9 +332,11 @@ fn send_button(s: &ShellState, t: &Synara) -> El {
         )
         .on_press(|s: &mut ShellState| {
             let text = s.prompt.text.clone();
-            if !text.trim().is_empty() {
+            if !text.trim().is_empty() || has_sendable_attachment(s) {
+                let attachments = s.attachments.clone();
                 s.prompt = rune::TextEdit::new("");
-                crate::commands::send(crate::commands::ShellCommand::SendMessage(text));
+                s.attachments.clear();
+                crate::commands::send(crate::commands::ShellCommand::SendMessage(text, attachments));
             }
         })
 }
@@ -382,9 +388,11 @@ fn input_editor(s: &ShellState, t: &Synara, placeholder: &str, min_lines: usize,
         })
         .on_submit(|s: &mut ShellState, _tx| {
             let text = s.prompt.text.clone();
-            if !text.trim().is_empty() {
+            if !text.trim().is_empty() || has_sendable_attachment(s) {
+                let attachments = s.attachments.clone();
                 s.prompt = rune::TextEdit::new("");
-                crate::commands::send(crate::commands::ShellCommand::SendMessage(text));
+                s.attachments.clear();
+                crate::commands::send(crate::commands::ShellCommand::SendMessage(text, attachments));
             }
         });
     rune::auto_grow(field, min_lines, max_lines).grow(1.0)
