@@ -127,6 +127,18 @@ pub fn save_clipboard_image_png(bytes: &[u8]) -> Option<String> {
     None
 }
 
+pub(crate) fn attachment_display_name(value: &str) -> String {
+    if value.starts_with('@') || (!value.contains('/') && !value.contains('\\')) {
+        return value.to_string();
+    }
+    value
+        .rsplit(|ch| ch == '/' || ch == '\\')
+        .next()
+        .filter(|name| !name.is_empty())
+        .unwrap_or(value)
+        .to_string()
+}
+
 pub fn attach_clipboard_image(
     s: &mut crate::state::ShellState,
     content: &rune::ClipboardContent,
@@ -473,6 +485,7 @@ fn block_composer(s: &ShellState, t: &Synara) -> El {
     for (i, name) in s.attachments.iter().enumerate() {
         has_chips = true;
         let nm = name.clone();
+        let display = attachment_display_name(name);
         chips = chips.child(
             crate::motion::chip_motion(
                 crate::motion::interactive_button(
@@ -485,7 +498,7 @@ fn block_composer(s: &ShellState, t: &Synara) -> El {
                         .border(1.0, t.border)
                         .fill(t.chip_fill)
                         .child(rune::icon(&rune_theme_opencode::icons::FILE_DOCUMENT, 10.0).color(t.muted_foreground))
-                        .child(text(nm.clone()).font(type_::LABEL).color(t.foreground))
+                        .child(text(display).font(type_::LABEL).color(t.foreground))
                         .child(
                             text("\u{00d7}".to_string())
                                 .font(type_::LABEL)

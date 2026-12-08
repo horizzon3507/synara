@@ -8604,9 +8604,9 @@ fn extras_menu_overlay(s: &ShellState, k: &Kit) -> El {
                 tx.open_files(options, |s: &mut ShellState, result, _| {
                     if let Ok(Some(paths)) = result {
                         for p in paths {
-                            let name = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| p.display().to_string());
-                            if !s.attachments.contains(&name) {
-                                s.attachments.push(name);
+                            let path = p.display().to_string();
+                            if !s.attachments.contains(&path) {
+                                s.attachments.push(path);
                             }
                         }
                     }

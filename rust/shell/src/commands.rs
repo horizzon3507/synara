@@ -1127,8 +1127,54 @@ fn paste_cache_attachment_path_in(root: &std::path::Path, name: &str) -> Option<
     path.is_file().then_some(path)
 }
 
-fn paste_cache_attachment_path(name: &str) -> Option<std::path::PathBuf> {
-    paste_cache_attachment_path_in(&crate::desktop_identity::configured_home_dir(), name)
+fn composer_attachment_source_in(
+    root: &std::path::Path,
+    value: &str,
+) -> Result<Option<(std::path::PathBuf, String)>, String> {
+    if value.starts_with('@') {
+        return Ok(None);
+    }
+    let path = std::path::Path::new(value);
+    let explicit_path = path.is_absolute() || value.contains('/') || value.contains('\\');
+    let source = if explicit_path {
+        path.to_path_buf()
+    } else {
+        match paste_cache_attachment_path_in(root, value) {
+            Some(path) => path,
+            None => return Err(format!("attachment {value} is no longer available")),
+        }
+    };
+    if source.is_dir() {
+        return Err(format!("folder attachments are not supported yet: {value}"));
+    }
+    if !source.is_file() {
+        return Err(format!("attachment {value} is no longer available"));
+    }
+    let name = source
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or(value)
+        .to_string();
+    Ok(Some((source, name)))
+}
+
+fn attachment_upload_type(path: &std::path::Path) -> (&'static str, &'static str) {
+    let ext = path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    match ext.as_str() {
+        "png" => ("image", "image/png"),
+        "jpg" | "jpeg" => ("image", "image/jpeg"),
+        "webp" => ("image", "image/webp"),
+        "gif" => ("image", "image/gif"),
+        "txt" | "log" => ("file", "text/plain"),
+        "md" => ("file", "text/markdown"),
+        "json" => ("file", "application/json"),
+        "pdf" => ("file", "application/pdf"),
+        _ => ("file", "application/octet-stream"),
+    }
 }
 
 fn restored_failed_draft(current: &str, draft: &str) -> String {
@@ -1144,21 +1190,23 @@ fn restored_failed_draft(current: &str, draft: &str) -> String {
     format!("{draft}\n{current}")
 }
 
-fn upload_paste_cache_attachments(
+fn upload_composer_attachments(
     client: &Arc<Client>,
     thread_id: &str,
-    names: &[String],
+    values: &[String],
 ) -> Result<Vec<Value>, String> {
+    let root = crate::desktop_identity::configured_home_dir();
     let mut uploaded = Vec::new();
-    for name in names {
-        let Some(path) = paste_cache_attachment_path(name) else {
+    for value in values {
+        let Some((path, name)) = composer_attachment_source_in(&root, value)? else {
             continue;
         };
         let bytes = std::fs::read(&path)
-            .map_err(|error| format!("failed to read pasted image {name}: {error}"))?;
+            .map_err(|error| format!("failed to read attachment {name}: {error}"))?;
+        let (kind, mime) = attachment_upload_type(&path);
         let attachment = client
-            .upload_attachment(thread_id, "image", name, "image/png", &bytes)
-            .ok_or_else(|| format!("failed to upload pasted image {name}"))?;
+            .upload_attachment(thread_id, kind, &name, mime, &bytes)
+            .ok_or_else(|| format!("failed to upload attachment {name}"))?;
         uploaded.push(attachment);
     }
     Ok(uploaded)
@@ -1178,7 +1226,7 @@ fn send_message(
             None => return,
         },
     };
-    let attachments = match upload_paste_cache_attachments(client, &tid, &attachment_names) {
+    let attachments = match upload_composer_attachments(client, &tid, &attachment_names) {
         Ok(attachments) => attachments,
         Err(error) => {
             let restore = attachment_names.clone();
@@ -1385,10 +1433,10 @@ fn capture_window(handle: &AppHandle<ShellState>) {
             .args(["-w", "-o", &p])
             .status();
         if std::path::Path::new(&p).exists() {
+            let attachment = p.clone();
             handle.update(move |s, _tx| {
-                let name = "appsnap.png".to_string();
-                if !s.attachments.contains(&name) {
-                    s.attachments.push(name);
+                if !s.attachments.contains(&attachment) {
+                    s.attachments.push(attachment.clone());
                 }
             });
         }
@@ -1820,7 +1868,10 @@ pub(crate) fn relative_time_pub(iso: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{paste_cache_attachment_path_in, restored_failed_draft};
+    use super::{
+        attachment_upload_type, composer_attachment_source_in, paste_cache_attachment_path_in,
+        restored_failed_draft,
+    };
 
     #[test]
     fn failed_upload_restores_draft_without_clobbering_newer_text() {
@@ -1847,6 +1898,33 @@ mod tests {
         );
         assert_eq!(paste_cache_attachment_path_in(&root, "../paste-test.png"), None);
         assert_eq!(paste_cache_attachment_path_in(&root, "missing.png"), None);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn composer_attachment_sources_include_real_files_and_reject_missing_ones() {
+        let root = std::env::temp_dir().join(format!(
+            "synara-attachment-source-test-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&root).expect("root");
+        let file = root.join("notes.md");
+        std::fs::write(&file, b"notes").expect("file fixture");
+        let value = file.display().to_string();
+
+        assert_eq!(
+            composer_attachment_source_in(&root, &value).expect("file resolves"),
+            Some((file.clone(), "notes.md".to_string()))
+        );
+        assert_eq!(composer_attachment_source_in(&root, "@thread").expect("mention"), None);
+        assert!(composer_attachment_source_in(&root, "missing.png").is_err());
+        assert!(composer_attachment_source_in(&root, &root.display().to_string()).is_err());
+        assert_eq!(attachment_upload_type(&file), ("file", "text/markdown"));
+        assert_eq!(
+            attachment_upload_type(std::path::Path::new("shot.png")),
+            ("image", "image/png")
+        );
 
         let _ = std::fs::remove_dir_all(&root);
     }
