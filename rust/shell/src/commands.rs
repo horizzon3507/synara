@@ -1285,7 +1285,7 @@ fn upload_composer_attachments(
 pub(crate) fn push_send_failure_feedback(s: &mut ShellState, status: &str) {
     s.status = status.to_string();
     let id = s.toasts.iter().map(|toast| toast.id).max().unwrap_or(0) + 1;
-    s.toasts.push(crate::state::ToastRow {
+    s.toasts.insert(0, crate::state::ToastRow {
         id,
         title: "Message not sent".into(),
         body: status.to_string(),
