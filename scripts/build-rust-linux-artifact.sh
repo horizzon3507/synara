@@ -140,7 +140,11 @@ for libdir in "\$HERE"/usr/lib/*-linux-gnu; do
 done
 export LD_LIBRARY_PATH
 PATH="\$HERE/usr/bin:\$PATH"
-XDG_DATA_DIRS="\$HERE/usr/share\${XDG_DATA_DIRS:+:\$XDG_DATA_DIRS}"
+if [ -n "\${XDG_DATA_DIRS:-}" ]; then
+  XDG_DATA_DIRS="\$HERE/usr/share:\$XDG_DATA_DIRS"
+else
+  XDG_DATA_DIRS="\$HERE/usr/share:/usr/local/share:/usr/share"
+fi
 export PATH XDG_DATA_DIRS
 exec "\$HERE/usr/bin/$EXECUTABLE" "\$@"
 APPRUN
