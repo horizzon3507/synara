@@ -612,10 +612,14 @@ fn revert_inner(thread_id: &str, turn_count: i64, root: &Path) -> Result<(), WsE
         .output()
         .map_err(|e| err(format!("restore spawn: {e}")))?;
     if !restore.status.success() {
-        return Err(err(format!(
-            "git restore failed: {}",
-            String::from_utf8_lossy(&restore.stderr).trim()
-        )));
+        let stderr = String::from_utf8_lossy(&restore.stderr);
+        // An empty package scope has no tracked paths for Git to restore, but
+        // the checkpoint is still meaningful: files created after it must be
+        // cleaned below. Treat only Git's unmatched-pathspec case as empty.
+        let unmatched_pathspec = stderr.contains("did not match any file(s) known to git");
+        if !unmatched_pathspec {
+            return Err(err(format!("git restore failed: {}", stderr.trim())));
+        }
     }
     let clean = Command::new("git")
         .arg("-C")
@@ -624,10 +628,18 @@ fn revert_inner(thread_id: &str, turn_count: i64, root: &Path) -> Result<(), WsE
         .output()
         .map_err(|e| err(format!("clean spawn: {e}")))?;
     if !clean.status.success() {
-        return Err(err(format!(
-            "git clean failed: {}",
-            String::from_utf8_lossy(&clean.stderr).trim()
-        )));
+        let stderr = String::from_utf8_lossy(&clean.stderr);
+        // In a package scope whose only matching paths are untracked, Git can
+        // remove them all and then fail while trying to remove the scoped cwd
+        // itself. That final "./" warning is benign; real removal failures
+        // carry other output and still abort the revert.
+        let only_scoped_root_warning = stderr
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .all(|line| line.trim() == "warning: failed to remove ./: Invalid argument");
+        if !only_scoped_root_warning {
+            return Err(err(format!("git clean failed: {}", stderr.trim())));
+        }
     }
     if head_commit(root).is_some() {
         let reset = Command::new("git")
@@ -751,6 +763,22 @@ mod tests {
             std::fs::read_to_string(dir.join("pkg/b/file.txt")).unwrap(),
             "sibling dirty"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+
+    #[test]
+    fn revert_empty_package_scope_still_cleans_post_checkpoint_files() {
+        let dir = temp_repo();
+        let package = dir.join("pkg/empty");
+        std::fs::create_dir_all(&package).unwrap();
+        let reference = ref_for_turn("t", 1);
+        capture(&package, &reference).unwrap();
+        std::fs::write(package.join("created-after.txt"), "new").unwrap();
+
+        revert_inner("t", 1, &package).unwrap();
+
+        assert!(!package.join("created-after.txt").exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
