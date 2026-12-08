@@ -11298,6 +11298,11 @@ fn main() {
         s_project_light.create_project_name = rune::TextEdit::new("synara-rune");
         s_project_light.create_project_path = rune::TextEdit::new("/home/ubuntu/repos/synara-rune");
         save("create-project-light", s_project_light);
+        for dark in [true, false] {
+            let mut s_error = base(dark);
+            crate::commands::push_send_failure_feedback(&mut s_error, "send failed: no project");
+            save(if dark { "send-error-dark" } else { "send-error-light" }, s_error);
+        }
         let mut s_picker = base(true);
         s_picker.picker_open = true;
         s_picker.picker_tab = "starred".into();
