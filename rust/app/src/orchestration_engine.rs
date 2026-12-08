@@ -2921,6 +2921,16 @@ pub(crate) fn resolve_thread_workspace_cwd_values(
     working_directory.or(project_cwd)
 }
 
+fn capture_pre_turn_checkpoint(thread_id: &str, message_id: &str, cwd: &str) {
+    let root = std::path::Path::new(cwd);
+    if !crate::checkpointing::is_git_repo(root) {
+        return;
+    }
+    if let Err(error) = crate::checkpointing::capture_message_start(root, thread_id, message_id) {
+        eprintln!("checkpoint baseline capture failed for {thread_id}/{message_id}: {}", error.0);
+    }
+}
+
 pub(crate) fn resolve_thread_workspace_cwd(
     conn: &rusqlite::Connection,
     thread_id: &str,
@@ -3492,6 +3502,9 @@ fn thread_turn_start(command: &Map<String, Value>) -> Result<Value, WsErr> {
         {
             let cwd = resolve_thread_workspace_cwd(&conn, &thread_id);
             if let Some(cwd) = cwd {
+                if dispatch_mode != "steer" {
+                    capture_pre_turn_checkpoint(&thread_id, &message_id, &cwd);
+                }
                 let pname = provider.clone().expect("supported provider");
                 if crate::codex_runner::supports_provider(&pname) {
                     crate::codex_runner::start_turn(
@@ -4277,17 +4290,23 @@ pub(crate) fn continue_queued_turn(thread_id: &str) {
         return;
     };
     let _ = conn.execute_batch("PRAGMA busy_timeout = 5000;");
-    let next: Option<(String, String)> = conn
+    let next: Option<(String, String, String)> = conn
         .query_row(
-            "SELECT message_id, text FROM projection_thread_messages              WHERE thread_id = ?1 AND role = 'user' AND dispatch_mode IN ('queue', 'steer') AND starts_new_turn = 1              AND message_id NOT IN (                SELECT COALESCE(pending_message_id, '') FROM projection_turns WHERE thread_id = ?1              )              ORDER BY created_at ASC LIMIT 1",
+            "SELECT message_id, text, dispatch_mode FROM projection_thread_messages              WHERE thread_id = ?1 AND role = 'user' AND dispatch_mode IN ('queue', 'steer') AND starts_new_turn = 1              AND message_id NOT IN (                SELECT COALESCE(pending_message_id, '') FROM projection_turns WHERE thread_id = ?1              )              ORDER BY created_at ASC LIMIT 1",
             params![thread_id],
-            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            },
         )
         .ok();
     if next.is_none() {
         fire_auto_review(thread_id);
     }
-    let Some((message_id, text)) = next else {
+    let Some((message_id, text, queued_dispatch_mode)) = next else {
         return;
     };
     let provider: Option<String> = conn
@@ -4308,6 +4327,9 @@ pub(crate) fn continue_queued_turn(thread_id: &str) {
     let (Some(provider), Some(cwd)) = (provider, cwd) else {
         return;
     };
+    if queued_dispatch_mode != "steer" {
+        capture_pre_turn_checkpoint(thread_id, &message_id, &cwd);
+    }
     let tid = thread_id.to_string();
     if crate::codex_runner::supports_provider(&provider) {
         crate::codex_runner::start_turn(tid, message_id, text, cwd);
@@ -7547,6 +7569,7 @@ fn dispatch_queued(command: &Map<String, Value>) -> Result<Value, WsErr> {
             .ok();
         let cwd = resolve_thread_workspace_cwd(&conn, &thread_id);
         if let (Some((message_id, text)), Some(cwd)) = (message, cwd) {
+            capture_pre_turn_checkpoint(&thread_id, &message_id, &cwd);
             let pname = provider.clone().expect("supported provider");
             if crate::codex_runner::supports_provider(&pname) {
                 crate::codex_runner::start_turn(thread_id.clone(), message_id, text, cwd);

@@ -238,6 +238,38 @@ fn ignore_whitespace(payload: &Value) -> bool {
         .unwrap_or(true)
 }
 
+fn live_from_checkpoint_ref(
+    conn: &rusqlite::Connection,
+    cwd: &std::path::Path,
+    thread_id: &str,
+    from_turn: i64,
+    to_turn: i64,
+) -> String {
+    let fallback = crate::checkpointing::checkpoint_ref_for_turn(thread_id, from_turn);
+    if to_turn != from_turn + 1 {
+        return fallback;
+    }
+    let turn_id: Option<String> = conn
+        .query_row(
+            "SELECT turn_id FROM projection_turns \
+             WHERE thread_id = ?1 AND checkpoint_turn_count = ?2 \
+             ORDER BY rowid DESC LIMIT 1",
+            params![thread_id, to_turn],
+            |r| r.get::<_, Option<String>>(0),
+        )
+        .ok()
+        .flatten();
+    let Some(turn_id) = turn_id else {
+        return fallback;
+    };
+    let turn_start_ref = crate::checkpointing::ref_for_turn_start(thread_id, &turn_id);
+    if crate::checkpointing::checkpoint_ref_exists(cwd, &turn_start_ref) {
+        turn_start_ref
+    } else {
+        fallback
+    }
+}
+
 /// `orchestration.getTurnDiff` / `getFullThreadDiff`: recompute the hidden
 /// checkpoint refs like upstream instead of trusting the capture-time blob.
 /// Live recomputation is what makes `ignoreWhitespace` semantics exact.
@@ -290,10 +322,11 @@ fn turn_diff(payload: &Value, full: bool) -> Result<Value, WsErr> {
             "Workspace path missing for thread '{thread_id}' when computing turn diff."
         )));
     };
-    let from_ref = crate::checkpointing::checkpoint_ref_for_turn(&thread_id, from_turn);
+    let cwd_path = std::path::Path::new(&cwd);
+    let from_ref = live_from_checkpoint_ref(conn, cwd_path, &thread_id, from_turn, to_turn);
     let to_ref = crate::checkpointing::checkpoint_ref_for_turn(&thread_id, to_turn);
     let diff = crate::checkpointing::diff_refs_with_options(
-        std::path::Path::new(&cwd),
+        cwd_path,
         &from_ref,
         &to_ref,
         ignore_whitespace(payload),
@@ -684,6 +717,73 @@ mod tests {
         assert!(ignore_whitespace(&json!({})));
         assert!(ignore_whitespace(&json!({"ignoreWhitespace": true})));
         assert!(!ignore_whitespace(&json!({"ignoreWhitespace": false})));
+    }
+
+    #[test]
+    fn adjacent_turn_diff_prefers_existing_turn_start_baseline() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "synara-diff-ref-test-{}-{unique}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        for args in [
+            vec!["init", "-q"],
+            vec!["config", "user.email", "test@test"],
+            vec!["config", "user.name", "Test"],
+        ] {
+            let out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&dir)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success());
+        }
+        std::fs::write(dir.join("a.txt"), "one").unwrap();
+        let add = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&dir)
+            .args(["add", "."])
+            .output()
+            .unwrap();
+        assert!(add.status.success());
+        let commit = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&dir)
+            .args(["commit", "-q", "-m", "init"])
+            .output()
+            .unwrap();
+        assert!(commit.status.success());
+        crate::checkpointing::capture_message_start(&dir, "thread", "message").unwrap();
+        assert!(crate::checkpointing::copy_message_start_to_turn_start(
+            &dir, "thread", "message", "turn"
+        ));
+
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE projection_turns (
+                thread_id TEXT,
+                turn_id TEXT,
+                checkpoint_turn_count INTEGER
+            );",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO projection_turns VALUES ('thread', 'turn', 1)",
+            [],
+        )
+        .unwrap();
+        let selected = live_from_checkpoint_ref(&conn, &dir, "thread", 0, 1);
+        assert!(selected.contains("/turn-start/"), "{selected}");
+        let ranged = live_from_checkpoint_ref(&conn, &dir, "thread", 0, 2);
+        assert!(ranged.contains("/turn/0"), "{ranged}");
+        let missing = live_from_checkpoint_ref(&conn, &dir, "missing", 0, 1);
+        assert!(missing.contains("/turn/0"), "{missing}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

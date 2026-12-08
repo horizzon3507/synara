@@ -52,17 +52,27 @@ pub(crate) fn adopt_or_insert_turn(
             params![thread_id, turn_id, message_id, assistant_message_id, now],
         )
         .map_err(|e| err(format!("adopt pending turn: {e}")))?;
-    if adopted != 0 {
-        return Ok(());
+    if adopted == 0 {
+        conn.execute(
+            "INSERT INTO projection_turns \
+             (thread_id, turn_id, pending_message_id, assistant_message_id, state, \
+              requested_at, started_at, checkpoint_files_json) \
+             VALUES (?1, ?2, ?3, ?4, 'running', ?5, ?5, '[]')",
+            params![thread_id, turn_id, message_id, assistant_message_id, now],
+        )
+        .map_err(|e| err(format!("insert turn: {e}")))?;
     }
-    conn.execute(
-        "INSERT INTO projection_turns \
-         (thread_id, turn_id, pending_message_id, assistant_message_id, state, \
-          requested_at, started_at, checkpoint_files_json) \
-         VALUES (?1, ?2, ?3, ?4, 'running', ?5, ?5, '[]')",
-        params![thread_id, turn_id, message_id, assistant_message_id, now],
-    )
-    .map_err(|e| err(format!("insert turn: {e}")))?;
+    // The submit-time message-start ref is captured before runner dispatch.
+    // Once the provider-owned turn id exists, alias it without snapshotting the
+    // worktree again; provider edits must never enter this baseline.
+    if let Some(cwd) = crate::orchestration_engine::resolve_thread_workspace_cwd(conn, thread_id) {
+        let _ = crate::checkpointing::copy_message_start_to_turn_start(
+            std::path::Path::new(&cwd),
+            thread_id,
+            message_id,
+            turn_id,
+        );
+    }
     Ok(())
 }
 

@@ -38,6 +38,22 @@ fn ref_for_turn(thread_id: &str, turn_count: i64) -> String {
     )
 }
 
+fn ref_for_message_start(thread_id: &str, message_id: &str) -> String {
+    format!(
+        "{REFS_PREFIX}/{}/message-start/{}",
+        thread_token(thread_id),
+        thread_token(message_id)
+    )
+}
+
+pub(crate) fn ref_for_turn_start(thread_id: &str, turn_id: &str) -> String {
+    format!(
+        "{REFS_PREFIX}/{}/turn-start/{}",
+        thread_token(thread_id),
+        thread_token(turn_id)
+    )
+}
+
 fn git(cwd: &Path, args: &[&str], env_index: Option<&Path>) -> Result<std::process::Output, WsErr> {
     let mut cmd = Command::new("git");
     cmd.arg("-C").arg(cwd).args(args);
@@ -185,6 +201,52 @@ fn capture(cwd: &Path, reference: &str) -> Result<Option<String>, WsErr> {
 
 pub(crate) fn checkpoint_ref_for_turn(thread_id: &str, turn_count: i64) -> String {
     ref_for_turn(thread_id, turn_count)
+}
+
+/// Capture the immutable pre-dispatch baseline for a user message. This is
+/// synchronous by design: upstream explicitly waits for it before provider
+/// execution so early provider edits cannot enter the baseline.
+pub(crate) fn capture_message_start(
+    cwd: &Path,
+    thread_id: &str,
+    message_id: &str,
+) -> Result<Option<String>, WsErr> {
+    capture(cwd, &ref_for_message_start(thread_id, message_id))
+}
+
+/// Alias an already captured baseline ref. Never snapshots the working tree:
+/// once provider execution has started, a missing baseline must stay missing.
+pub(crate) fn copy_checkpoint_ref(cwd: &Path, from_ref: &str, to_ref: &str) -> bool {
+    if ref_commit(cwd, to_ref).is_some() {
+        return true;
+    }
+    if ref_commit(cwd, from_ref).is_none() {
+        return false;
+    }
+    Command::new("git")
+        .arg("-C")
+        .arg(cwd)
+        .args(["update-ref", to_ref, from_ref])
+        .output()
+        .map(|out| out.status.success())
+        .unwrap_or(false)
+}
+
+pub(crate) fn copy_message_start_to_turn_start(
+    cwd: &Path,
+    thread_id: &str,
+    message_id: &str,
+    turn_id: &str,
+) -> bool {
+    copy_checkpoint_ref(
+        cwd,
+        &ref_for_message_start(thread_id, message_id),
+        &ref_for_turn_start(thread_id, turn_id),
+    )
+}
+
+pub(crate) fn checkpoint_ref_exists(cwd: &Path, reference: &str) -> bool {
+    ref_commit(cwd, reference).is_some()
 }
 
 /// `git diff` between two refs, bounded like upstream
@@ -362,28 +424,29 @@ fn capture_turn_checkpoint_inner(thread_id: &str, turn_id: &str, root: &Path) ->
         return Ok(());
     };
 
-    // The base state of the thread: the first turn's parent commit. Upstream
-    // uses dedicated turn-start refs; the Rust port anchors the full-thread
-    // diff at the first checkpoint's parent, which is the same worktree state
-    // for threads that began inside Synara.
-    let files_json;
+    // The first turn's immutable submit-time baseline is the canonical
+    // full-thread anchor. Older threads without that ref keep the historical
+    // HEAD-tree fallback.
+    let turn_start_ref = ref_for_turn_start(thread_id, turn_id);
+    let turn_start_exists = checkpoint_ref_exists(root, &turn_start_ref);
     if prev_count == 0 {
-        // First checkpoint of the thread: capture the parent state as turn/0
-        // when HEAD exists, so the full-thread range has a real anchor.
-        if head_commit(root).is_some() {
-            let base_ref = ref_for_turn(thread_id, 0);
-            // turn/0 mirrors the pre-turn tree: HEAD plus nothing else. When
-            // the working tree already differed from HEAD before the first
-            // turn, that drift is attributed to the first turn — the same
-            // simplification noted in the projection comments.
+        let base_ref = ref_for_turn(thread_id, 0);
+        if turn_start_exists {
+            let _ = copy_checkpoint_ref(root, &turn_start_ref, &base_ref);
+        } else if head_commit(root).is_some() {
             let _ = capture_tree_at_head(root, &base_ref);
         }
     }
 
     let prev_ref = ref_for_turn(thread_id, turn_count - 1);
-    let diff = diff_refs(root, &prev_ref, &reference).unwrap_or_default();
-    let files = changed_files(root, &prev_ref, &reference);
-    files_json = json!(files).to_string();
+    let from_ref = if turn_start_exists {
+        turn_start_ref
+    } else {
+        prev_ref
+    };
+    let diff = diff_refs(root, &from_ref, &reference).unwrap_or_default();
+    let files = changed_files(root, &from_ref, &reference);
+    let files_json = json!(files).to_string();
     let now = crate::todo::iso_now_ms();
 
     conn.execute(
@@ -626,6 +689,23 @@ mod tests {
         assert!(head_commit(&dir).as_deref() != Some(commit.as_str()));
         let status = git_stdout(&dir, &["status", "--porcelain"]).unwrap();
         assert!(status.contains("new.txt") || status.contains("a.txt"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn message_start_aliases_to_turn_start_without_resnapshotting() {
+        let dir = temp_repo();
+        let baseline = capture_message_start(&dir, "thread", "message")
+            .unwrap()
+            .expect("baseline captured");
+        std::fs::write(dir.join("a.txt"), "provider edit").unwrap();
+        assert!(copy_message_start_to_turn_start(
+            &dir, "thread", "message", "turn"
+        ));
+        let turn_start = ref_for_turn_start("thread", "turn");
+        assert_eq!(ref_commit(&dir, &turn_start).as_deref(), Some(baseline.as_str()));
+        let content = git_stdout(&dir, &["show", &format!("{turn_start}:a.txt")]).unwrap();
+        assert_eq!(content, "one");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
