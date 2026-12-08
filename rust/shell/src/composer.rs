@@ -448,11 +448,36 @@ fn attachment_chips(s: &ShellState, t: &Synara) -> Option<El> {
 }
 
 /// Started threads use upstream's compact row while the draft is one short
-/// plain line. Attachments or multiline/long drafts expand to the block.
-fn thread_uses_single_row(s: &ShellState) -> bool {
-    s.attachments.is_empty()
-        && !s.prompt.text.contains('\n')
-        && s.prompt.text.chars().count() <= 56
+/// plain line. Attachments or multiline/long drafts expand to the block, as
+/// does a narrow pane where the single-row controls would consume the prompt.
+fn thread_uses_single_row(s: &ShellState, composer_width: f32) -> bool {
+    if !s.attachments.is_empty() || s.prompt.text.contains('\n') || s.prompt.text.chars().count() > 56 {
+        return false;
+    }
+    let label_width = |value: &str| value.chars().count() as f32 * 6.4;
+    let runtime_label = if s.runtime_mode == "approval-required" {
+        "Approval required"
+    } else {
+        "Full access"
+    };
+    let model_label = if s.model_explicit {
+        display_name(&s.model_name)
+    } else {
+        "Adaptive".to_string()
+    };
+    // Approximate upstream's measured fit check: fixed circular buttons,
+    // context meter, padding and gaps plus the two text-bearing chips. Below
+    // 160px of editor the row is not a usable reply field.
+    let fixed = 12.0 + 25.0 + 28.0 + 13.0 + 28.0;
+    let runtime_w = 46.0 + label_width(runtime_label);
+    let mut model_w = 39.0 + label_width(&model_label);
+    if s.fast_mode {
+        model_w += 10.0;
+    }
+    if s.model_explicit {
+        model_w += 50.0;
+    }
+    composer_width >= fixed + runtime_w + model_w + 160.0
 }
 
 fn single_row_composer(s: &ShellState, t: &Synara) -> El {
@@ -712,9 +737,10 @@ fn block_composer(s: &ShellState, t: &Synara, include_project_tray: bool) -> El 
         )
 }
 
-pub fn composer(s: &ShellState, t: &Synara) -> El {
+fn composer(s: &ShellState, t: &Synara, pane_width: f32) -> El {
     if s.selected_thread.is_some() {
-        if thread_uses_single_row(s) {
+        let composer_width = (pane_width - 40.0).clamp(0.0, CHAT_COLUMN_MAX);
+        if thread_uses_single_row(s, composer_width) {
             single_row_composer(s, t)
         } else {
             block_composer(s, t, false)
@@ -726,13 +752,13 @@ pub fn composer(s: &ShellState, t: &Synara) -> El {
 
 /// Centered wrapper: the composer column fills the available chat pane up to
 /// `CHAT_COLUMN_MAX` so split-view docks never clip the composer or right pane.
-pub fn composer_wrap(s: &ShellState, t: &Synara) -> El {
+pub fn composer_wrap(s: &ShellState, t: &Synara, pane_width: f32) -> El {
     row().key("composer-wrap")
         .w_full()
         .px(20.0)
         .py(12.0)
         .center()
-        .child(composer(s, t).grow(1.0).max_w(CHAT_COLUMN_MAX).min_w(0.0))
+        .child(composer(s, t, pane_width).grow(1.0).max_w(CHAT_COLUMN_MAX).min_w(0.0))
 }
 
 /// Frosted-glass `/` slash-command popover anchored above the composer surface,

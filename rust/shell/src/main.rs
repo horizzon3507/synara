@@ -1914,7 +1914,7 @@ fn hero_pixels(dark: bool) -> &'static rune::Pixels {
     })
 }
 
-fn hero(s: &ShellState, _k: &Kit, win_h: f32) -> El {
+fn hero(s: &ShellState, _k: &Kit, win_h: f32, pane_width: f32) -> El {
     // upstream empty-state: full-bleed ambient ASCII field, centered logo
     // glyph + project-aware prompt.
     // upstream: the prompt names the active workspace project — pseudo-projects
@@ -1955,7 +1955,7 @@ fn hero(s: &ShellState, _k: &Kit, win_h: f32) -> El {
                 ),
         )
         // upstream: the ASCII field is full-bleed — the composer floats over it.
-        .child(crate::composer::composer_wrap(s, &crate::theme::of(s.dark_theme)))
+        .child(crate::composer::composer_wrap(s, &crate::theme::of(s.dark_theme), pane_width))
 }
 
 fn tab_bar(s: &ShellState, k: &Kit) -> El {
@@ -10025,7 +10025,7 @@ fn automation_delete_overlay(s: &ShellState, k: &Kit) -> El {
 }
 
 fn view(s: &ShellState, cx: &mut Cx<ShellState>) -> El {
-    let win_h = cx.window_size().1;
+    let (win_w, win_h) = cx.window_size();
     let mut k = rune_theme_opencode::kit(s.dark_theme).clone();
     if s.dark_theme {
         // Current upstream dark tokens: #0e background, card mixed 1% toward
@@ -10064,7 +10064,7 @@ fn view(s: &ShellState, cx: &mut Cx<ShellState>) -> El {
     let thread_menu = thread_menu_overlay(s, &k);
     let rename = rename_overlay(s, &k);
     let create_project = create_project_overlay(s, &k);
-    return rune_kit::root(app_shell(s, &k, win_h), [overlay, slash, toasts, more, surface_menu, runtime, extras, account, tour, env, automation_dialog, automation_delete, cr_sort, cr_filter, cr_more, cr_merge, cr_detail, thread_menu, rename, create_project]);
+    return rune_kit::root(app_shell(s, &k, win_w, win_h), [overlay, slash, toasts, more, surface_menu, runtime, extras, account, tour, env, automation_dialog, automation_delete, cr_sort, cr_filter, cr_more, cr_merge, cr_detail, thread_menu, rename, create_project]);
 }
 
 fn dock_panel(s: &ShellState, k: &Kit) -> El {
@@ -11016,8 +11016,18 @@ fn dock_empty(kind: &str, title: &str, body: &str, k: &Kit) -> El {
         .into()
 }
 
-fn app_shell(s: &ShellState, k: &Kit, win_h: f32) -> El {
+fn app_shell(s: &ShellState, k: &Kit, win_w: f32, win_h: f32) -> El {
     let chat_surface = s.surface == "chat";
+    let sidebar_width = if chat_surface && !s.sidebar_hidden { 256.0 } else { 0.0 };
+    let dock_width = if s.dock_panes.is_empty() {
+        0.0
+    } else if s.dock_active == "device" {
+        614.0
+    } else {
+        440.0
+    };
+    let env_width = if s.env_panel_open { 232.0 } else { 0.0 };
+    let pane_width = (win_w - 50.0 - sidebar_width - dock_width - env_width).max(0.0);
     // Current upstream shell layering: one root background with a translucent
     // sidebar coat and square route surfaces separated by hairline seams.
     let chrome = crate::theme::c(if s.dark_theme { "#0e0e0e" } else { "#fcfcfc" });
@@ -11043,7 +11053,7 @@ fn app_shell(s: &ShellState, k: &Kit, win_h: f32) -> El {
             .child(if s.selected_thread.is_some() {
                 transcript(s, &k, win_h)
             } else {
-                hero(s, &k, win_h)
+                hero(s, &k, win_h, pane_width)
             })
                         .child(if s.status == "connected" || s.status == "sent" || s.status.is_empty() {
                             el().key("statusbar-empty").h(0.0)
@@ -11063,7 +11073,7 @@ fn app_shell(s: &ShellState, k: &Kit, win_h: f32) -> El {
                                 .into()
                         })
                         .child(if s.selected_thread.is_some() {
-                            composer::composer_wrap(s, &crate::theme::of(s.dark_theme))
+                            composer::composer_wrap(s, &crate::theme::of(s.dark_theme), pane_width)
                         } else {
                             el().key("composer-in-hero").h(0.0).into()
                         })

@@ -1035,6 +1035,21 @@ fn thread_composer_collapses_to_single_row_and_expands_for_attachments() {
     assert!(wrap[1] + wrap[3] <= 800.5, "expanded composer must stay inside the window: {wrap:?}");
     let transcript = rt.presented("transcript").expect("transcript").0;
     assert!(transcript[3] > 120.0, "transcript must keep flexible space above the composer: {transcript:?}");
+
+    let mut narrow = crate::state::ShellState::default();
+    narrow.dark_theme = true;
+    narrow.tour_step = -1;
+    narrow.surface = "chat".into();
+    narrow.selected_thread = Some("t1".into());
+    narrow.dock_panes = vec!["browser".into()];
+    narrow.dock_active = "browser".into();
+    let mut rt = rune::Runtime::new(narrow, crate::view, (1200.0, 800.0), rune::Env::new(true, 1.0));
+    rt.frame(0.0);
+    let narrow_surface = rt.presented("composer-surface").expect("narrow composer").0;
+    assert!(rt.presented("composer-editor").is_some(), "narrow thread must use the block composer");
+    assert!(narrow_surface[3] > row_surface[3], "narrow thread must not use the cramped pill: {narrow_surface:?}");
+    let prompt = rt.presented("prompt").expect("composer prompt").0;
+    assert!(prompt[2] >= 160.0, "narrow composer must leave a usable prompt field: {prompt:?}");
 }
 
 #[test]
