@@ -194,6 +194,19 @@ fn claim_staged(
     ).unwrap_or(0) == 1
 }
 
+pub(crate) fn mark_thread_attachments_for_cleanup(
+    conn: &rusqlite::Connection,
+    thread_id: &str,
+    reason: &str,
+) {
+    ensure_managed_schema(conn);
+    let now = now_iso();
+    let _ = conn.execute(
+        "UPDATE managed_attachment_blobs SET state='deleting', delete_reason=COALESCE(delete_reason,?2), delete_requested_at=COALESCE(delete_requested_at,?3), updated_at=?3 WHERE owner_thread_id=?1 AND state <> 'deleted'",
+        params![thread_id, reason, now],
+    );
+}
+
 pub(crate) fn claim_attachments_for_message(
     message_id: &str,
     thread_id: &str,
@@ -648,6 +661,40 @@ mod tests {
             "message-1",
             now
         ));
+    }
+
+    #[test]
+    fn thread_cleanup_marks_only_that_threads_live_blobs() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        ensure_managed_schema(&conn);
+        for (id, thread, state) in [
+            ("att-claimed", "thread-1", "claimed"),
+            ("att-staged", "thread-1", "staged"),
+            ("att-other", "thread-2", "claimed"),
+        ] {
+            conn.execute(
+                "INSERT INTO managed_attachment_blobs (attachment_id, owner_thread_id, owner_kind, owner_id, kind, original_name, mime_type, reserved_bytes, size_bytes, sha256, relative_path, state, created_at, updated_at) VALUES (?1,?2,'local-loopback','local-loopback','image','a.png','image/png',1,1,'x',?3,?4,'now','now')",
+                params![id, thread, format!("objects/aa/{id}.png"), state],
+            ).unwrap();
+        }
+
+        mark_thread_attachments_for_cleanup(&conn, "thread-1", "thread-deleted");
+
+        let states: Vec<(String, String, Option<String>)> = conn
+            .prepare("SELECT attachment_id, state, delete_reason FROM managed_attachment_blobs ORDER BY attachment_id")
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            .unwrap()
+            .map(|row| row.unwrap())
+            .collect();
+        assert_eq!(
+            states,
+            vec![
+                ("att-claimed".to_string(), "deleting".to_string(), Some("thread-deleted".to_string())),
+                ("att-other".to_string(), "claimed".to_string(), None),
+                ("att-staged".to_string(), "deleting".to_string(), Some("thread-deleted".to_string())),
+            ]
+        );
     }
 
     #[test]

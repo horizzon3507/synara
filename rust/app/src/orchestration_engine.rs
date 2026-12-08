@@ -1808,6 +1808,11 @@ fn thread_delete(command: &Map<String, Value>) -> Result<Value, WsErr> {
         sets.push(("claude_cache_review_json", Value::Null));
     }
     update_projection(&conn, &thread_id, &sets)?;
+    crate::attachments_http::mark_thread_attachments_for_cleanup(
+        &conn,
+        &thread_id,
+        "thread-deleted",
+    );
     if let Some((worktree_path, repo_root)) = worktree_info {
         prune_managed_worktree_if_clean(&repo_root, &worktree_path);
     }
@@ -9932,6 +9937,11 @@ fn replay_projection_event(
         }
         "thread.deleted" => {
             update_projection(conn, stream_id, &[("deleted_at", pg("deletedAt"))])?;
+            crate::attachments_http::mark_thread_attachments_for_cleanup(
+                conn,
+                stream_id,
+                "thread-deleted",
+            );
         }
         "thread.archived" => {
             update_projection(
