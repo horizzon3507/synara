@@ -22,19 +22,39 @@ fn home_dir() -> Option<PathBuf> {
         })
 }
 
-fn cache_root(home: &Path) -> PathBuf {
+fn cache_root_for_flavor(home: &Path, beta: bool) -> PathBuf {
     #[cfg(target_os = "macos")]
     {
-        home.join("Library").join("Caches").join("synara")
+        home.join("Library")
+            .join("Caches")
+            .join(if beta { "synara-beta" } else { "synara" })
     }
     #[cfg(target_os = "windows")]
     {
-        home.join("AppData").join("Local").join("Synara").join("Cache")
+        home.join("AppData")
+            .join("Local")
+            .join(if beta { "Synara Beta" } else { "Synara" })
+            .join("Cache")
     }
     #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
     {
-        home.join(".cache").join("synara")
+        home.join(".cache")
+            .join(if beta { "synara-beta" } else { "synara" })
     }
+}
+
+fn cache_root(home: &Path) -> PathBuf {
+    let beta = std::env::var("SYNARA_DESKTOP_FLAVOR").ok().as_deref() == Some("beta")
+        || std::env::var("SYNARA_HOME")
+            .ok()
+            .and_then(|value| {
+                Path::new(&value)
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+            })
+            .as_deref()
+            == Some(".synara-beta");
+    cache_root_for_flavor(home, beta)
 }
 
 fn owner_segment(home: &Path) -> String {
@@ -168,6 +188,17 @@ mod tests {
         assert!(text.contains(".synara-"));
         assert!(text.contains(SCRATCH_WORKSPACES_DIRNAME));
         assert!(!text.contains("thread/one"));
+    }
+
+
+    #[test]
+    fn scratch_cache_root_is_flavor_isolated() {
+        let home = Path::new("/tmp/home");
+        let stable = cache_root_for_flavor(home, false);
+        let beta = cache_root_for_flavor(home, true);
+        assert_ne!(stable, beta);
+        assert!(stable.to_string_lossy().contains("synara"));
+        assert!(beta.to_string_lossy().contains("beta"));
     }
 
     #[cfg(unix)]
