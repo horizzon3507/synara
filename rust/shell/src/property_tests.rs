@@ -1015,6 +1015,26 @@ fn wide_home_ascii_backdrop_uses_bounded_permuted_variants() {
     assert_ne!(first_block, second_block, "adjacent macroblocks must not reuse one obvious tile order");
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_surface_swap_enters_without_full_surface_opacity_fade() {
+    let mut s = crate::state::ShellState::default();
+    s.dark_theme = true;
+    s.tour_step = -1;
+    s.surface = "chat".into();
+    let mut rt = rune::Runtime::new(s, crate::view, (1200.0, 800.0), rune::Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.click("rail-3");
+    let opacity = rt.elements().into_iter()
+        .find(|e| e.key.as_deref() == Some("surface-pane-tasks"))
+        .map(|e| e.opacity);
+    assert_eq!(opacity, Some(1.0), "Linux surface swaps must not start inside a full-pane opacity layer");
+    let content_opacity = rt.elements().into_iter()
+        .find(|e| e.key.as_deref() == Some("tasks"))
+        .map(|e| e.opacity);
+    assert_eq!(content_opacity, Some(1.0), "Linux surface contents must mount whole with the pane");
+}
+
 #[test]
 fn home_composer_matches_current_upstream_glass_structure() {
     let mut s = crate::state::ShellState::default();

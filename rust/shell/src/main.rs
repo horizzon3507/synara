@@ -1750,7 +1750,7 @@ fn rail(s: &ShellState, k: &Kit) -> El {
                 } else {
                     el().key("rail-no-dot").w(0.0).h(0.0).into()
                 })
-                .on_press(move |s: &mut ShellState| {
+                .on_press_tx(move |s: &mut ShellState, tx| {
                     if surface == "spaces" {
                         // upstream: spaces is a sidebar lens, not a surface — the
                         // chat surface stays while the sidebar groups by space.
@@ -1761,6 +1761,12 @@ fn rail(s: &ShellState, k: &Kit) -> El {
                         // space/project pin toggles, customize) — not a surface.
                         s.more_menu_open = !s.more_menu_open;
                     } else {
+                        // Linux software GPU stacks turn a whole-surface opacity fade into
+                        // seconds of stale/partially composited chrome on large windows.
+                        // Settle only this navigation commit; surface-local popovers and rows
+                        // keep their normal entrance motion afterward.
+                        #[cfg(target_os = "linux")]
+                        tx.settle();
                         s.sidebar_mode = "home".into();
                         s.surface = surface.clone();
                         if surface == "inbox" || surface == "synbot" {
@@ -11645,6 +11651,8 @@ fn main() {
             return true;
         }
         if ev.is_command(',') {
+            #[cfg(target_os = "linux")]
+            tx.settle();
             s.surface = if s.surface == "settings" { "chat".into() } else { "settings".into() };
             return true;
         }
