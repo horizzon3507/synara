@@ -161,40 +161,54 @@ fn new_worktree_instance_id() -> String {
     )
 }
 
-fn worktree_instance_id(cwd: &Path) -> Option<String> {
-    let marker = git_dir_path(cwd)?.join(WORKTREE_INSTANCE_FILE);
-    if let Ok(existing) = std::fs::read_to_string(&marker) {
-        let existing = existing.trim();
-        if !existing.is_empty() {
-            return Some(existing.to_string());
-        }
-    }
-    let id = new_worktree_instance_id();
-    let write_result = std::fs::OpenOptions::new()
+fn read_worktree_instance_id(marker: &Path) -> Option<String> {
+    std::fs::read_to_string(marker)
+        .ok()
+        .map(|existing| existing.trim().to_string())
+        .filter(|existing| !existing.is_empty())
+}
+
+fn write_marker_temp_file(path: &Path, id: &str) -> std::io::Result<()> {
+    let mut file = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
-        .open(&marker)
-        .and_then(|mut file| writeln!(file, "{id}"));
-    match write_result {
-        Ok(()) => Some(id),
-        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-            let existing = std::fs::read_to_string(&marker)
-                .ok()
-                .map(|existing| existing.trim().to_string())
-                .filter(|existing| !existing.is_empty());
-            if existing.is_some() {
-                return existing;
-            }
-            // An empty/corrupt marker cannot authenticate any existing
-            // checkpoint; replace it once so future captures are usable.
-            let _ = std::fs::write(&marker, format!("{id}\n"));
-            std::fs::read_to_string(&marker)
-                .ok()
-                .map(|existing| existing.trim().to_string())
-                .filter(|existing| !existing.is_empty())
+        .open(path)?;
+    file.write_all(format!("{id}\n").as_bytes())?;
+    file.sync_data()
+}
+
+fn worktree_instance_id(cwd: &Path) -> Option<String> {
+    let marker = git_dir_path(cwd)?.join(WORKTREE_INSTANCE_FILE);
+    // Publish the marker atomically with the hard-link create-if-absent
+    // pattern. Writing the content into a temporary file first means another
+    // backend can never observe a half-written empty marker and overwrite it.
+    for _ in 0..3 {
+        if let Some(existing) = read_worktree_instance_id(&marker) {
+            return Some(existing);
         }
-        Err(_) => None,
+        let id = new_worktree_instance_id();
+        let temp = marker.with_file_name(format!("{WORKTREE_INSTANCE_FILE}.{id}.tmp"));
+        if write_marker_temp_file(&temp, &id).is_err() {
+            let _ = std::fs::remove_file(&temp);
+            return None;
+        }
+        let link = std::fs::hard_link(&temp, &marker);
+        let _ = std::fs::remove_file(&temp);
+        match link {
+            Ok(()) => return Some(id),
+            Err(_) if marker.exists() => {
+                if let Some(existing) = read_worktree_instance_id(&marker) {
+                    return Some(existing);
+                }
+                // A pre-atomic marker could only be left empty by a crash or
+                // the first atomicity fix. It cannot authenticate a valid
+                // checkpoint, so remove it and retry publication.
+                let _ = std::fs::remove_file(&marker);
+            }
+            Err(_) => return None,
+        }
     }
+    None
 }
 
 fn checkout_instance_hash(cwd: &Path) -> Option<String> {
@@ -282,15 +296,14 @@ fn legacy_cwd_matches(cwd: &Path, recorded: &str) -> bool {
         || scoped_cwd_hash(cwd).as_deref() == Some(recorded)
 }
 
-fn checkpoint_message(cwd: &Path, subject: &str, head: &str) -> String {
-    let mut message = format!("{subject}\n\nSynara-Head: {head}");
-    if let (Some(instance_hash), Some(cwd_hash)) =
-        (checkout_instance_hash(cwd), scoped_cwd_hash(cwd))
-    {
-        message.push_str(&format!("\nSynara-Workspace-Instance-Sha256: {instance_hash}"));
-        message.push_str(&format!("\nSynara-Scoped-Cwd-Sha256: {cwd_hash}"));
-    }
-    message
+fn checkpoint_message(cwd: &Path, subject: &str, head: &str) -> Result<String, WsErr> {
+    let instance_hash = checkout_instance_hash(cwd)
+        .ok_or_else(|| err("checkpoint workspace provenance could not be recorded"))?;
+    let cwd_hash = scoped_cwd_hash(cwd)
+        .ok_or_else(|| err("checkpoint scoped cwd provenance could not be recorded"))?;
+    Ok(format!(
+        "{subject}\n\nSynara-Head: {head}\nSynara-Workspace-Instance-Sha256: {instance_hash}\nSynara-Scoped-Cwd-Sha256: {cwd_hash}"
+    ))
 }
 
 fn worktree_count(cwd: &Path) -> Option<usize> {
@@ -306,8 +319,10 @@ fn worktree_count(cwd: &Path) -> Option<usize> {
 /// not enough to prove a snapshot belongs to this checkout. Current
 /// checkpoints carry hashes of a random per-worktree instance marker and the
 /// checkout-relative scoped cwd. Older provenance formats cannot distinguish
-/// replacement worktrees; they remain readable only in a single-worktree
-/// repository, while truly ambiguous legacy refs still fail closed.
+/// replacement worktrees, but their workspace/cwd hashes still identify a live
+/// concurrent worktree and are honored as best-effort upgrade compatibility.
+/// Truly legacy refs without provenance remain ambiguous in multi-worktree
+/// repositories and fail closed.
 fn validate_checkpoint_workspace(cwd: &Path, reference: &str) -> Result<(), WsErr> {
     let Some(message) = git_stdout(cwd, &["show", "-s", "--format=%B", reference]) else {
         return Err(err("checkpoint workspace provenance could not be verified"));
@@ -335,14 +350,6 @@ fn validate_checkpoint_workspace(cwd: &Path, reference: &str) -> Result<(), WsEr
         return Ok(());
     }
 
-    let Some(worktree_count) = worktree_count(cwd) else {
-        return Err(err("checkpoint workspace provenance could not be verified"));
-    };
-    if worktree_count > 1 {
-        return Err(err(
-            "checkpoint predates strong workspace provenance metadata and this repository has multiple worktrees; refusing ambiguous restore",
-        ));
-    }
     let legacy_workspace = message
         .lines()
         .find_map(|line| line.strip_prefix("Synara-Workspace-Sha256: "));
@@ -352,6 +359,27 @@ fn validate_checkpoint_workspace(cwd: &Path, reference: &str) -> Result<(), WsEr
                 "checkpoint belongs to a different git worktree; refusing to restore it here",
             ));
         }
+        let legacy_cwd = message
+            .lines()
+            .find_map(|line| line.strip_prefix("Synara-Cwd-Sha256: "));
+        let Some(recorded_cwd) = legacy_cwd else {
+            return Err(err("checkpoint workspace provenance could not be verified"));
+        };
+        if !legacy_cwd_matches(cwd, recorded_cwd) {
+            return Err(err(
+                "checkpoint belongs to a different working directory; refusing to restore it here",
+            ));
+        }
+        return Ok(());
+    }
+
+    let Some(worktree_count) = worktree_count(cwd) else {
+        return Err(err("checkpoint workspace provenance could not be verified"));
+    };
+    if worktree_count > 1 {
+        return Err(err(
+            "checkpoint predates workspace provenance metadata and this repository has multiple worktrees; refusing ambiguous restore",
+        ));
     }
     let legacy_cwd = message
         .lines()
@@ -430,7 +458,7 @@ fn commit_worktree_tree(cwd: &Path, tree_id: &str, reference: &str) -> Result<Op
         commit_args.push("-p".into());
         commit_args.push(head.clone());
     }
-    let message = checkpoint_message(cwd, "synara checkpoint", head.as_deref().unwrap_or_default());
+    let message = checkpoint_message(cwd, "synara checkpoint", head.as_deref().unwrap_or_default())?;
     let commit = Command::new("git")
         .arg("-C")
         .arg(cwd)
@@ -1303,7 +1331,7 @@ fn capture_tree_at_head(cwd: &Path, reference: &str) -> Result<Option<String>, W
     let Some(tree_id) = tree else {
         return Ok(None);
     };
-    let message = checkpoint_message(cwd, "synara checkpoint base", &head);
+    let message = checkpoint_message(cwd, "synara checkpoint base", &head)?;
     let commit = Command::new("git")
         .arg("-C")
         .arg(cwd)
@@ -1563,6 +1591,41 @@ mod tests {
     }
 
     #[test]
+    fn concurrent_worktree_instance_creation_returns_one_identity() {
+        let dir = temp_repo();
+        let mut handles = Vec::new();
+        for _ in 0..12 {
+            let cwd = dir.clone();
+            handles.push(std::thread::spawn(move || {
+                worktree_instance_id(&cwd).expect("instance id")
+            }));
+        }
+        let ids: std::collections::HashSet<String> = handles
+            .into_iter()
+            .map(|handle| handle.join().unwrap())
+            .collect();
+        assert_eq!(ids.len(), 1, "competing writers published different ids");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn capture_fails_closed_when_workspace_provenance_is_unwritable() {
+        let dir = temp_repo();
+        std::fs::create_dir(dir.join(".git").join(WORKTREE_INSTANCE_FILE)).unwrap();
+        std::fs::write(dir.join("a.txt"), "captured").unwrap();
+        let reference = ref_for_turn("t", 1);
+
+        let error = capture(&dir, &reference).expect_err("capture without provenance refused");
+
+        assert!(error.0.contains("provenance"), "{}", error.0);
+        assert!(
+            ref_commit(&dir, &reference).is_none(),
+            "unscoped checkpoint ref must not be published"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn revert_refuses_checkpoint_captured_in_another_worktree() {
         let dir = temp_repo();
         let linked = PathBuf::from(format!("{}-linked", dir.display()));
@@ -1709,6 +1772,9 @@ mod tests {
             legacy_absolute_cwd_hash(&dir)
         );
         replace_checkpoint_message(&dir, &reference, message);
+        let linked = PathBuf::from(format!("{}-linked", dir.display()));
+        let _ = std::fs::remove_dir_all(&linked);
+        add_linked_worktree(&dir, &linked);
         std::fs::write(dir.join("a.txt"), "after capture").unwrap();
 
         revert_inner("t", 1, &dir).unwrap();
@@ -1717,6 +1783,7 @@ mod tests {
             std::fs::read_to_string(dir.join("a.txt")).unwrap(),
             "captured"
         );
+        let _ = std::fs::remove_dir_all(&linked);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
