@@ -7413,6 +7413,11 @@ fn checkpoint_revert(command: &Map<String, Value>) -> Result<Value, WsErr> {
         .and_then(Value::as_i64)
         .unwrap_or(0);
     let scope = s(command, "scope").unwrap_or_else(|| "thread".to_string());
+    if scope == "files" {
+        return Err(err(
+            "File Undo is not yet supported by the Rust backend. Revert the thread checkpoint instead.",
+        ));
+    }
     let conn = open_state_rw()?;
     conn.execute_batch("PRAGMA busy_timeout = 5000;")
         .map_err(|e| err(e.to_string()))?;
