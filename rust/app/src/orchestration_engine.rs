@@ -2921,6 +2921,30 @@ pub(crate) fn resolve_thread_workspace_cwd_values(
     working_directory.or(project_cwd)
 }
 
+fn insert_pending_turn_start_if_missing(
+    conn: &rusqlite::Connection,
+    thread_id: &str,
+    message_id: &str,
+    created_at: &str,
+) -> Result<(), WsErr> {
+    let exists = conn
+        .query_row(
+            "SELECT 1 FROM projection_turns              WHERE thread_id = ?1 AND pending_message_id = ?2 LIMIT 1",
+            params![thread_id, message_id],
+            |_| Ok(()),
+        )
+        .is_ok();
+    if exists {
+        return Ok(());
+    }
+    conn.execute(
+        "INSERT INTO projection_turns          (thread_id, turn_id, pending_message_id, assistant_message_id, state,           requested_at, started_without_git_workspace, checkpoint_files_json)          VALUES (?1, NULL, ?2, NULL, 'pending', ?3, 0, '[]')",
+        params![thread_id, message_id, created_at],
+    )
+    .map_err(|e| err(format!("insert queued pending turn: {e}")))?;
+    Ok(())
+}
+
 fn mark_started_without_git_workspace(
     conn: &rusqlite::Connection,
     thread_id: &str,
@@ -4363,7 +4387,14 @@ pub(crate) fn continue_queued_turn(thread_id: &str) {
         return;
     };
     if queued_dispatch_mode != "steer" {
-        capture_pre_turn_checkpoint(&conn, thread_id, &message_id, &cwd);
+        // Queued user messages are accepted while another turn owns the pending
+        // slot, so their turn-start row only exists when the queue drains.
+        // Project it before baseline classification exactly as upstream's
+        // turn-start-requested projection does.
+        let now = iso_now_ms();
+        if insert_pending_turn_start_if_missing(&conn, thread_id, &message_id, &now).is_ok() {
+            capture_pre_turn_checkpoint(&conn, thread_id, &message_id, &cwd);
+        }
     }
     let tid = thread_id.to_string();
     if crate::codex_runner::supports_provider(&provider) {
@@ -10612,7 +10643,10 @@ mod runtime_mode_tests {
 
 #[cfg(test)]
 mod workspace_resolution_tests {
-    use super::{mark_started_without_git_workspace, resolve_thread_workspace_cwd_values};
+    use super::{
+        insert_pending_turn_start_if_missing, mark_started_without_git_workspace,
+        resolve_thread_workspace_cwd_values,
+    };
 
     #[test]
     fn local_threads_prefer_their_working_directory() {
@@ -10628,6 +10662,35 @@ mod workspace_resolution_tests {
         );
     }
 
+
+
+    #[test]
+    fn queued_turn_start_projects_a_pending_row_for_classification() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE projection_turns (
+              thread_id TEXT,
+              turn_id TEXT,
+              pending_message_id TEXT,
+              assistant_message_id TEXT,
+              state TEXT,
+              requested_at TEXT,
+              started_without_git_workspace INTEGER NOT NULL DEFAULT 0,
+              checkpoint_files_json TEXT NOT NULL DEFAULT '[]'
+            )",
+        )
+        .unwrap();
+        insert_pending_turn_start_if_missing(&conn, "t", "queued-message", "now").unwrap();
+        mark_started_without_git_workspace(&conn, "t", "queued-message");
+        let (count, marked): (i64, i64) = conn
+            .query_row(
+                "SELECT COUNT(*), COALESCE(SUM(started_without_git_workspace), 0)                  FROM projection_turns WHERE thread_id = 't'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!((count, marked), (1, 1));
+    }
 
     #[test]
     fn non_git_turn_start_marks_pending_workspace_classification() {
