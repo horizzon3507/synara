@@ -2257,39 +2257,38 @@ fn run_turn(thread_id: &str, message_id: &str, text: &str, cwd: &str) -> Result<
 
         // Reuse the warm server's live session first; a respawned server can
         // still resume OpenCode's stored session id when one exists.
-        let session_id = if let Some(sid) = reused_session_id.clone().or(stored_session.clone()) {
-            sid
-        } else if protocol == OpenCodeProtocol::V2 {
-            let (status, body) = http_request(
-                port,
-                "POST",
-                "/api/session",
-                &auth,
-                Some(&json!({
-                    "location": {"directory": cwd},
-                    "title": format!("synara-{thread_id}"),
-                    "permissions": opencode_permission_rules(&turn_runtime_mode, &interaction_mode),
-                })),
-            )?;
-            if status >= 400 {
-                return Err(err(format!(
-                    "opencode session create HTTP {status}: {body}"
-                )));
+        let create_session = |port: u16, auth: &str| -> Result<String, WsErr> {
+            if protocol == OpenCodeProtocol::V2 {
+                let (status, body) = http_request(
+                    port,
+                    "POST",
+                    "/api/session",
+                    auth,
+                    Some(&json!({
+                        "location": {"directory": cwd},
+                        "title": format!("synara-{thread_id}"),
+                        "permissions": opencode_permission_rules(&turn_runtime_mode, &interaction_mode),
+                    })),
+                )?;
+                if status >= 400 {
+                    return Err(err(format!(
+                        "opencode session create HTTP {status}: {body}"
+                    )));
+                }
+                let parsed: Value = serde_json::from_str(&body)
+                    .map_err(|e| err(format!("opencode session parse: {e}")))?;
+                return Ok(parsed
+                    .pointer("/data/id")
+                    .and_then(Value::as_str)
+                    .or_else(|| parsed.get("id").and_then(Value::as_str))
+                    .ok_or_else(|| err("opencode session create returned no id"))?
+                    .to_string());
             }
-            let parsed: Value = serde_json::from_str(&body)
-                .map_err(|e| err(format!("opencode session parse: {e}")))?;
-            parsed
-                .pointer("/data/id")
-                .and_then(Value::as_str)
-                .or_else(|| parsed.get("id").and_then(Value::as_str))
-                .ok_or_else(|| err("opencode session create returned no id"))?
-                .to_string()
-        } else {
             let (status, body) = http_request(
                 port,
                 "POST",
                 "/session",
-                &auth,
+                auth,
                 Some(&json!({"title": format!("synara-{thread_id}")})),
             )?;
             if status >= 400 {
@@ -2299,12 +2298,37 @@ fn run_turn(thread_id: &str, message_id: &str, text: &str, cwd: &str) -> Result<
             }
             let parsed: Value = serde_json::from_str(&body)
                 .map_err(|e| err(format!("opencode session parse: {e}")))?;
-            parsed
+            Ok(parsed
                 .get("id")
                 .and_then(Value::as_str)
                 .ok_or_else(|| err("opencode session create returned no id"))?
-                .to_string()
+                .to_string())
         };
+        // A stored cursor the server no longer knows (its store was wiped or
+        // upgraded) must not silently die at prompt time: upstream semantics
+        // restart fresh and replay the prior transcript into the first prompt.
+        let mut native_resume_failed = false;
+        let session_id = if let Some(sid) = reused_session_id.clone().or(stored_session.clone()) {
+            if reused_session_id.is_none() && stored_session.is_some() {
+                let probe_path = if protocol == OpenCodeProtocol::V2 {
+                    format!("/api/session/{sid}")
+                } else {
+                    format!("/session/{sid}")
+                };
+                let probe = http_request(port, "GET", &probe_path, &auth, None);
+                if matches!(probe, Ok((status, _)) if status == 404) {
+                    native_resume_failed = true;
+                    create_session(port, &auth)?
+                } else {
+                    sid
+                }
+            } else {
+                sid
+            }
+        } else {
+            create_session(port, &auth)?
+        };
+        let fresh_native_session = stored_session.is_none() || native_resume_failed;
         active_session_id = Some(session_id.clone());
         if let Ok(mut running_session) = running_provider_session_id.lock() {
             *running_session = Some(session_id.clone());
@@ -2349,7 +2373,7 @@ fn run_turn(thread_id: &str, message_id: &str, text: &str, cwd: &str) -> Result<
         // instruction endpoint fall back to first-prompt prefix injection.
         let mut use_instruction_fallback = false;
         if protocol == OpenCodeProtocol::V2 {
-            if stored_session.is_none() {
+            if fresh_native_session {
                 let path =
                     format!("/api/experimental/session/{session_id}/instructions/entries/synara");
                 let (status, _) = http_request(
@@ -2392,7 +2416,21 @@ fn run_turn(thread_id: &str, message_id: &str, text: &str, cwd: &str) -> Result<
                 }
             }
         }
-        let prompt_text = if stored_session.is_none()
+        let bootstrapped_text;
+        let text = if native_resume_failed
+            && !crate::transcript_bootstrap::is_native_command_candidate(text)
+        {
+            bootstrapped_text = crate::transcript_bootstrap::with_prior_transcript_bootstrap(
+                &conn,
+                thread_id,
+                Some(message_id),
+                text,
+            );
+            bootstrapped_text.as_str()
+        } else {
+            text
+        };
+        let prompt_text = if fresh_native_session
             && (protocol != OpenCodeProtocol::V2 || use_instruction_fallback)
         {
             format!("{}{}", crate::harness_policy::first_prompt_prefix(), text)
