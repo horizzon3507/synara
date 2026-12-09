@@ -14,8 +14,10 @@
 use base64::Engine;
 use rusqlite::{Connection, params};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::{LazyLock, Mutex};
 
 use crate::orchestration_engine::open_state_rw;
 use crate::todo::WsErr;
@@ -26,6 +28,13 @@ fn err(message: impl Into<String>) -> WsErr {
 
 const REFS_PREFIX: &str = "refs/synara/checkpoints";
 const DIFF_MAX_OUTPUT_BYTES: usize = 10_000_000;
+const LIVE_TURN_DIFF_POLL: std::time::Duration = std::time::Duration::from_millis(2000);
+
+// Terminal captures are synchronous so they are ordered before queued work.
+// Live snapshots use the same process-wide mutex and re-check turn state after
+// acquiring it; a late live placeholder can never overwrite the terminal ref.
+static CHECKPOINT_CAPTURE_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
+static LIVE_REACTOR_ONCE: std::sync::Once = std::sync::Once::new();
 
 fn thread_token(thread_id: &str) -> String {
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(thread_id.as_bytes())
@@ -52,6 +61,23 @@ pub(crate) fn ref_for_turn_start(thread_id: &str, turn_id: &str) -> String {
         thread_token(thread_id),
         thread_token(turn_id)
     )
+}
+
+pub(crate) fn ref_for_turn_live(thread_id: &str, turn_id: &str, revision: &str) -> String {
+    let revision_hash = format!("{:x}", Sha256::digest(revision.as_bytes()));
+    format!(
+        "{REFS_PREFIX}/{}/turn-live/{}_{revision_hash}",
+        thread_token(thread_id),
+        thread_token(turn_id)
+    )
+}
+
+fn delete_checkpoint_ref(cwd: &Path, reference: &str) {
+    let _ = Command::new("git")
+        .arg("-C")
+        .arg(cwd)
+        .args(["update-ref", "-d", reference])
+        .output();
 }
 
 fn git(cwd: &Path, args: &[&str], env_index: Option<&Path>) -> Result<std::process::Output, WsErr> {
@@ -104,12 +130,10 @@ fn ref_commit(cwd: &Path, reference: &str) -> Option<String> {
     .filter(|v| !v.is_empty())
 }
 
-/// Capture the full worktree state (tracked + untracked, honoring ignore rules)
-/// into `reference`. No-op when the ref already exists. Returns the commit id.
-fn capture(cwd: &Path, reference: &str) -> Result<Option<String>, WsErr> {
-    if let Some(existing) = ref_commit(cwd, reference) {
-        return Ok(Some(existing));
-    }
+/// Write the full worktree state (tracked + untracked, honoring ignore rules)
+/// into a throwaway index and return its tree id. Nothing touches the user's
+/// index, worktree, or refs.
+fn write_worktree_tree(cwd: &Path) -> Result<Option<String>, WsErr> {
     if !is_git_repo(cwd) {
         return Ok(None);
     }
@@ -117,7 +141,7 @@ fn capture(cwd: &Path, reference: &str) -> Result<Option<String>, WsErr> {
     std::fs::create_dir_all(&temp_dir).map_err(|e| err(format!("temp dir: {e}")))?;
     let temp_index = temp_dir.join("index");
 
-    let result = (|| -> Result<Option<String>, WsErr> {
+    let result = (|| -> Result<String, WsErr> {
         // Seed the throwaway index from the working index to preserve Git's
         // stat cache; fall back to read-tree HEAD when there is no index yet.
         let working_index = git_stdout(cwd, &["rev-parse", "--git-path", "index"])
@@ -153,50 +177,67 @@ fn capture(cwd: &Path, reference: &str) -> Result<Option<String>, WsErr> {
         if !tree.status.success() {
             return Err(err("git write-tree failed"));
         }
-        let tree_id = String::from_utf8_lossy(&tree.stdout).trim().to_string();
-
-        let mut commit_args: Vec<String> = vec![tree_id.clone()];
-        if let Some(head) = head_commit(cwd) {
-            commit_args.push("-p".into());
-            commit_args.push(head);
-        }
-        let message = format!(
-            "synara checkpoint\n\nSynara-Head: {}",
-            head_commit(cwd).unwrap_or_default()
-        );
-        let commit = Command::new("git")
-            .arg("-C")
-            .arg(cwd)
-            .arg("commit-tree")
-            .args(&commit_args)
-            .arg("-m")
-            .arg(&message)
-            .env("GIT_AUTHOR_NAME", "Synara")
-            .env("GIT_AUTHOR_EMAIL", "synara@users.noreply.github.com")
-            .env("GIT_COMMITTER_NAME", "Synara")
-            .env("GIT_COMMITTER_EMAIL", "synara@users.noreply.github.com")
-            .output()
-            .map_err(|e| err(format!("commit-tree spawn: {e}")))?;
-        if !commit.status.success() {
-            return Err(err(format!(
-                "commit-tree failed: {}",
-                String::from_utf8_lossy(&commit.stderr).trim()
-            )));
-        }
-        let commit_id = String::from_utf8_lossy(&commit.stdout).trim().to_string();
-
-        let update = git(cwd, &["update-ref", reference, &commit_id], None)?;
-        if !update.status.success() {
-            return Err(err(format!(
-                "update-ref failed: {}",
-                String::from_utf8_lossy(&update.stderr).trim()
-            )));
-        }
-        Ok(Some(commit_id))
+        Ok(String::from_utf8_lossy(&tree.stdout).trim().to_string())
     })();
 
     let _ = std::fs::remove_dir_all(&temp_dir);
-    result
+    result.map(Some)
+}
+
+fn commit_worktree_tree(cwd: &Path, tree_id: &str, reference: &str) -> Result<Option<String>, WsErr> {
+    if let Some(existing) = ref_commit(cwd, reference) {
+        return Ok(Some(existing));
+    }
+    let mut commit_args: Vec<String> = vec![tree_id.to_string()];
+    if let Some(head) = head_commit(cwd) {
+        commit_args.push("-p".into());
+        commit_args.push(head);
+    }
+    let message = format!(
+        "synara checkpoint\n\nSynara-Head: {}",
+        head_commit(cwd).unwrap_or_default()
+    );
+    let commit = Command::new("git")
+        .arg("-C")
+        .arg(cwd)
+        .arg("commit-tree")
+        .args(&commit_args)
+        .arg("-m")
+        .arg(&message)
+        .env("GIT_AUTHOR_NAME", "Synara")
+        .env("GIT_AUTHOR_EMAIL", "synara@users.noreply.github.com")
+        .env("GIT_COMMITTER_NAME", "Synara")
+        .env("GIT_COMMITTER_EMAIL", "synara@users.noreply.github.com")
+        .output()
+        .map_err(|e| err(format!("commit-tree spawn: {e}")))?;
+    if !commit.status.success() {
+        return Err(err(format!(
+            "commit-tree failed: {}",
+            String::from_utf8_lossy(&commit.stderr).trim()
+        )));
+    }
+    let commit_id = String::from_utf8_lossy(&commit.stdout).trim().to_string();
+
+    let update = git(cwd, &["update-ref", reference, &commit_id], None)?;
+    if !update.status.success() {
+        return Err(err(format!(
+            "update-ref failed: {}",
+            String::from_utf8_lossy(&update.stderr).trim()
+        )));
+    }
+    Ok(Some(commit_id))
+}
+
+/// Capture the full worktree state into `reference`. No-op when the ref
+/// already exists. Returns the commit id.
+fn capture(cwd: &Path, reference: &str) -> Result<Option<String>, WsErr> {
+    if let Some(existing) = ref_commit(cwd, reference) {
+        return Ok(Some(existing));
+    }
+    let Some(tree_id) = write_worktree_tree(cwd)? else {
+        return Ok(None);
+    };
+    commit_worktree_tree(cwd, &tree_id, reference)
 }
 
 pub(crate) fn checkpoint_ref_for_turn(thread_id: &str, turn_count: i64) -> String {
@@ -422,7 +463,8 @@ fn latest_turn_count(conn: &Connection, thread_id: &str) -> i64 {
 /// Capture the post-turn checkpoint for `thread_id` in `root` and record it:
 /// the hidden ref on `projection_turns`, the changed-file list, and the
 /// precomputed diff blobs for `checkpoint_diff_blobs` (turn range and full
-/// thread range). Runs synchronously; callers spawn it off the runner thread.
+/// thread range). Runs synchronously so queued provider work cannot mutate the
+/// workspace before the terminal snapshot is durable.
 pub(crate) fn status_for_terminal_turn_state(state: &str) -> &'static str {
     match state {
         "interrupted" | "cancelled" => "missing",
@@ -437,6 +479,9 @@ pub(crate) fn capture_turn_checkpoint_with_status(
     root: PathBuf,
     checkpoint_status: &str,
 ) {
+    let _guard = CHECKPOINT_CAPTURE_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let _ = capture_turn_checkpoint_inner(thread_id, turn_id, &root, checkpoint_status);
 }
 
@@ -453,22 +498,31 @@ fn capture_turn_checkpoint_inner(
     conn.execute_batch("PRAGMA busy_timeout = 5000;")
         .map_err(|e| err(e.to_string()))?;
 
-    // Turns with no recorded row (or an existing checkpoint) are not recaptured.
-    let already: Option<String> = conn
+    // Turns with no recorded row (or an existing real checkpoint) are not
+    // recaptured. A `provider-diff:` row is only a live placeholder: terminal
+    // capture reuses its turn count and retires its throwaway ref below.
+    let existing: Option<(Option<i64>, Option<String>)> = conn
         .query_row(
-            "SELECT checkpoint_ref FROM projection_turns \
+            "SELECT checkpoint_turn_count, checkpoint_ref FROM projection_turns \
              WHERE thread_id = ?1 AND turn_id = ?2",
             params![thread_id, turn_id],
-            |r| r.get::<_, Option<String>>(0),
+            |r| Ok((r.get::<_, Option<i64>>(0)?, r.get::<_, Option<String>>(1)?)),
         )
-        .ok()
-        .flatten();
-    if already.as_deref().is_some_and(|v| !v.is_empty()) {
+        .ok();
+    let existing_ref = existing
+        .as_ref()
+        .and_then(|(_, reference)| reference.as_deref())
+        .filter(|reference| !reference.is_empty());
+    if existing_ref.is_some_and(|reference| !reference.starts_with("provider-diff:")) {
         return Ok(());
     }
+    let live_revision = existing_ref.and_then(|reference| reference.strip_prefix("provider-diff:"));
 
     let prev_count = latest_turn_count(&conn, thread_id);
-    let turn_count = prev_count + 1;
+    let turn_count = existing
+        .as_ref()
+        .and_then(|(count, _)| *count)
+        .unwrap_or(prev_count + 1);
     let reference = ref_for_turn(thread_id, turn_count);
     let commit = capture(root, &reference)?;
     let Some(_commit) = commit else {
@@ -480,7 +534,7 @@ fn capture_turn_checkpoint_inner(
     // HEAD-tree fallback.
     let turn_start_ref = ref_for_turn_start(thread_id, turn_id);
     let turn_start_exists = checkpoint_ref_exists(root, &turn_start_ref);
-    if prev_count == 0 {
+    if turn_count == 1 {
         let base_ref = ref_for_turn(thread_id, 0);
         if turn_start_exists {
             let _ = copy_checkpoint_ref(root, &turn_start_ref, &base_ref);
@@ -555,7 +609,200 @@ fn capture_turn_checkpoint_inner(
             &encode_diff_blob(&diff, &diff_ignore_whitespace),
         )?;
     }
+    if let Some(revision) = live_revision {
+        delete_checkpoint_ref(root, &ref_for_turn_live(thread_id, turn_id, revision));
+    }
     Ok(())
+}
+
+
+fn stamp_projection_hot(conn: &Connection) -> Result<(), WsErr> {
+    conn.execute(
+        "INSERT OR REPLACE INTO projection_state \
+         (projector, last_applied_sequence, updated_at) \
+         SELECT 'projection.hot', COALESCE(MAX(last_applied_sequence), 0) + 1, ?1 \
+         FROM projection_state",
+        params![crate::todo::iso_now_ms()],
+    )
+    .map_err(|e| err(format!("stamp live checkpoint projection cursor: {e}")))?;
+    Ok(())
+}
+
+/// Publish one immutable live snapshot for a running turn. The projection ref
+/// stays a `provider-diff:` placeholder: the UI can count files and exact-turn
+/// reads can resolve the hidden live ref, while the terminal capture remains
+/// authoritative and reuses this placeholder's turn count.
+fn publish_live_turn_snapshot(
+    conn: &Connection,
+    root: &Path,
+    thread_id: &str,
+    turn_id: &str,
+    revision: &str,
+) -> Result<bool, WsErr> {
+    let row: Option<(String, Option<i64>, Option<String>)> = conn
+        .query_row(
+            "SELECT state, checkpoint_turn_count, checkpoint_ref FROM projection_turns \
+             WHERE thread_id = ?1 AND turn_id = ?2",
+            params![thread_id, turn_id],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, Option<i64>>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                ))
+            },
+        )
+        .ok();
+    let Some((state, existing_count, existing_ref)) = row else {
+        return Ok(false);
+    };
+    if state != "running" {
+        return Ok(false);
+    }
+    let existing_ref = existing_ref.filter(|reference| !reference.is_empty());
+    if existing_ref
+        .as_deref()
+        .is_some_and(|reference| !reference.starts_with("provider-diff:"))
+    {
+        return Ok(false);
+    }
+    let turn_start_ref = ref_for_turn_start(thread_id, turn_id);
+    if !checkpoint_ref_exists(root, &turn_start_ref) {
+        return Ok(false);
+    }
+
+    let live_ref = ref_for_turn_live(thread_id, turn_id, revision);
+    let previous_revision = existing_ref
+        .as_deref()
+        .and_then(|reference| reference.strip_prefix("provider-diff:"));
+    let Some(current_tree) = write_worktree_tree(root)? else {
+        return Ok(false);
+    };
+    let baseline_tree = git_stdout(
+        root,
+        [
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            &format!("{turn_start_ref}^{{tree}}"),
+        ]
+        .as_slice(),
+    );
+    if baseline_tree.as_deref() == Some(current_tree.as_str()) {
+        // Polling must not accrete one unreachable checkpoint commit per
+        // second while the tree is unchanged. When a previous live snapshot
+        // existed, point the new immutable live ref at the already-captured
+        // baseline commit so the UI can observe that the edits were reverted.
+        if previous_revision.is_none() {
+            return Ok(false);
+        }
+        let Some(baseline_commit) = ref_commit(root, &turn_start_ref) else {
+            return Ok(false);
+        };
+        let update = git(root, &["update-ref", &live_ref, &baseline_commit], None)?;
+        if !update.status.success() {
+            return Err(err(format!(
+                "live update-ref failed: {}",
+                String::from_utf8_lossy(&update.stderr).trim()
+            )));
+        }
+    } else if commit_worktree_tree(root, &current_tree, &live_ref)?.is_none() {
+        return Ok(false);
+    }
+    let files = changed_files(root, &turn_start_ref, &live_ref);
+    if files.is_empty() && previous_revision.is_none() {
+        delete_checkpoint_ref(root, &live_ref);
+        return Ok(false);
+    }
+
+    let turn_count = existing_count.unwrap_or_else(|| latest_turn_count(conn, thread_id) + 1);
+    let files_json = json!(files).to_string();
+    let updated = match conn.execute(
+        "UPDATE projection_turns SET checkpoint_turn_count = ?3, checkpoint_ref = ?4, \
+         checkpoint_status = 'missing', checkpoint_files_json = ?5 \
+         WHERE thread_id = ?1 AND turn_id = ?2 AND state = 'running' \
+           AND (checkpoint_ref IS NULL OR checkpoint_ref = '' OR checkpoint_ref LIKE 'provider-diff:%')",
+        params![
+            thread_id,
+            turn_id,
+            turn_count,
+            format!("provider-diff:{revision}"),
+            files_json
+        ],
+    ) {
+        Ok(updated) => updated,
+        Err(error) => {
+            delete_checkpoint_ref(root, &live_ref);
+            return Err(err(format!("live checkpoint projection: {error}")));
+        }
+    };
+    if updated == 0 {
+        delete_checkpoint_ref(root, &live_ref);
+        return Ok(false);
+    }
+    if let Err(error) = stamp_projection_hot(conn) {
+        // The snapshot itself is durable and readable; losing only the hot
+        // cursor stamp must not strand the row on a deleted ref.
+        eprintln!("live checkpoint projection cursor stamp failed: {}", error.0);
+    }
+    if let Some(previous) = previous_revision {
+        if previous != revision {
+            delete_checkpoint_ref(root, &ref_for_turn_live(thread_id, turn_id, previous));
+        }
+    }
+    Ok(true)
+}
+
+fn capture_live_running_turns_once() {
+    let Ok(conn) = open_state_rw() else {
+        return;
+    };
+    let _ = conn.execute_batch("PRAGMA busy_timeout = 5000;");
+    let rows: Vec<(String, String)> = conn
+        .prepare(
+            "SELECT thread_id, turn_id FROM projection_turns \
+             WHERE state = 'running' AND turn_id IS NOT NULL",
+        )
+        .and_then(|mut stmt| {
+            let rows = stmt
+                .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(rows)
+        })
+        .unwrap_or_default();
+    for (thread_id, turn_id) in rows {
+        let Some(cwd) = crate::orchestration_engine::resolve_thread_workspace_cwd(&conn, &thread_id)
+        else {
+            continue;
+        };
+        let root = PathBuf::from(cwd);
+        let revision = crate::orchestration_engine::uuid_v4();
+        let _guard = CHECKPOINT_CAPTURE_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Err(error) = publish_live_turn_snapshot(
+            &conn,
+            &root,
+            &thread_id,
+            &turn_id,
+            &revision,
+        ) {
+            eprintln!("live checkpoint capture failed for {thread_id}/{turn_id}: {}", error.0);
+        }
+    }
+}
+
+/// Start the provider-independent live checkpoint reactor. It polls running
+/// turns rather than trusting provider-specific item events, matching the
+/// user-visible upstream behavior for providers that do not stream their own
+/// unified diffs. Terminal captures stay synchronous and authoritative.
+pub(crate) fn ensure_live_reactor() {
+    LIVE_REACTOR_ONCE.call_once(|| {
+        std::thread::spawn(|| loop {
+            std::thread::sleep(LIVE_TURN_DIFF_POLL);
+            capture_live_running_turns_once();
+        });
+    });
 }
 
 /// Capture a ref whose tree is exactly HEAD's tree (the pre-turn base state).
@@ -946,6 +1193,181 @@ exit 0
 
         assert!(diff.contains("three"));
         assert!(!marker.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+
+    fn live_projection_conn() -> Connection {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE projection_turns (
+              thread_id TEXT,
+              turn_id TEXT,
+              state TEXT,
+              checkpoint_turn_count INTEGER,
+              checkpoint_ref TEXT,
+              checkpoint_status TEXT,
+              checkpoint_files_json TEXT NOT NULL DEFAULT '[]'
+            );
+            CREATE TABLE projection_state (
+              projector TEXT PRIMARY KEY,
+              last_applied_sequence INTEGER NOT NULL,
+              updated_at TEXT NOT NULL
+            )",
+        )
+        .unwrap();
+        conn
+    }
+
+    #[test]
+    fn live_snapshot_publishes_provider_diff_placeholder_and_files() {
+        let dir = temp_repo();
+        let conn = live_projection_conn();
+        conn.execute(
+            "INSERT INTO projection_turns \
+             (thread_id, turn_id, state, checkpoint_files_json) \
+             VALUES ('t', 'turn', 'running', '[]')",
+            [],
+        )
+        .unwrap();
+        let baseline = ref_for_turn_start("t", "turn");
+        capture(&dir, &baseline).unwrap();
+        std::fs::write(dir.join("a.txt"), "live edit").unwrap();
+        std::fs::write(dir.join("created.txt"), "new").unwrap();
+
+        assert!(publish_live_turn_snapshot(&conn, &dir, "t", "turn", "rev-1").unwrap());
+
+        let (count, reference, status, files): (i64, String, String, String) = conn
+            .query_row(
+                "SELECT checkpoint_turn_count, checkpoint_ref, checkpoint_status, checkpoint_files_json \
+                 FROM projection_turns WHERE thread_id = 't' AND turn_id = 'turn'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!(count, 1);
+        assert_eq!(reference, "provider-diff:rev-1");
+        assert_eq!(status, "missing");
+        assert!(files.contains("created.txt"));
+        assert!(checkpoint_ref_exists(
+            &dir,
+            &ref_for_turn_live("t", "turn", "rev-1")
+        ));
+        let diff = diff_refs(
+            &dir,
+            &baseline,
+            &ref_for_turn_live("t", "turn", "rev-1"),
+        )
+        .unwrap();
+        assert!(diff.contains("live edit"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn superseded_live_snapshot_is_deleted_and_turn_count_reused() {
+        let dir = temp_repo();
+        let conn = live_projection_conn();
+        conn.execute(
+            "INSERT INTO projection_turns \
+             (thread_id, turn_id, state, checkpoint_files_json) \
+             VALUES ('t', 'turn', 'running', '[]')",
+            [],
+        )
+        .unwrap();
+        let baseline = ref_for_turn_start("t", "turn");
+        capture(&dir, &baseline).unwrap();
+        std::fs::write(dir.join("a.txt"), "first").unwrap();
+        assert!(publish_live_turn_snapshot(&conn, &dir, "t", "turn", "rev-1").unwrap());
+        std::fs::write(dir.join("a.txt"), "second").unwrap();
+
+        assert!(publish_live_turn_snapshot(&conn, &dir, "t", "turn", "rev-2").unwrap());
+
+        assert!(!checkpoint_ref_exists(
+            &dir,
+            &ref_for_turn_live("t", "turn", "rev-1")
+        ));
+        assert!(checkpoint_ref_exists(
+            &dir,
+            &ref_for_turn_live("t", "turn", "rev-2")
+        ));
+        let count: i64 = conn
+            .query_row(
+                "SELECT checkpoint_turn_count FROM projection_turns \
+                 WHERE thread_id = 't' AND turn_id = 'turn'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+
+    #[test]
+    fn reverted_live_snapshot_publishes_empty_diff_without_new_checkpoint_commit() {
+        let dir = temp_repo();
+        let conn = live_projection_conn();
+        conn.execute(
+            "INSERT INTO projection_turns \
+             (thread_id, turn_id, state, checkpoint_files_json) \
+             VALUES ('t', 'turn', 'running', '[]')",
+            [],
+        )
+        .unwrap();
+        let baseline = ref_for_turn_start("t", "turn");
+        capture(&dir, &baseline).unwrap();
+        std::fs::write(dir.join("a.txt"), "temporary edit").unwrap();
+        assert!(publish_live_turn_snapshot(&conn, &dir, "t", "turn", "rev-1").unwrap());
+        std::fs::write(dir.join("a.txt"), "one").unwrap();
+
+        assert!(publish_live_turn_snapshot(&conn, &dir, "t", "turn", "rev-2").unwrap());
+
+        let files: String = conn
+            .query_row(
+                "SELECT checkpoint_files_json FROM projection_turns \
+                 WHERE thread_id = 't' AND turn_id = 'turn'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(files, "[]");
+        let live_commit = ref_commit(&dir, &ref_for_turn_live("t", "turn", "rev-2")).unwrap();
+        assert_eq!(live_commit, ref_commit(&dir, &baseline).unwrap());
+        assert!(diff_refs(&dir, &baseline, &ref_for_turn_live("t", "turn", "rev-2"))
+            .unwrap()
+            .is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn empty_first_live_snapshot_is_not_published() {
+        let dir = temp_repo();
+        let conn = live_projection_conn();
+        conn.execute(
+            "INSERT INTO projection_turns \
+             (thread_id, turn_id, state, checkpoint_files_json) \
+             VALUES ('t', 'turn', 'running', '[]')",
+            [],
+        )
+        .unwrap();
+        let baseline = ref_for_turn_start("t", "turn");
+        capture(&dir, &baseline).unwrap();
+
+        assert!(!publish_live_turn_snapshot(&conn, &dir, "t", "turn", "rev-empty").unwrap());
+
+        assert!(!checkpoint_ref_exists(
+            &dir,
+            &ref_for_turn_live("t", "turn", "rev-empty")
+        ));
+        let reference: Option<String> = conn
+            .query_row(
+                "SELECT checkpoint_ref FROM projection_turns \
+                 WHERE thread_id = 't' AND turn_id = 'turn'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(reference, None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -336,6 +336,24 @@ fn stored_diff_blob(
     .ok()
 }
 
+
+fn live_read_refs_for_placeholder(
+    thread_id: &str,
+    from_turn: i64,
+    to_turn: i64,
+    checkpoint: &Option<(String, Option<String>, Option<String>)>,
+) -> Option<(String, String)> {
+    let (turn_id, checkpoint_ref, status) = checkpoint.as_ref()?;
+    if status.as_deref() != Some("missing") || to_turn != from_turn + 1 {
+        return None;
+    }
+    let revision = checkpoint_ref.as_deref()?.strip_prefix("provider-diff:")?;
+    Some((
+        crate::checkpointing::ref_for_turn_start(thread_id, turn_id),
+        crate::checkpointing::ref_for_turn_live(thread_id, turn_id, revision),
+    ))
+}
+
 /// `orchestration.getTurnDiff` / `getFullThreadDiff`: prefer upstream-style
 /// live recomputation from immutable checkpoint refs. If the thread checkout
 /// was archived away, fall back through the project checkout and finally to
@@ -390,8 +408,30 @@ fn turn_diff(payload: &Value, full: bool) -> Result<Value, WsErr> {
         )));
     };
     let candidates = diff_cwd_candidates(conn, &thread_id, &cwd);
-    let from_ref = live_from_checkpoint_ref(conn, &candidates, &thread_id, from_turn, to_turn);
-    let to_ref = crate::checkpointing::checkpoint_ref_for_turn(&thread_id, to_turn);
+    let to_checkpoint: Option<(String, Option<String>, Option<String>)> = conn
+        .query_row(
+            "SELECT turn_id, checkpoint_ref, checkpoint_status FROM projection_turns \
+             WHERE thread_id = ?1 AND checkpoint_turn_count = ?2 \
+             ORDER BY rowid DESC LIMIT 1",
+            params![thread_id, to_turn],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, Option<String>>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                ))
+            },
+        )
+        .ok();
+    let live_refs = live_read_refs_for_placeholder(&thread_id, from_turn, to_turn, &to_checkpoint);
+    let (from_ref, to_ref) = if let Some((from_ref, to_ref)) = live_refs {
+        (from_ref, to_ref)
+    } else {
+        (
+            live_from_checkpoint_ref(conn, &candidates, &thread_id, from_turn, to_turn),
+            crate::checkpointing::checkpoint_ref_for_turn(&thread_id, to_turn),
+        )
+    };
     let ignore_ws = ignore_whitespace(payload);
     let diff = live_diff_from_candidates(&candidates, &from_ref, &to_ref, ignore_ws).or_else(|| {
         stored_diff_blob(conn, &thread_id, from_turn, to_turn)
@@ -900,6 +940,32 @@ mod tests {
         let missing = live_from_checkpoint_ref(&conn, &[dir.clone()], "missing", 0, 1);
         assert!(missing.contains("/turn/0"), "{missing}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+
+    #[test]
+    fn live_placeholder_read_refs_are_exact_turn_only() {
+        let row = Some((
+            "turn".to_string(),
+            Some("provider-diff:rev".to_string()),
+            Some("missing".to_string()),
+        ));
+        let (from_ref, to_ref) = live_read_refs_for_placeholder("thread", 0, 1, &row).unwrap();
+        assert!(from_ref.contains("/turn-start/"), "{from_ref}");
+        assert!(to_ref.contains("/turn-live/"), "{to_ref}");
+        assert!(live_read_refs_for_placeholder("thread", 0, 2, &row).is_none());
+        let ready = Some((
+            "turn".to_string(),
+            Some("provider-diff:rev".to_string()),
+            Some("ready".to_string()),
+        ));
+        assert!(live_read_refs_for_placeholder("thread", 0, 1, &ready).is_none());
+        let real = Some((
+            "turn".to_string(),
+            Some("refs/synara/checkpoints/thread/turn/1".to_string()),
+            Some("missing".to_string()),
+        ));
+        assert!(live_read_refs_for_placeholder("thread", 0, 1, &real).is_none());
     }
 
     #[test]
