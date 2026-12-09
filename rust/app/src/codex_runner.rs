@@ -1126,9 +1126,10 @@ fn run_turn(thread_id: &str, message_id: &str, text: &str, cwd: &str) -> Result<
     conn.execute(
         "INSERT OR REPLACE INTO projection_thread_sessions \
          (thread_id, status, provider_name, provider_session_id, provider_thread_id, \
-          active_turn_id, last_error, updated_at, runtime_mode) \
+          active_turn_id, last_error, updated_at, runtime_mode, provider_instance_id) \
          VALUES (?1, 'running', 'codex', NULL, ?2, ?3, NULL, ?4, \
-          COALESCE((SELECT runtime_mode FROM projection_thread_sessions WHERE thread_id = ?1), 'full-access'))",
+          COALESCE((SELECT runtime_mode FROM projection_thread_sessions WHERE thread_id = ?1), 'full-access'), \
+          (SELECT provider_instance_id FROM projection_thread_sessions WHERE thread_id = ?1))",
         params![thread_id, stored_thread, turn_id, now],
     )
     .map_err(|e| err(format!("session start: {e}")))?;
@@ -2237,6 +2238,237 @@ exec python3 '{}' \"$@\"
                 "missing continuation input: {line}"
             );
         }
+
+        unsafe {
+            std::env::remove_var("SYNARA_CODEX_CLI");
+        }
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// A crash/quit continuation is an ordinary visible automation user turn,
+    /// while the provider-native Codex thread is resumed instead of restarted.
+    #[test]
+    fn visible_resume_preserves_transcript_shape_and_codex_thread() {
+        if std::process::Command::new("python3")
+            .arg("--version")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_err()
+        {
+            eprintln!("skipping: python3 unavailable");
+            return;
+        }
+        let _env_guard = crate::subagent_threads::INTEGRATION_ENV_LOCK
+            .lock()
+            .unwrap();
+        let unique = format!(
+            "synara-codex-resume-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_millis()
+        );
+        let home = std::env::temp_dir().join(&unique);
+        std::fs::create_dir_all(home.join("userdata")).unwrap();
+        let count_path = home.join("count");
+        let methods_path = home.join("methods");
+        let fake = home.join("fake-codex.py");
+        std::fs::write(
+            &fake,
+            format!(
+                r#"#!/usr/bin/env python3
+import json, sys
+
+COUNT = {count:?}
+METHODS = {methods:?}
+
+def emit(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    try:
+        msg = json.loads(line)
+    except json.JSONDecodeError:
+        continue
+    method = msg.get("method")
+    rid = msg.get("id")
+    if method == "initialize" and rid is not None:
+        emit({{"jsonrpc": "2.0", "id": rid, "result": {{"userAgent": "fake"}}}})
+    elif method == "model/list" and rid is not None:
+        emit({{"jsonrpc": "2.0", "id": rid, "result": {{"data": []}}}})
+    elif method in ("thread/start", "thread/resume") and rid is not None:
+        with open(METHODS, "a") as log:
+            log.write(method + "\n")
+        emit({{"jsonrpc": "2.0", "id": rid, "result": {{"thread": {{"id": "codex-native-1"}}}}}})
+    elif method == "turn/start" and rid is not None:
+        try:
+            count = int(open(COUNT).read().strip() or "0")
+        except FileNotFoundError:
+            count = 0
+        count += 1
+        open(COUNT, "w").write(str(count))
+        emit({{"jsonrpc": "2.0", "id": rid, "result": {{"turn": {{"id": "provider-turn-1"}}}}}})
+        emit({{"jsonrpc": "2.0", "method": "turn/completed", "params": {{}}}})
+    elif rid is not None:
+        emit({{"jsonrpc": "2.0", "id": rid, "result": {{}}}})
+"#,
+                count = count_path.display().to_string(),
+                methods = methods_path.display().to_string(),
+            ),
+        )
+        .unwrap();
+        let wrapper = home.join("codex");
+        std::fs::write(
+            &wrapper,
+            format!(
+                "#!/bin/sh
+exec python3 '{}' \"$@\"
+",
+                fake.display()
+            ),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        unsafe {
+            std::env::set_var("SYNARA_HOME", &home);
+            std::env::set_var("SYNARA_CODEX_CLI", &wrapper);
+        }
+
+        let workspace = home.join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let conn = crate::orchestration_engine::open_state_rw().unwrap();
+        crate::migrations::run_pending(&conn).unwrap();
+        conn.execute(
+            "INSERT INTO projection_projects \
+             (project_id, kind, title, workspace_root, scripts_json, created_at, updated_at) \
+             VALUES ('proj-resume', 'project', 'Resume Project', ?1, '[]', \
+              '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')",
+            [workspace.display().to_string()],
+        )
+        .unwrap();
+        drop(conn);
+        let mut create = serde_json::Map::new();
+        create.insert("type".into(), serde_json::json!("thread.create"));
+        create.insert(
+            "commandId".into(),
+            serde_json::json!(crate::orchestration_engine::uuid_v4()),
+        );
+        create.insert("threadId".into(), serde_json::json!("resume-thread"));
+        create.insert("projectId".into(), serde_json::json!("proj-resume"));
+        create.insert("title".into(), serde_json::json!("Resume thread"));
+        create.insert(
+            "createdAt".into(),
+            serde_json::json!("2026-01-01T00:00:01.000Z"),
+        );
+        crate::orchestration_engine::thread_create(&create).unwrap();
+
+        let conn = crate::orchestration_engine::open_state_rw().unwrap();
+        conn.execute(
+            "INSERT OR REPLACE INTO projection_thread_sessions \
+             (thread_id, status, provider_name, provider_session_id, provider_thread_id, \
+              active_turn_id, last_error, updated_at, runtime_mode, provider_instance_id) \
+             VALUES ('resume-thread', 'ready', 'codex', 'codex-native-1', 'codex-native-1', \
+              NULL, NULL, '2026-01-01T00:00:04.000Z', 'full-access', 'codex')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO projection_turns \
+             (thread_id, turn_id, pending_message_id, assistant_message_id, state, \
+              requested_at, started_at, completed_at, checkpoint_files_json) \
+             VALUES ('resume-thread', 'old-turn', 'old-user', 'old-assistant', 'interrupted', \
+              '2026-01-01T00:00:02.000Z', '2026-01-01T00:00:02.100Z', \
+              '2026-01-01T00:00:04.000Z', '[]')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO projection_thread_messages \
+             (message_id, thread_id, turn_id, role, text, is_streaming, created_at, updated_at, \
+              dispatch_mode, dispatch_origin, starts_new_turn) \
+             VALUES ('old-user', 'resume-thread', NULL, 'user', 'original work', 0, \
+              '2026-01-01T00:00:02.000Z', '2026-01-01T00:00:02.000Z', \
+              'now', 'user', 1)",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+
+        let resume = serde_json::json!({
+            "type": "thread.turn.resume",
+            "commandId": "quit-resume:crash:test:resume-thread",
+            "threadId": "resume-thread",
+            "continuationPrompt": "continue after the crash",
+            "createdAt": crate::orchestration_engine::iso_now_ms_pub(),
+            "visibleUserMessage": true,
+            "resumePrecondition": {
+                "recordedTurnId": "old-turn",
+                "recordedAt": "2026-01-01T00:00:04.000Z",
+            },
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        crate::orchestration_engine::thread_turn_resume_pub(&resume).unwrap();
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while std::time::Instant::now() < deadline {
+            if std::fs::read_to_string(&count_path)
+                .ok()
+                .and_then(|raw| raw.trim().parse::<usize>().ok())
+                .unwrap_or(0)
+                >= 1
+            {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        assert_eq!(
+            std::fs::read_to_string(&count_path)
+                .ok()
+                .and_then(|raw| raw.trim().parse::<usize>().ok())
+                .unwrap_or(0),
+            1,
+            "resume never reached the fake provider"
+        );
+        let methods = std::fs::read_to_string(&methods_path).unwrap_or_default();
+        assert!(methods.lines().any(|line| line == "thread/resume"));
+        assert!(!methods.lines().any(|line| line == "thread/start"));
+
+        let conn = crate::orchestration_engine::open_state_rw().unwrap();
+        let visible: (String, String, String) = conn
+            .query_row(
+                "SELECT role, text, COALESCE(dispatch_origin, '') \
+                 FROM projection_thread_messages \
+                 WHERE thread_id = 'resume-thread' \
+                   AND message_id = 'quit-resume:crash:test:resume-thread'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(visible.0, "user");
+        assert_eq!(visible.1, "continue after the crash");
+        assert_eq!(visible.2, "automation");
+        let continued: Option<String> = conn
+            .query_row(
+                "SELECT provider_thread_id FROM projection_thread_sessions \
+                 WHERE thread_id = 'resume-thread'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(continued.as_deref(), Some("codex-native-1"));
+        drop(conn);
 
         unsafe {
             std::env::remove_var("SYNARA_CODEX_CLI");

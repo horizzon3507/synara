@@ -1406,7 +1406,6 @@ pub fn handle(tag: &str, payload: &Value) -> Result<Value, WsErr> {
         }
         "thread.session.set" => session_set(command),
         "thread.goal.continue" => goal_continue(command),
-        "thread.turn.resume" => turn_resume(command),
         "thread.pull-request.link" | "thread.pull-request.unlink" | "thread.pull-request.sync" => {
             pull_request_command(command)
         }
@@ -3160,28 +3159,195 @@ pub(crate) fn resolve_thread_provider_cwd(
     }
 }
 
-/// Upstream threadResumePreconditionViolation: the precondition holds only
-/// while the thread's latest turn is exactly the recorded one. Checked inside
-/// the serialized dispatch so concurrent writers cannot slip past it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ResumeLatestTurn {
+    turn_id: Option<String>,
+    state: String,
+    requested_at: String,
+    started_at: Option<String>,
+    completed_at: Option<String>,
+}
+
+fn iso_at_or_after(left: &str, right: &str) -> bool {
+    // Both sides are persisted in JS ISO-8601 UTC form, so lexical ordering is
+    // chronological ordering for the values this projection writes.
+    left >= right
+}
+
+/// Pure half of upstream threadResumePreconditionViolation. A continuation is
+/// valid only while the thread is unarchived, idle, and its latest turn is
+/// still the one the quit/crash record captured.
+fn resume_precondition_violation_parts(
+    thread_id: &str,
+    archived: bool,
+    in_flight: bool,
+    latest_turn: Option<&ResumeLatestTurn>,
+    recorded_turn_id: Option<&str>,
+    recorded_at: &str,
+) -> Option<String> {
+    if archived {
+        return Some(format!(
+            "Thread '{thread_id}' was archived after it was remembered for resume."
+        ));
+    }
+    if in_flight {
+        return Some(format!(
+            "Thread '{thread_id}' already has a turn in flight."
+        ));
+    }
+    let Some(latest) = latest_turn else {
+        return None;
+    };
+    if latest.state == "completed"
+        && (latest.turn_id.as_deref() == recorded_turn_id
+            || latest.completed_at.is_none()
+            || latest
+                .completed_at
+                .as_deref()
+                .is_some_and(|completed| iso_at_or_after(completed, recorded_at)))
+    {
+        return Some(format!(
+            "Thread '{thread_id}' finished on its own; there is nothing to resume."
+        ));
+    }
+    let replacement_requested = iso_at_or_after(&latest.requested_at, recorded_at);
+    let replacement_started = recorded_turn_id.is_some()
+        && latest
+            .started_at
+            .as_deref()
+            .is_some_and(|started| iso_at_or_after(started, recorded_at));
+    if latest.state != "completed"
+        && latest.turn_id.as_deref() != recorded_turn_id
+        && (replacement_requested || replacement_started)
+    {
+        return Some(format!(
+            "Thread '{thread_id}' started another turn after it was remembered for resume."
+        ));
+    }
+    None
+}
+
+/// Database-backed wrapper checked inside the serialized dispatch so
+/// concurrent writers cannot slip a stale continuation through.
 fn resume_precondition_violation(
     conn: &rusqlite::Connection,
     thread_id: &str,
     precondition: &Value,
-) -> Option<&'static str> {
+) -> Result<Option<String>, WsErr> {
     let recorded_turn = precondition.get("recordedTurnId").and_then(Value::as_str);
-    let latest: Option<String> = conn
+    let recorded_at = precondition
+        .get("recordedAt")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let archived: bool = conn
         .query_row(
-            "SELECT turn_id FROM projection_turns WHERE thread_id = ?1              ORDER BY requested_at DESC, rowid DESC LIMIT 1",
+            "SELECT archived_at IS NOT NULL FROM projection_threads WHERE thread_id = ?1",
             params![thread_id],
-            |r| r.get(0),
+            |row| row.get(0),
         )
-        .ok();
-    match (recorded_turn, latest.as_deref()) {
-        (Some(recorded), Some(latest)) if recorded == latest => None,
-        (None, _) => None,
-        (Some(_), None) => Some("resume precondition violated: recorded turn is missing"),
-        (Some(_), Some(_)) => {
-            Some("resume precondition violated: the thread moved on since the record")
+        .map_err(|e| err(format!("read resume thread archive state: {e}")))?;
+    let in_flight = thread_has_in_flight(conn, thread_id)?;
+    let latest: Option<ResumeLatestTurn> = conn
+        .query_row(
+            "SELECT turn_id, state, requested_at, started_at, completed_at \
+             FROM projection_turns WHERE thread_id = ?1 \
+             ORDER BY requested_at DESC, rowid DESC LIMIT 1",
+            params![thread_id],
+            |row| {
+                Ok(ResumeLatestTurn {
+                    turn_id: row.get(0)?,
+                    state: row.get(1)?,
+                    requested_at: row.get(2)?,
+                    started_at: row.get(3)?,
+                    completed_at: row.get(4)?,
+                })
+            },
+        )
+        .optional()
+        .map_err(|e| err(format!("read resume latest turn: {e}")))?;
+    Ok(resume_precondition_violation_parts(
+        thread_id,
+        archived,
+        in_flight,
+        latest.as_ref(),
+        recorded_turn,
+        recorded_at,
+    ))
+}
+
+#[derive(Debug, Clone, Default)]
+struct ProviderSessionContinuation {
+    provider_name: Option<String>,
+    provider_session_id: Option<String>,
+    provider_thread_id: Option<String>,
+    provider_instance_id: Option<String>,
+}
+
+fn existing_provider_session_continuation(
+    conn: &rusqlite::Connection,
+    thread_id: &str,
+) -> ProviderSessionContinuation {
+    conn.query_row(
+        "SELECT provider_name, provider_session_id, provider_thread_id, provider_instance_id \
+         FROM projection_thread_sessions WHERE thread_id = ?1",
+        params![thread_id],
+        |row| {
+            Ok(ProviderSessionContinuation {
+                provider_name: row.get(0)?,
+                provider_session_id: row.get(1)?,
+                provider_thread_id: row.get(2)?,
+                provider_instance_id: row.get(3)?,
+            })
+        },
+    )
+    .unwrap_or_default()
+}
+
+/// The optimistic starting row must not erase the durable provider binding:
+/// runners read that row before launching and use its ids to resume the
+/// provider-native conversation. Carry the ids only when the provider and
+/// account/instance still match; a provider or instance switch starts clean.
+fn continued_provider_session_for_start(
+    conn: &rusqlite::Connection,
+    thread_id: &str,
+    provider: Option<&str>,
+    requested_instance_id: Option<&str>,
+) -> ProviderSessionContinuation {
+    let existing = existing_provider_session_continuation(conn, thread_id);
+    let thread_instance_id: Option<String> = conn
+        .query_row(
+            "SELECT json_extract(model_selection_json, '$.instanceId') \
+             FROM projection_threads WHERE thread_id = ?1",
+            params![thread_id],
+            |row| row.get::<_, Option<String>>(0),
+        )
+        .ok()
+        .flatten();
+    let selected_instance = requested_instance_id
+        .map(str::to_string)
+        .or(thread_instance_id)
+        .or_else(|| existing.provider_instance_id.clone())
+        .or_else(|| provider.map(str::to_string));
+    let same_provider = provider.is_some() && existing.provider_name.as_deref() == provider;
+    let same_instance = match (existing.provider_instance_id.as_deref(), selected_instance.as_deref()) {
+        (Some(existing_instance), Some(selected)) => existing_instance == selected,
+        (None, _) => true,
+        (Some(_), None) => false,
+    };
+    let provider_instance_id = selected_instance
+        .clone()
+        .or_else(|| existing.provider_instance_id.clone())
+        .or_else(|| provider.map(str::to_string));
+    if same_provider && same_instance {
+        ProviderSessionContinuation {
+            provider_instance_id,
+            ..existing
+        }
+    } else {
+        ProviderSessionContinuation {
+            provider_name: provider.map(str::to_string),
+            provider_instance_id,
+            ..ProviderSessionContinuation::default()
         }
     }
 }
@@ -3274,7 +3440,7 @@ fn thread_turn_start(command: &Map<String, Value>) -> Result<Value, WsErr> {
     // thread's current modes rather than the planner's stale snapshot.
     let has_precondition = command.get("resumePrecondition").is_some();
     if let Some(precondition) = command.get("resumePrecondition") {
-        if let Some(detail) = resume_precondition_violation(&conn, &thread_id, precondition) {
+        if let Some(detail) = resume_precondition_violation(&conn, &thread_id, precondition)? {
             return Err(err(detail));
         }
     }
@@ -3283,15 +3449,25 @@ fn thread_turn_start(command: &Map<String, Value>) -> Result<Value, WsErr> {
     let dispatch_origin = s(command, "dispatchOrigin").unwrap_or_else(|| "user".into());
     // A client may omit per-turn overrides; durable events still carry the
     // thread's current modes because replay validates them as authoritative.
+    // Quit-resume and async-question continuations always use the thread's
+    // current modes rather than the planner's stale snapshot.
+    let use_thread_modes = has_precondition || async_response.is_some();
     let runtime_mode = match opt(command, "runtimeMode") {
         Value::Null => json!(row.runtime_mode.clone()),
+        value if use_thread_modes => {
+            let _ = value;
+            json!(row.runtime_mode.clone())
+        }
         value => value,
     };
     let interaction_mode = match opt(command, "interactionMode") {
         Value::Null => json!(row.interaction_mode.clone()),
+        value if use_thread_modes => {
+            let _ = value;
+            json!(row.interaction_mode.clone())
+        }
         value => value,
     };
-    let _ = has_precondition;
     if let Some(ms) = command.get("modelSelection").filter(|v| v.is_object()) {
         validate_selected_provider_instance(ms)?;
     }
@@ -3463,6 +3639,17 @@ fn thread_turn_start(command: &Map<String, Value>) -> Result<Value, WsErr> {
     } else {
         active_provider.clone()
     };
+    let requested_instance_id: Option<String> = command
+        .get("modelSelection")
+        .and_then(|selection| selection.get("instanceId"))
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let session_continuation = continued_provider_session_for_start(
+        &conn,
+        &thread_id,
+        start_provider.as_deref(),
+        requested_instance_id.as_deref(),
+    );
     let starting_ev = if should_queue {
         None
     } else {
@@ -3476,6 +3663,9 @@ fn thread_turn_start(command: &Map<String, Value>) -> Result<Value, WsErr> {
                     "threadId": thread_id,
                     "status": "starting",
                     "providerName": start_provider.as_deref(),
+                    "providerSessionId": session_continuation.provider_session_id.clone(),
+                    "providerThreadId": session_continuation.provider_thread_id.clone(),
+                    "providerInstanceId": session_continuation.provider_instance_id.clone(),
                     "runtimeMode": runtime_mode,
                     "activeTurnId": null,
                     "lastError": null,
@@ -3717,13 +3907,16 @@ fn thread_turn_start(command: &Map<String, Value>) -> Result<Value, WsErr> {
         conn.execute(
             "INSERT OR REPLACE INTO projection_thread_sessions \
              (thread_id, status, provider_name, provider_session_id, provider_thread_id, \
-              active_turn_id, last_error, updated_at, runtime_mode) \
-             VALUES (?1, 'starting', ?2, NULL, NULL, NULL, NULL, ?3, ?4)",
+              active_turn_id, last_error, updated_at, runtime_mode, provider_instance_id) \
+             VALUES (?1, 'starting', ?2, ?5, ?6, NULL, NULL, ?3, ?4, ?7)",
             params![
                 thread_id,
                 start_provider,
                 created_at,
-                runtime_mode.as_str().unwrap_or("full-access")
+                runtime_mode.as_str().unwrap_or("full-access"),
+                session_continuation.provider_session_id,
+                session_continuation.provider_thread_id,
+                session_continuation.provider_instance_id,
             ],
         )
         .map_err(|e| err(e.to_string()))?;
@@ -3804,88 +3997,188 @@ fn thread_turn_start(command: &Map<String, Value>) -> Result<Value, WsErr> {
     Ok(json!({ "sequence": seq }))
 }
 
-/// `thread.turn.resume`: hidden continuation after a restart, ported from
-/// upstream quitResume planQuitResumeTurns. No chat message is written; the
-/// provider receives only the continuation prompt. The optional
-/// resumePrecondition (`recordedTurnId`) is enforced atomically here: the
-/// resume is refused when the thread moved on since the record was written.
+fn start_hidden_resume_provider_turn(
+    conn: &rusqlite::Connection,
+    command: &Map<String, Value>,
+    thread_id: &str,
+    command_id: &str,
+    continuation: &str,
+    provider: &str,
+    created_at: &str,
+) -> Result<Value, WsErr> {
+    let runtime_mode: String = conn
+        .query_row(
+            "SELECT runtime_mode FROM projection_threads WHERE thread_id = ?1",
+            params![thread_id],
+            |row| row.get(0),
+        )
+        .unwrap_or_else(|_| "full-access".to_string());
+    let session_continuation = continued_provider_session_for_start(
+        conn,
+        thread_id,
+        Some(provider),
+        None,
+    );
+    let starting_ev = out_event(
+        "thread.session-set",
+        thread_id,
+        created_at,
+        json!({
+            "threadId": thread_id,
+            "session": {
+                "threadId": thread_id,
+                "status": "starting",
+                "providerName": provider,
+                "providerSessionId": session_continuation.provider_session_id.clone(),
+                "providerThreadId": session_continuation.provider_thread_id.clone(),
+                "providerInstanceId": session_continuation.provider_instance_id.clone(),
+                "runtimeMode": runtime_mode,
+                "activeTurnId": null,
+                "lastError": null,
+                "updatedAt": created_at,
+            }
+        }),
+    );
+    let message_id = format!("resume-{command_id}");
+    let mut turn_ev = out_event(
+        "thread.turn-start-requested",
+        thread_id,
+        created_at,
+        json!({
+            "threadId": thread_id,
+            "messageId": message_id,
+            "dispatchMode": "queue",
+            "dispatchOrigin": "automation",
+            "runtimeMode": runtime_mode,
+            "resumePrecondition": command.get("resumePrecondition").cloned().unwrap_or(Value::Null),
+            "hiddenContinuation": true,
+            "createdAt": created_at,
+        }),
+    );
+    turn_ev.causation_event_id = Some(starting_ev.event_id.clone());
+    let events = vec![starting_ev, turn_ev];
+    let seq = commit_events(conn, &events, command_id)?;
+    conn.execute(
+        "INSERT OR REPLACE INTO projection_thread_sessions \
+         (thread_id, status, provider_name, provider_session_id, provider_thread_id, \
+          active_turn_id, last_error, updated_at, runtime_mode, provider_instance_id) \
+         VALUES (?1, 'starting', ?2, ?5, ?6, NULL, NULL, ?3, ?4, ?7)",
+        params![
+            thread_id,
+            provider,
+            created_at,
+            runtime_mode,
+            session_continuation.provider_session_id,
+            session_continuation.provider_thread_id,
+            session_continuation.provider_instance_id,
+        ],
+    )
+    .map_err(|e| err(e.to_string()))?;
+    let Some(cwd) = resolve_thread_provider_cwd(conn, thread_id) else {
+        return Err(err(format!(
+            "Thread '{thread_id}' has no workspace to resume in."
+        )));
+    };
+    capture_pre_turn_checkpoint(conn, thread_id, &message_id, &cwd);
+    let provider_text = with_provider_goal_prompt(conn, thread_id, continuation);
+    if crate::codex_runner::supports_provider(provider) {
+        crate::codex_runner::start_turn(thread_id.to_string(), message_id, provider_text, cwd);
+    } else if crate::claude_runner::supports_provider(provider) {
+        crate::claude_runner::start_turn(thread_id.to_string(), message_id, provider_text, cwd);
+    } else if crate::opencode_runner::supports_provider(provider) {
+        crate::opencode_runner::start_turn(thread_id.to_string(), message_id, provider_text, cwd);
+    } else if crate::pi_runner::supports_provider(provider) {
+        crate::pi_runner::start_turn(thread_id.to_string(), message_id, provider_text, cwd);
+    } else if crate::commandcode_runner::supports_provider(provider) {
+        crate::commandcode_runner::start_turn(thread_id.to_string(), message_id, provider_text, cwd);
+    } else {
+        crate::acp_runner::start_turn(
+            provider.to_string(),
+            thread_id.to_string(),
+            message_id,
+            provider_text,
+            cwd,
+        );
+    }
+    Ok(json!({ "sequence": seq }))
+}
+
+/// Internal continuation adapter. Upstream has no separate
+/// `thread.turn.resume` command: quit/crash continuations are ordinary
+/// `thread.turn.start` user messages with automation origin and a durable
+/// resumePrecondition, so those callers are routed through the real turn-start
+/// path. Usage-limit and quota-failover continuations stay hidden here because
+/// upstream dispatches them directly to the provider rather than writing an
+/// additional user message.
 fn thread_turn_resume(command: &Map<String, Value>) -> Result<Value, WsErr> {
     let command_id = s(command, "commandId").ok_or_else(|| err("missing commandId"))?;
     let thread_id = s(command, "threadId").ok_or_else(|| err("missing threadId"))?;
     let continuation = s(command, "continuationPrompt")
-        .filter(|t| !t.trim().is_empty())
+        .filter(|text| !text.trim().is_empty())
         .unwrap_or_else(|| {
             "Synara was closed while this chat was still running. Continue where you left off."
                 .into()
         });
     let created_at = s(command, "createdAt").unwrap_or_else(iso_now_ms);
+
+    // Cheap preflight for the legacy callers' upstream skip reasons. The
+    // authoritative precondition is checked again inside thread.turn.start's
+    // serialized dispatch, after any concurrent writer has already committed.
     let conn = open_state_rw()?;
     conn.execute_batch("PRAGMA busy_timeout = 5000;")
         .map_err(|e| err(e.to_string()))?;
     let row = require_thread(&conn, &thread_id)?;
     if row.archived_at.is_some() {
-        return Err(err(format!("Thread '{thread_id}' is archived.")));
+        return Err(err(format!(
+            "Thread '{thread_id}' was archived after it was remembered for resume."
+        )));
     }
-    if thread_has_in_flight(&conn, &thread_id)? {
+    if thread_has_in_flight(&conn, &thread_id)? || provider_turn_live(&thread_id) {
         return Err(err(format!(
             "Thread '{thread_id}' already has a turn in flight."
         )));
     }
-    let provider_turn_live = crate::acp_runner::has_running_turn(&thread_id)
-        || crate::codex_runner::has_running_turn(&thread_id)
-        || crate::claude_runner::has_running_turn(&thread_id)
-        || crate::opencode_runner::has_running_turn(&thread_id)
-        || crate::pi_runner::has_running_turn(&thread_id)
-        || crate::commandcode_runner::has_running_turn(&thread_id);
-    if provider_turn_live {
-        return Err(err(format!(
-            "Thread '{thread_id}' already has a turn in flight."
-        )));
-    }
-    // Precondition: the thread must not have moved on since the record.
     if let Some(precondition) = command.get("resumePrecondition") {
-        if let Some(detail) = resume_precondition_violation(&conn, &thread_id, precondition) {
+        if let Some(detail) = resume_precondition_violation(&conn, &thread_id, precondition)? {
             return Err(err(detail));
         }
     }
-    let runtime_mode = s(command, "runtimeMode")
-        .or_else(|| {
-            conn.query_row(
-                "SELECT runtime_mode FROM projection_threads WHERE thread_id = ?1",
-                params![thread_id],
-                |r| r.get::<_, Option<String>>(0),
-            )
-            .ok()
-            .flatten()
-        })
-        .unwrap_or_else(|| "full-access".into());
+
+    let thread_model_selection: Option<String> = conn
+        .query_row(
+            "SELECT model_selection_json FROM projection_threads WHERE thread_id = ?1",
+            params![thread_id],
+            |row| row.get(0),
+        )
+        .ok()
+        .flatten();
     let provider: Option<String> = conn
         .query_row(
             "SELECT provider_name FROM projection_thread_sessions WHERE thread_id = ?1",
             params![thread_id],
-            |r| r.get::<_, Option<String>>(0),
+            |row| row.get::<_, Option<String>>(0),
         )
         .ok()
         .flatten()
         .or_else(|| {
-            conn.query_row(
-                "SELECT json_extract(model_selection_json, '$.provider') FROM projection_threads WHERE thread_id = ?1",
-                params![thread_id],
-                |r| r.get::<_, Option<String>>(0),
-            )
-            .ok()
-            .flatten()
+            thread_model_selection
+                .as_deref()
+                .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+                .and_then(|selection| {
+                    selection
+                        .get("provider")
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                })
         });
+    let provider = s(command, "providerOverride")
+        .filter(|provider| !provider.trim().is_empty())
+        .or(provider);
     let Some(provider) = provider else {
         return Err(err(format!(
             "Thread '{thread_id}' has no provider to resume with."
         )));
     };
-    // Quota failover: the reactor restarts the turn on the configured
-    // fallback provider instead of the dead one.
-    let provider = s(command, "providerOverride")
-        .filter(|p| !p.trim().is_empty())
-        .unwrap_or(provider);
     let supported = crate::codex_runner::supports_provider(&provider)
         || crate::claude_runner::supports_provider(&provider)
         || crate::opencode_runner::supports_provider(&provider)
@@ -3895,79 +4188,66 @@ fn thread_turn_resume(command: &Map<String, Value>) -> Result<Value, WsErr> {
     if !supported {
         return Err(err(format!("Provider '{provider}' cannot resume turns.")));
     }
-    let cwd = resolve_thread_provider_cwd(&conn, &thread_id);
-    let Some(cwd) = cwd else {
+    if resolve_thread_provider_cwd(&conn, &thread_id).is_none() {
         return Err(err(format!(
             "Thread '{thread_id}' has no workspace to resume in."
         )));
-    };
-    let message_id = format!("resume-{command_id}");
-    let starting_ev = out_event(
-        "thread.session-set",
-        &thread_id,
-        &created_at,
-        json!({
-            "threadId": thread_id,
-            "session": {
-                "threadId": thread_id,
-                "status": "starting",
-                "providerName": provider,
-                "runtimeMode": runtime_mode,
-                "activeTurnId": null,
-                "lastError": null,
-                "updatedAt": created_at,
-            }
-        }),
-    );
-    let mut turn_ev = out_event(
-        "thread.turn-start-requested",
-        &thread_id,
-        &created_at,
-        json!({
-            "threadId": thread_id,
-            "messageId": message_id,
-            "dispatchMode": "queue",
-            "dispatchOrigin": "quit-resume",
-            "runtimeMode": runtime_mode,
-            "resumePrecondition": command.get("resumePrecondition").cloned().unwrap_or(Value::Null),
-            "hiddenContinuation": true,
-            "createdAt": created_at,
-        }),
-    );
-    turn_ev.causation_event_id = Some(starting_ev.event_id.clone());
-    let events = vec![starting_ev, turn_ev];
-    let seq = commit_events(&conn, &events, &command_id)?;
-    conn.execute(
-        "INSERT OR REPLACE INTO projection_thread_sessions          (thread_id, status, provider_name, provider_session_id, provider_thread_id,           active_turn_id, last_error, updated_at, runtime_mode)          VALUES (?1, 'starting', ?2, NULL, NULL, NULL, NULL, ?3, ?4)",
-        params![thread_id, provider, created_at, runtime_mode],
-    )
-    .map_err(|e| err(e.to_string()))?;
-    // Hidden continuations go through the same pre-turn baseline boundary as
-    // user turns. The provider-owned turn id is only known after dispatch;
-    // runner adoption aliases this message-start ref without resnapshotting.
-    capture_pre_turn_checkpoint(&conn, &thread_id, &message_id, &cwd);
-    let provider_text = with_provider_goal_prompt(&conn, &thread_id, &continuation);
-    if crate::codex_runner::supports_provider(&provider) {
-        crate::codex_runner::start_turn(thread_id.clone(), message_id, provider_text, cwd);
-    } else if crate::claude_runner::supports_provider(&provider) {
-        crate::claude_runner::start_turn(thread_id.clone(), message_id, provider_text, cwd);
-    } else if crate::opencode_runner::supports_provider(&provider) {
-        crate::opencode_runner::start_turn(thread_id.clone(), message_id, provider_text, cwd);
-    } else if crate::pi_runner::supports_provider(&provider) {
-        crate::pi_runner::start_turn(thread_id.clone(), message_id, provider_text, cwd);
-    } else if crate::commandcode_runner::supports_provider(&provider) {
-        crate::commandcode_runner::start_turn(thread_id.clone(), message_id, provider_text, cwd);
-    } else {
-        crate::acp_runner::start_turn(provider, thread_id.clone(), message_id, provider_text, cwd);
     }
-    let _ = row;
-    Ok(json!({ "sequence": seq }))
+    let visible_user_message = command
+        .get("visibleUserMessage")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    if !visible_user_message {
+        return start_hidden_resume_provider_turn(
+            &conn,
+            command,
+            &thread_id,
+            &command_id,
+            &continuation,
+            &provider,
+            &created_at,
+        );
+    }
+    drop(conn);
+
+    let mut start = Map::new();
+    start.insert("type".into(), json!("thread.turn.start"));
+    start.insert("commandId".into(), json!(command_id.clone()));
+    start.insert("threadId".into(), json!(thread_id));
+    start.insert("createdAt".into(), json!(created_at));
+    start.insert("dispatchMode".into(), json!("queue"));
+    start.insert("dispatchOrigin".into(), json!("automation"));
+    if let Some(precondition) = command.get("resumePrecondition") {
+        start.insert("resumePrecondition".into(), precondition.clone());
+    }
+    if command.get("providerOverride").is_some() {
+        let mut model_selection = thread_model_selection
+            .as_deref()
+            .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+            .and_then(|value| value.as_object().cloned())
+            .unwrap_or_default();
+        model_selection.insert("provider".into(), json!(provider));
+        start.insert(
+            "modelSelection".into(),
+            Value::Object(model_selection),
+        );
+    }
+    start.insert(
+        "message".into(),
+        json!({
+            "messageId": command_id,
+            "role": "user",
+            "text": continuation,
+            "attachments": [],
+        }),
+    );
+    thread_turn_start(&start)
 }
 
 /// Boot-time consumption of the quit-resume record written by
 /// `orchestration.prepareQuitResume`: every recorded thread that still
-/// satisfies the resume preconditions gets a hidden continuation turn, then
-/// the record is deleted so it can never resume twice. Upstream performs the
+/// satisfies the resume preconditions gets one ordinary automation user
+/// continuation turn, then the record is deleted so it can never resume twice. Upstream performs the
 /// same claim-once dance through claimQuitResumeRecord.
 /// Scheduler half of the usage-limit recovery flow: upstream's reactor
 /// watches recovery rows and fires `thread.usage-limit.resume` once the
@@ -4525,29 +4805,187 @@ pub fn fire_due_thread_snoozes() -> usize {
     fired
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CrashResumeMessage {
+    message_id: String,
+    dispatch_origin: Option<String>,
+}
+
+fn crash_resume_candidate_allowed(
+    goal: Option<&str>,
+    parent_thread_id: Option<&str>,
+    creation_source: Option<&str>,
+    project_kind: Option<&str>,
+    pending_approval_count: i64,
+    pending_user_input_count: i64,
+    latest_turn_started: bool,
+    latest_message: Option<&CrashResumeMessage>,
+) -> bool {
+    if parent_thread_id.is_some()
+        || goal.is_some_and(|goal| !goal.is_empty())
+        || project_kind.is_none()
+        || project_kind == Some("group")
+        || matches!(
+            creation_source,
+            Some("automation_run" | "provider_native" | "synara_mcp" | "external_mcp")
+        )
+        || pending_approval_count > 0
+        || pending_user_input_count > 0
+        || !latest_turn_started
+    {
+        return false;
+    }
+    let Some(message) = latest_message else {
+        return false;
+    };
+    if message.dispatch_origin.as_deref() == Some("agent") {
+        return false;
+    }
+    if message.dispatch_origin.as_deref() == Some("automation")
+        && !message.message_id.starts_with("quit-resume:")
+    {
+        return false;
+    }
+    true
+}
+
+fn crash_resume_turn_id(
+    conn: &rusqlite::Connection,
+    thread_id: &str,
+) -> Result<Option<String>, WsErr> {
+    let thread_row: Option<(
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        i64,
+        i64,
+    )> = conn
+        .query_row(
+            "SELECT t.goal, t.parent_thread_id, t.creation_source, p.kind, p.deleted_at, \
+                    t.pending_approval_count, t.pending_user_input_count \
+             FROM projection_threads t \
+             LEFT JOIN projection_projects p ON p.project_id = t.project_id \
+             WHERE t.thread_id = ?1 AND t.deleted_at IS NULL AND t.archived_at IS NULL",
+            params![thread_id],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                    row.get(6)?,
+                ))
+            },
+        )
+        .optional()
+        .map_err(|e| err(format!("read crash resume thread: {e}")))?;
+    let Some((goal, parent_thread_id, creation_source, project_kind, project_deleted, approvals, inputs)) =
+        thread_row
+    else {
+        return Ok(None);
+    };
+    if project_deleted.is_some() {
+        return Ok(None);
+    }
+    let latest_turn: Option<(Option<String>, Option<String>, Option<String>)> = conn
+        .query_row(
+            "SELECT turn_id, pending_message_id, started_at FROM projection_turns \
+             WHERE thread_id = ?1 ORDER BY requested_at DESC, rowid DESC LIMIT 1",
+            params![thread_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()
+        .map_err(|e| err(format!("read crash resume turn: {e}")))?;
+    let Some((Some(turn_id), pending_message_id, started_at)) = latest_turn else {
+        return Ok(None);
+    };
+    // User requests keep turn_id NULL in the raw message projection even after
+    // runner adoption. As in upstream's detail snapshot, pending_message_id is
+    // the durable link from the accepted request to its provider-owned turn.
+    let latest_message: Option<CrashResumeMessage> = pending_message_id
+        .as_deref()
+        .and_then(|message_id| {
+            conn.query_row(
+                "SELECT message_id, dispatch_origin FROM projection_thread_messages \
+                 WHERE thread_id = ?1 AND message_id = ?2 AND role = 'user'",
+                params![thread_id, message_id],
+                |row| {
+                    Ok(CrashResumeMessage {
+                        message_id: row.get(0)?,
+                        dispatch_origin: row.get(1)?,
+                    })
+                },
+            )
+            .optional()
+            .ok()
+            .flatten()
+        });
+    if crash_resume_candidate_allowed(
+        goal.as_deref(),
+        parent_thread_id.as_deref(),
+        creation_source.as_deref(),
+        project_kind.as_deref(),
+        approvals,
+        inputs,
+        started_at.is_some(),
+        latest_message.as_ref(),
+    ) {
+        Ok(Some(turn_id))
+    } else {
+        Ok(None)
+    }
+}
+
 /// Crash counterpart of the quit-resume flow: turns orphaned by a hard kill
 /// are first settled as interrupted (so the precondition "nothing in flight"
-/// holds) and then continued exactly like a clean quit would. Threads whose
-/// resume is refused (archived, deleted, no provider, missing workspace) keep
-/// the interrupted state, matching upstream's skip reasons.
-pub fn resume_orphaned_turns(thread_ids: &[String]) -> usize {
+/// holds) and then continued exactly like a clean quit would. The candidate
+/// filter mirrors upstream's crash record: no goal threads, managed projects,
+/// subagents, automation/provider-native/external threads, pending human
+/// decisions, or scheduled/agent-origin turns.
+pub fn resume_orphaned_turns(thread_ids: &[String], pending_decision_thread_ids: &[String]) -> usize {
     let now = iso_now_ms();
+    let record_id = format!("crash:{}", uuid_v4());
     let mut resumed = 0usize;
+    let pending_decision_threads: std::collections::HashSet<&str> =
+        pending_decision_thread_ids.iter().map(String::as_str).collect();
     for thread_id in thread_ids {
+        if pending_decision_threads.contains(thread_id.as_str()) {
+            continue;
+        }
+        let Ok(conn) = open_state_rw() else {
+            continue;
+        };
+        let _ = conn.execute_batch("PRAGMA busy_timeout = 5000;");
+        let Ok(Some(turn_id)) = crash_resume_turn_id(&conn, thread_id) else {
+            continue;
+        };
+        drop(conn);
         let mut cmd = Map::new();
         cmd.insert("type".into(), json!("thread.turn.resume"));
         cmd.insert(
             "commandId".into(),
-            json!(format!("crash-resume:{thread_id}")),
+            json!(format!("quit-resume:{record_id}:{thread_id}")),
         );
         cmd.insert("threadId".into(), json!(thread_id));
         cmd.insert(
             "continuationPrompt".into(),
             json!(
-                "Synara restarted while this chat was still running. Continue where you left off."
+                "Synara stopped unexpectedly while this task was running. Check the conversation and current workspace state, verify whether pending operations already completed before repeating them, and continue the remaining work. Preserve pending approval and user decisions; ask again when needed."
             ),
         );
         cmd.insert("createdAt".into(), json!(now));
+        cmd.insert("visibleUserMessage".into(), json!(true));
+        cmd.insert(
+            "resumePrecondition".into(),
+            json!({
+                "recordedTurnId": turn_id,
+                "recordedAt": now,
+            }),
+        );
         if thread_turn_resume(&cmd).is_ok() {
             resumed += 1;
         }
@@ -4596,6 +5034,7 @@ pub fn consume_quit_resume_record() -> usize {
         cmd.insert("threadId".into(), json!(thread_id));
         cmd.insert("continuationPrompt".into(), json!(continuation));
         cmd.insert("createdAt".into(), json!(now));
+        cmd.insert("visibleUserMessage".into(), json!(true));
         cmd.insert(
             "resumePrecondition".into(),
             json!({
@@ -7201,6 +7640,12 @@ fn message_edit_resend(command: &Map<String, Value>) -> Result<Value, WsErr> {
                     .and_then(Value::as_str)
                     .map(String::from)
             });
+        let session_continuation = continued_provider_session_for_start(
+            &conn,
+            &thread_id,
+            provider.as_deref(),
+            model_sel.get("instanceId").and_then(Value::as_str),
+        );
         let starting = out_event(
             "thread.session-set",
             &thread_id,
@@ -7211,6 +7656,9 @@ fn message_edit_resend(command: &Map<String, Value>) -> Result<Value, WsErr> {
                     "threadId": thread_id,
                     "status": "starting",
                     "providerName": provider,
+                    "providerSessionId": session_continuation.provider_session_id.clone(),
+                    "providerThreadId": session_continuation.provider_thread_id.clone(),
+                    "providerInstanceId": session_continuation.provider_instance_id.clone(),
                     "runtimeMode": command.get("runtimeMode").cloned().unwrap_or(Value::Null),
                     "activeTurnId": null,
                     "lastError": null,
@@ -7231,23 +7679,9 @@ fn message_edit_resend(command: &Map<String, Value>) -> Result<Value, WsErr> {
             .and_then(|s| s.get("providerName"))
             .cloned()
             .unwrap_or(Value::Null);
-        conn.execute(
-            "INSERT OR REPLACE INTO projection_thread_sessions \
-             (thread_id, status, provider_name, provider_session_id, provider_thread_id, \
-              active_turn_id, last_error, updated_at, runtime_mode) \
-             VALUES (?1, 'starting', ?2, NULL, NULL, NULL, NULL, ?3, ?4)",
-            params![
-                thread_id,
-                if provider.is_null() {
-                    None
-                } else {
-                    provider.as_str().map(String::from)
-                },
-                created_at,
-                s(command, "runtimeMode").unwrap_or_else(|| "full-access".into())
-            ],
-        )
-        .map_err(|e| err(e.to_string()))?;
+        if let Some(session) = events[0].payload.get("session") {
+            upsert_session_projection(&conn, &thread_id, session)?;
+        }
     }
     Ok(json!({ "sequence": seq }))
 }
@@ -7346,33 +7780,7 @@ fn session_set(command: &Map<String, Value>) -> Result<Value, WsErr> {
     )];
     let seq = commit_events(&conn, &events, &command_id)?;
     // Projection: upsert the session row.
-    let g = |k: &str| session.get(k).cloned().unwrap_or(Value::Null);
-    conn.execute(
-        "INSERT INTO projection_thread_sessions \
-         (thread_id, status, provider_name, provider_session_id, provider_thread_id, \
-          active_turn_id, last_error, updated_at, runtime_mode, provider_instance_id) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10) \
-         ON CONFLICT(thread_id) DO UPDATE SET \
-          status=excluded.status, provider_name=excluded.provider_name, \
-          provider_session_id=excluded.provider_session_id, \
-          provider_thread_id=excluded.provider_thread_id, \
-          active_turn_id=excluded.active_turn_id, last_error=excluded.last_error, \
-          updated_at=excluded.updated_at, runtime_mode=excluded.runtime_mode, \
-          provider_instance_id=excluded.provider_instance_id",
-        params![
-            thread_id,
-            json_to_sql(&g("status")),
-            json_to_sql(&g("providerName")),
-            json_to_sql(&g("providerSessionId")),
-            json_to_sql(&g("providerThreadId")),
-            json_to_sql(&g("activeTurnId")),
-            json_to_sql(&g("lastError")),
-            json_to_sql(&g("updatedAt")),
-            json_to_sql(&g("runtimeMode")),
-            json_to_sql(&g("providerInstanceId")),
-        ],
-    )
-    .map_err(|e| err(format!("session projection: {e}")))?;
+    upsert_session_projection(&conn, &thread_id, &session)?;
     Ok(json!({ "sequence": seq }))
 }
 
@@ -7416,120 +7824,6 @@ fn goal_continue(command: &Map<String, Value>) -> Result<Value, WsErr> {
         &created_at,
     );
     Ok(json!({ "sequence": seq, "eventId": event_id }))
-}
-
-fn turn_resume(command: &Map<String, Value>) -> Result<Value, WsErr> {
-    let command_id = s(command, "commandId").ok_or_else(|| err("missing commandId"))?;
-    let thread_id = s(command, "threadId").ok_or_else(|| err("missing threadId"))?;
-    let created_at = s(command, "createdAt").ok_or_else(|| err("missing createdAt"))?;
-    let conn = open_state_rw()?;
-    conn.execute_batch("PRAGMA busy_timeout = 5000;")
-        .map_err(|e| err(e.to_string()))?;
-    require_thread_not_archived(&conn, &thread_id, "thread.turn.resume")?;
-    require_sidechat_live(&conn, &thread_id)?;
-
-    // Latest turn (by requested_at desc) for precondition + sourceTurnId.
-    let latest_turn: Option<(String, String, String, Option<String>, Option<String>)> = conn
-        .query_row(
-            "SELECT turn_id, state, requested_at, started_at, completed_at \
-             FROM projection_turns WHERE thread_id = ?1 \
-             ORDER BY requested_at DESC LIMIT 1",
-            params![thread_id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
-        )
-        .ok();
-    if let Some(pre) = command.get("resumePrecondition") {
-        let recorded_turn = pre.get("recordedTurnId").and_then(Value::as_str);
-        let recorded_at = pre.get("recordedAt").and_then(Value::as_str).unwrap_or("");
-        let violation: Option<&str> = if thread_has_in_flight(&conn, &thread_id)? {
-            Some("turn-in-flight")
-        } else if let Some((tid, state, req, started, completed)) = &latest_turn {
-            if state == "completed"
-                && (Some(tid.as_str()) == recorded_turn
-                    || completed.is_none()
-                    || completed.as_deref().unwrap_or("") >= recorded_at)
-            {
-                Some("turn-completed")
-            } else if state != "completed"
-                && Some(tid.as_str()) != recorded_turn
-                && (req.as_str() >= recorded_at
-                    || (recorded_turn.is_some() && started.as_deref().unwrap_or("") >= recorded_at))
-            {
-                Some("turn-replaced")
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-        if let Some(v) = violation {
-            return Err(err(format!(
-                "Thread '{thread_id}' resume precondition failed: {v}."
-            )));
-        }
-    }
-    let refusal = if thread_has_in_flight(&conn, &thread_id)? {
-        Some(format!(
-            "Thread '{thread_id}' already has a turn in flight."
-        ))
-    } else if thread_has_revert_in_progress(&conn, &thread_id)? {
-        Some(format!(
-            "Thread '{thread_id}' already has a checkpoint revert in progress."
-        ))
-    } else {
-        let (approvals, inputs, recovery, creation_source): (
-            i64,
-            i64,
-            Option<String>,
-            Option<String>,
-        ) = conn
-            .query_row(
-                "SELECT pending_approval_count, pending_user_input_count, \
-                        usage_limit_recovery_json, creation_source \
-                 FROM projection_threads WHERE thread_id = ?1",
-                params![thread_id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-            )
-            .map_err(|e| err(e.to_string()))?;
-        if approvals > 0 || inputs > 0 {
-            Some(format!("Thread '{thread_id}' is waiting for an answer."))
-        } else if recovery.is_some() && recovery.as_deref() != Some("null") {
-            Some(format!(
-                "Thread '{thread_id}' resumes on its own after the usage limit."
-            ))
-        } else if creation_source.as_deref() == Some("provider_native")
-            || thread_id.starts_with("subagent:")
-        {
-            Some(format!("Subagent '{thread_id}' cannot be resumed."))
-        } else {
-            None
-        }
-    };
-    if let Some(r) = refusal {
-        return Err(err(r));
-    }
-    let mut payload = Map::new();
-    payload.insert("threadId".into(), json!(thread_id));
-    payload.insert("goalStartedAt".into(), Value::Null);
-    payload.insert("trigger".into(), json!("manual-resume"));
-    if let Some((tid, ..)) = &latest_turn {
-        payload.insert("sourceTurnId".into(), json!(tid));
-    }
-    if let Some(v) = command.get("continuationPrompt") {
-        payload.insert("resumePrompt".into(), v.clone());
-    }
-    if let Some(v) = command.get("computerControlGeneration") {
-        payload.insert("resumeComputerControlGeneration".into(), v.clone());
-    }
-    payload.insert("createdAt".into(), json!(created_at));
-    let events = vec![out_event(
-        "thread.goal-continuation-requested",
-        &thread_id,
-        &created_at,
-        Value::Object(payload),
-    )];
-    let seq = commit_events(&conn, &events, &command_id)?;
-    Ok(json!({ "sequence": seq }))
 }
 
 // ---- thread.pull-request.* ----
@@ -8090,33 +8384,7 @@ fn claude_cache_set(command: &Map<String, Value>) -> Result<Value, WsErr> {
             .get("session")
             .cloned()
             .unwrap_or(Value::Null);
-        let g = |k: &str| json_to_sql(&session.get(k).cloned().unwrap_or(Value::Null));
-        conn.execute(
-            "INSERT INTO projection_thread_sessions \
-             (thread_id, status, provider_name, provider_session_id, provider_thread_id, \
-              active_turn_id, last_error, updated_at, runtime_mode, provider_instance_id) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10) \
-             ON CONFLICT(thread_id) DO UPDATE SET \
-              status=excluded.status, provider_name=excluded.provider_name, \
-              provider_session_id=excluded.provider_session_id, \
-              provider_thread_id=excluded.provider_thread_id, \
-              active_turn_id=excluded.active_turn_id, last_error=excluded.last_error, \
-              updated_at=excluded.updated_at, runtime_mode=excluded.runtime_mode, \
-              provider_instance_id=excluded.provider_instance_id",
-            params![
-                thread_id,
-                g("status"),
-                g("providerName"),
-                g("providerSessionId"),
-                g("providerThreadId"),
-                g("activeTurnId"),
-                g("lastError"),
-                g("updatedAt"),
-                g("runtimeMode"),
-                g("providerInstanceId"),
-            ],
-        )
-        .map_err(|e| err(format!("session projection: {e}")))?;
+        upsert_session_projection(&conn, &thread_id, &session)?;
     }
     Ok(json!({ "sequence": seq }))
 }
@@ -8312,6 +8580,12 @@ fn dispatch_queued(command: &Map<String, Value>) -> Result<Value, WsErr> {
             .ok()
             .flatten()
         });
+    let session_continuation = continued_provider_session_for_start(
+        &conn,
+        &thread_id,
+        provider_for_start.as_deref(),
+        model_sel.get("instanceId").and_then(Value::as_str),
+    );
     let starting = out_event(
         "thread.session-set",
         &thread_id,
@@ -8322,6 +8596,9 @@ fn dispatch_queued(command: &Map<String, Value>) -> Result<Value, WsErr> {
                 "threadId": thread_id,
                 "status": "starting",
                 "providerName": provider_for_start,
+                "providerSessionId": session_continuation.provider_session_id.clone(),
+                "providerThreadId": session_continuation.provider_thread_id.clone(),
+                "providerInstanceId": session_continuation.provider_instance_id.clone(),
                 "runtimeMode": command.get("runtimeMode").cloned().unwrap_or(Value::Null),
                 "activeTurnId": null,
                 "lastError": null,
@@ -8342,19 +8619,9 @@ fn dispatch_queued(command: &Map<String, Value>) -> Result<Value, WsErr> {
     requested.causation_event_id = Some(starting.event_id.clone());
     let events = vec![starting, requested];
     let seq = commit_events(&conn, &events, &command_id)?;
-    conn.execute(
-        "INSERT OR REPLACE INTO projection_thread_sessions \
-         (thread_id, status, provider_name, provider_session_id, provider_thread_id, \
-          active_turn_id, last_error, updated_at, runtime_mode) \
-         VALUES (?1, 'starting', ?2, NULL, NULL, NULL, NULL, ?3, ?4)",
-        params![
-            thread_id,
-            provider_for_start,
-            created_at,
-            s(command, "runtimeMode").unwrap_or_else(|| "full-access".into())
-        ],
-    )
-    .map_err(|e| err(e.to_string()))?;
+    if let Some(session) = events[0].payload.get("session") {
+        upsert_session_projection(&conn, &thread_id, session)?;
+    }
 
     // Upstream projects every accepted turn start before provider launch. The
     // pending row preserves the requested user message even when the provider
@@ -10419,15 +10686,14 @@ fn prepare_quit_resume(payload: &Value) -> Result<Value, WsErr> {
 // `running` (or any session still projected as active) belongs to a server
 // that died mid-turn. Upstream captures the same orphans through its crash
 // resume record; here we settle them as interrupted so threads do not stay
-// stuck in a running state forever. Auto-resume of the interrupted work is
-// the upstream `thread.turn.resume` continuation flow and is intentionally
-// not part of this sweep.
-pub fn recover_orphaned_turns() -> Vec<String> {
+// stuck in a running state forever, then `resume_orphaned_turns` starts the
+// eligible automation continuation turns.
+pub fn recover_orphaned_turns() -> (Vec<String>, Vec<String>) {
     let Ok(conn) = open_state_rw() else {
-        return Vec::new();
+        return (Vec::new(), Vec::new());
     };
     if conn.execute_batch("PRAGMA busy_timeout = 5000;").is_err() {
-        return Vec::new();
+        return (Vec::new(), Vec::new());
     }
     let now = iso_now_ms();
     let orphans: Vec<(String, String)> = conn
@@ -10500,7 +10766,28 @@ pub fn recover_orphaned_turns() -> Vec<String> {
             }),
         );
     }
+    let mut pending_decision_threads: std::collections::HashSet<String> =
+        std::collections::HashSet::new();
     for thread_id in &affected_threads {
+        let pending_counts: (i64, i64) = conn
+            .query_row(
+                "SELECT pending_approval_count, pending_user_input_count \
+                 FROM projection_threads WHERE thread_id = ?1",
+                params![thread_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap_or((0, 0));
+        let unsettled_interactions: i64 = conn
+            .query_row(
+                "SELECT COUNT(1) FROM projection_pending_interactions \
+                 WHERE thread_id = ?1 AND status <> 'confirmed'",
+                params![thread_id],
+                |row| row.get(0),
+            )
+            .unwrap_or(0);
+        if pending_counts.0 > 0 || pending_counts.1 > 0 || unsettled_interactions > 0 {
+            pending_decision_threads.insert(thread_id.clone());
+        }
         let _ = crate::acp_runner::append_event(
             &conn,
             thread_id,
@@ -10518,7 +10805,9 @@ pub fn recover_orphaned_turns() -> Vec<String> {
         // composer would stay blocked forever. Settle them as cancelled and
         // zero the projected pending counts.
         let _ = conn.execute(
-            "UPDATE projection_pending_approvals              SET status = 'resolved', decision = 'cancel', resolved_at = ?2              WHERE thread_id = ?1 AND status = 'pending'",
+            "UPDATE projection_pending_interactions \
+             SET status = 'confirmed', resolved_at = ?2 \
+             WHERE thread_id = ?1 AND status <> 'confirmed'",
             params![thread_id, now],
         );
         let _ = conn.execute(
@@ -10537,7 +10826,10 @@ pub fn recover_orphaned_turns() -> Vec<String> {
             }),
         );
     }
-    affected_threads.into_iter().collect()
+    (
+        affected_threads.into_iter().collect(),
+        pending_decision_threads.into_iter().collect(),
+    )
 }
 
 // ---- orchestration.repairState ----
@@ -10626,7 +10918,7 @@ const META_JSON_COLS: &[(&str, &str)] = &[
     ),
 ];
 
-fn replay_session_projection(
+fn upsert_session_projection(
     conn: &Connection,
     thread_id: &str,
     session: &Value,
@@ -10639,11 +10931,14 @@ fn replay_session_projection(
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10) \
          ON CONFLICT(thread_id) DO UPDATE SET \
           status=excluded.status, provider_name=excluded.provider_name, \
-          provider_session_id=excluded.provider_session_id, \
-          provider_thread_id=excluded.provider_thread_id, \
+          provider_session_id=CASE WHEN ?11 THEN excluded.provider_session_id \
+            ELSE projection_thread_sessions.provider_session_id END, \
+          provider_thread_id=CASE WHEN ?12 THEN excluded.provider_thread_id \
+            ELSE projection_thread_sessions.provider_thread_id END, \
           active_turn_id=excluded.active_turn_id, last_error=excluded.last_error, \
           updated_at=excluded.updated_at, runtime_mode=excluded.runtime_mode, \
-          provider_instance_id=excluded.provider_instance_id",
+          provider_instance_id=CASE WHEN ?13 THEN excluded.provider_instance_id \
+            ELSE projection_thread_sessions.provider_instance_id END",
         params![
             thread_id,
             g("status"),
@@ -10655,10 +10950,21 @@ fn replay_session_projection(
             g("updatedAt"),
             g("runtimeMode"),
             g("providerInstanceId"),
+            session.get("providerSessionId").is_some(),
+            session.get("providerThreadId").is_some(),
+            session.get("providerInstanceId").is_some(),
         ],
     )
     .map_err(|e| err(format!("session projection: {e}")))?;
     Ok(())
+}
+
+fn replay_session_projection(
+    conn: &Connection,
+    thread_id: &str,
+    session: &Value,
+) -> Result<(), WsErr> {
+    upsert_session_projection(conn, thread_id, session)
 }
 
 fn replay_pinned_projection(
@@ -11724,6 +12030,414 @@ mod workspace_resolution_tests {
                 "thread.activity-appended".to_string()
             ]
         );
+    }
+}
+
+#[cfg(test)]
+mod resume_recovery_tests {
+    use super::{
+        CrashResumeMessage, ResumeLatestTurn, continued_provider_session_for_start,
+        crash_resume_candidate_allowed, crash_resume_turn_id, resume_precondition_violation_parts,
+        upsert_session_projection,
+    };
+
+    const RECORDED_AT: &str = "2026-01-01T00:00:10.000Z";
+    const BEFORE: &str = "2026-01-01T00:00:01.000Z";
+    const AFTER: &str = "2026-01-01T00:00:20.000Z";
+
+    fn latest(
+        turn_id: Option<&str>,
+        state: &str,
+        requested_at: &str,
+        started_at: Option<&str>,
+        completed_at: Option<&str>,
+    ) -> ResumeLatestTurn {
+        ResumeLatestTurn {
+            turn_id: turn_id.map(str::to_string),
+            state: state.to_string(),
+            requested_at: requested_at.to_string(),
+            started_at: started_at.map(str::to_string),
+            completed_at: completed_at.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn resume_precondition_matches_upstream_terminal_cases() {
+        let completed_newer = latest(
+            Some("turn-new"),
+            "completed",
+            AFTER,
+            Some(AFTER),
+            Some(AFTER),
+        );
+        assert_eq!(
+            resume_precondition_violation_parts(
+                "t",
+                false,
+                false,
+                Some(&completed_newer),
+                Some("turn-old"),
+                RECORDED_AT,
+            ),
+            Some("Thread 't' finished on its own; there is nothing to resume.".to_string())
+        );
+
+        let completed_before = latest(
+            Some("turn-old-before"),
+            "completed",
+            BEFORE,
+            Some(BEFORE),
+            Some(BEFORE),
+        );
+        assert_eq!(
+            resume_precondition_violation_parts(
+                "t",
+                false,
+                false,
+                Some(&completed_before),
+                None,
+                RECORDED_AT,
+            ),
+            None
+        );
+
+        let replacement_interrupted = latest(
+            Some("turn-replacement"),
+            "interrupted",
+            AFTER,
+            Some(AFTER),
+            Some(AFTER),
+        );
+        assert_eq!(
+            resume_precondition_violation_parts(
+                "t",
+                false,
+                false,
+                Some(&replacement_interrupted),
+                Some("turn-recorded"),
+                RECORDED_AT,
+            ),
+            Some(
+                "Thread 't' started another turn after it was remembered for resume.".to_string()
+            )
+        );
+
+        let same_interrupted = latest(
+            Some("turn-recorded"),
+            "interrupted",
+            BEFORE,
+            Some(BEFORE),
+            Some(AFTER),
+        );
+        assert_eq!(
+            resume_precondition_violation_parts(
+                "t",
+                false,
+                false,
+                Some(&same_interrupted),
+                Some("turn-recorded"),
+                RECORDED_AT,
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn resume_precondition_rejects_archive_and_in_flight_first() {
+        assert_eq!(
+            resume_precondition_violation_parts("t", true, false, None, None, RECORDED_AT),
+            Some("Thread 't' was archived after it was remembered for resume.".to_string())
+        );
+        assert_eq!(
+            resume_precondition_violation_parts("t", false, true, None, None, RECORDED_AT),
+            Some("Thread 't' already has a turn in flight.".to_string())
+        );
+    }
+
+    fn continuation_conn() -> rusqlite::Connection {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE projection_thread_sessions (
+              thread_id TEXT PRIMARY KEY,
+              provider_name TEXT,
+              provider_session_id TEXT,
+              provider_thread_id TEXT,
+              provider_instance_id TEXT
+            );
+            CREATE TABLE projection_threads (thread_id TEXT, model_selection_json TEXT);",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO projection_thread_sessions VALUES \
+             ('t', 'commandcode', 'session-a', 'session-a', 'personal')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO projection_threads VALUES \
+             ('t', '{\"provider\":\"commandcode\",\"instanceId\":\"personal\"}')",
+            [],
+        )
+        .unwrap();
+        conn
+    }
+
+    #[test]
+    fn crash_resume_filter_matches_upstream_exclusions() {
+        let user_message = CrashResumeMessage {
+            message_id: "user-1".to_string(),
+            dispatch_origin: Some("user".to_string()),
+        };
+        assert!(crash_resume_candidate_allowed(
+            None,
+            None,
+            None,
+            Some("project"),
+            0,
+            0,
+            true,
+            Some(&user_message),
+        ));
+        assert!(!crash_resume_candidate_allowed(
+            Some("goal"),
+            None,
+            None,
+            Some("project"),
+            0,
+            0,
+            true,
+            Some(&user_message),
+        ));
+        assert!(!crash_resume_candidate_allowed(
+            None,
+            None,
+            None,
+            Some("group"),
+            0,
+            0,
+            true,
+            Some(&user_message),
+        ));
+        assert!(!crash_resume_candidate_allowed(
+            None,
+            None,
+            Some("provider_native"),
+            Some("project"),
+            0,
+            0,
+            true,
+            Some(&user_message),
+        ));
+        assert!(!crash_resume_candidate_allowed(
+            None,
+            None,
+            None,
+            Some("project"),
+            1,
+            0,
+            true,
+            Some(&user_message),
+        ));
+        assert!(!crash_resume_candidate_allowed(
+            None,
+            None,
+            None,
+            Some("project"),
+            0,
+            0,
+            true,
+            None,
+        ));
+
+        let scheduled = CrashResumeMessage {
+            message_id: "automation-1".to_string(),
+            dispatch_origin: Some("automation".to_string()),
+        };
+        assert!(!crash_resume_candidate_allowed(
+            None,
+            None,
+            None,
+            Some("project"),
+            0,
+            0,
+            true,
+            Some(&scheduled),
+        ));
+        let resumed_once = CrashResumeMessage {
+            message_id: "quit-resume:crash:abc:t".to_string(),
+            dispatch_origin: Some("automation".to_string()),
+        };
+        assert!(crash_resume_candidate_allowed(
+            None,
+            None,
+            None,
+            Some("project"),
+            0,
+            0,
+            true,
+            Some(&resumed_once),
+        ));
+    }
+
+    #[test]
+    fn crash_resume_turn_id_uses_pending_message_link() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE projection_threads (
+              thread_id TEXT, project_id TEXT, goal TEXT, parent_thread_id TEXT,
+              creation_source TEXT, pending_approval_count INTEGER,
+              pending_user_input_count INTEGER, deleted_at TEXT, archived_at TEXT
+            );
+            CREATE TABLE projection_projects (project_id TEXT, kind TEXT, deleted_at TEXT);
+            CREATE TABLE projection_turns (
+              thread_id TEXT, turn_id TEXT, pending_message_id TEXT,
+              started_at TEXT, requested_at TEXT
+            );
+            CREATE TABLE projection_thread_messages (
+              thread_id TEXT, message_id TEXT, role TEXT, dispatch_origin TEXT, created_at TEXT
+            );",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO projection_threads VALUES \
+             ('t', 'p', NULL, NULL, NULL, 0, 0, NULL, NULL)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO projection_projects VALUES ('p', 'project', NULL)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO projection_turns VALUES \
+             ('t', 'turn-live', 'message-user', 'started', 'requested')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO projection_thread_messages VALUES \
+             ('t', 'message-user', 'user', 'user', 'created')",
+            [],
+        )
+        .unwrap();
+        assert_eq!(
+            crash_resume_turn_id(&conn, "t").unwrap().as_deref(),
+            Some("turn-live")
+        );
+    }
+
+    #[test]
+    fn session_projection_preserves_omitted_provider_binding_but_allows_explicit_reset() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE projection_thread_sessions (
+              thread_id TEXT PRIMARY KEY,
+              status TEXT,
+              provider_name TEXT,
+              provider_session_id TEXT,
+              provider_thread_id TEXT,
+              active_turn_id TEXT,
+              last_error TEXT,
+              updated_at TEXT,
+              runtime_mode TEXT,
+              provider_instance_id TEXT
+            )",
+        )
+        .unwrap();
+        let starting = serde_json::json!({
+            "status": "starting",
+            "providerName": "codex",
+            "providerSessionId": "native-1",
+            "providerThreadId": "native-1",
+            "providerInstanceId": "work",
+            "activeTurnId": null,
+            "lastError": null,
+            "updatedAt": "now",
+            "runtimeMode": "full-access",
+        });
+        upsert_session_projection(&conn, "t", &starting).unwrap();
+        let running_without_refs = serde_json::json!({
+            "status": "running",
+            "providerName": "codex",
+            "activeTurnId": "turn-1",
+            "lastError": null,
+            "updatedAt": "later",
+            "runtimeMode": "full-access",
+        });
+        upsert_session_projection(&conn, "t", &running_without_refs).unwrap();
+        let kept: (Option<String>, Option<String>, Option<String>) = conn
+            .query_row(
+                "SELECT provider_session_id, provider_thread_id, provider_instance_id \
+                 FROM projection_thread_sessions WHERE thread_id = 't'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(kept.0.as_deref(), Some("native-1"));
+        assert_eq!(kept.1.as_deref(), Some("native-1"));
+        assert_eq!(kept.2.as_deref(), Some("work"));
+
+        let switched = serde_json::json!({
+            "status": "starting",
+            "providerName": "claudeAgent",
+            "providerSessionId": null,
+            "providerThreadId": null,
+            "providerInstanceId": "personal",
+            "activeTurnId": null,
+            "lastError": null,
+            "updatedAt": "latest",
+            "runtimeMode": "full-access",
+        });
+        upsert_session_projection(&conn, "t", &switched).unwrap();
+        let cleared: (Option<String>, Option<String>, Option<String>) = conn
+            .query_row(
+                "SELECT provider_session_id, provider_thread_id, provider_instance_id \
+                 FROM projection_thread_sessions WHERE thread_id = 't'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(cleared.0, None);
+        assert_eq!(cleared.1, None);
+        assert_eq!(cleared.2.as_deref(), Some("personal"));
+    }
+
+    #[test]
+    fn starting_turn_preserves_matching_provider_session_binding() {
+        let conn = continuation_conn();
+        let continued = continued_provider_session_for_start(
+            &conn,
+            "t",
+            Some("commandcode"),
+            Some("personal"),
+        );
+        assert_eq!(continued.provider_thread_id.as_deref(), Some("session-a"));
+        assert_eq!(continued.provider_session_id.as_deref(), Some("session-a"));
+        assert_eq!(continued.provider_instance_id.as_deref(), Some("personal"));
+    }
+
+    #[test]
+    fn starting_turn_drops_provider_binding_on_provider_or_instance_switch() {
+        let conn = continuation_conn();
+        let other_provider = continued_provider_session_for_start(
+            &conn,
+            "t",
+            Some("codex"),
+            Some("personal"),
+        );
+        assert_eq!(other_provider.provider_thread_id, None);
+        assert_eq!(other_provider.provider_session_id, None);
+
+        let other_instance = continued_provider_session_for_start(
+            &conn,
+            "t",
+            Some("commandcode"),
+            Some("work"),
+        );
+        assert_eq!(other_instance.provider_thread_id, None);
+        assert_eq!(other_instance.provider_session_id, None);
+        assert_eq!(other_instance.provider_instance_id.as_deref(), Some("work"));
     }
 }
 

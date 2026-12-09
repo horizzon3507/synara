@@ -342,9 +342,10 @@ async fn main() {
         if cancelled_secret_requests > 0 {
             eprintln!("startup recovery: cancelled {cancelled_secret_requests} orphaned secret request(s)");
         }
-        let orphans = orchestration_engine::recover_orphaned_turns();
+        let (orphans, pending_decision_threads) = orchestration_engine::recover_orphaned_turns();
         if !orphans.is_empty() {
-            let crash_resumed = orchestration_engine::resume_orphaned_turns(&orphans);
+            let crash_resumed =
+                orchestration_engine::resume_orphaned_turns(&orphans, &pending_decision_threads);
             eprintln!(
                 "startup recovery: settled {} orphaned thread(s), resumed {crash_resumed}",
                 orphans.len()
