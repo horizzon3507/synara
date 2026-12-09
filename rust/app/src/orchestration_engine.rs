@@ -5090,6 +5090,23 @@ pub fn consume_quit_resume_record() -> usize {
         let Some(thread_id) = entry.get("threadId").and_then(Value::as_str) else {
             continue;
         };
+        let project_live: bool = open_state_rw()
+            .ok()
+            .and_then(|conn| {
+                conn.query_row(
+                    "SELECT COUNT(1) FROM projection_threads t \
+                     JOIN projection_projects p ON p.project_id = t.project_id \
+                     WHERE t.thread_id = ?1 AND t.deleted_at IS NULL AND p.deleted_at IS NULL",
+                    params![thread_id],
+                    |row| row.get::<_, i64>(0),
+                )
+                .ok()
+            })
+            .map(|count| count > 0)
+            .unwrap_or(false);
+        if !project_live {
+            continue;
+        }
         let turn_id = entry.get("turnId").and_then(Value::as_str);
         let mut cmd = Map::new();
         cmd.insert("type".into(), json!("thread.turn.resume"));
