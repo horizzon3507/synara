@@ -4154,6 +4154,38 @@ fn thread_turn_resume(command: &Map<String, Value>) -> Result<Value, WsErr> {
             return Err(err(detail));
         }
     }
+    if let Some(expected_recovery) = command.get("usageLimitRecovery") {
+        let settings = crate::server_settings::current();
+        let current = usage_limit_recovery_state(&conn, &thread_id);
+        let current_epoch = settings
+            .get("usageLimitRecoveryEpoch")
+            .cloned()
+            .unwrap_or(Value::Null);
+        let valid = settings
+            .get("autoResumeAfterUsageLimits")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+            && current
+                .as_ref()
+                .and_then(|recovery| recovery.get("id"))
+                == expected_recovery.get("id")
+            && current
+                .as_ref()
+                .and_then(|recovery| recovery.get("state"))
+                .and_then(Value::as_str)
+                == Some("resuming")
+            && current
+                .as_ref()
+                .and_then(|recovery| recovery.get("policyEpoch"))
+                .cloned()
+                .unwrap_or(Value::Null)
+                == current_epoch;
+        if !valid {
+            return Err(err(
+                "The automatic continuation was cancelled before delivery."
+            ));
+        }
+    }
 
     let thread_model_selection: Option<String> = conn
         .query_row(
