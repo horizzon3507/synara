@@ -5004,7 +5004,7 @@ pub fn resume_orphaned_turns(thread_ids: &[String], pending_decision_thread_ids:
     let mut resumed = 0usize;
     let pending_decision_threads: std::collections::HashSet<&str> =
         pending_decision_thread_ids.iter().map(String::as_str).collect();
-    for thread_id in thread_ids {
+    for thread_id in thread_ids.iter().take(QUIT_RESUME_MAX_THREADS) {
         if pending_decision_threads.contains(thread_id.as_str()) {
             continue;
         }
@@ -5044,6 +5044,9 @@ pub fn resume_orphaned_turns(thread_ids: &[String], pending_decision_thread_ids:
     }
     resumed
 }
+
+const QUIT_RESUME_MAX_THREADS: usize = 256;
+const QUIT_RESUME_MAX_PROMPT_CHARS: usize = 2_000;
 
 pub fn consume_quit_resume_record() -> usize {
     let path = PathBuf::from(state_dir()).join("quit-resume.json");
@@ -10848,11 +10851,24 @@ fn prepare_quit_resume(payload: &Value) -> Result<Value, WsErr> {
                 .collect()
         })
         .unwrap_or_default();
+    if thread_ids.is_empty() || thread_ids.len() > QUIT_RESUME_MAX_THREADS {
+        return Err(err(format!(
+            "orchestration.prepareQuitResume expects between 1 and {QUIT_RESUME_MAX_THREADS} thread ids"
+        )));
+    }
     let continuation_prompt = payload
         .get("continuationPrompt")
         .and_then(Value::as_str)
         .unwrap_or("")
+        .trim()
         .to_string();
+    if continuation_prompt.is_empty()
+        || continuation_prompt.chars().count() > QUIT_RESUME_MAX_PROMPT_CHARS
+    {
+        return Err(err(format!(
+            "orchestration.prepareQuitResume expects a non-empty continuation prompt of at most {QUIT_RESUME_MAX_PROMPT_CHARS} characters"
+        )));
+    }
     let now = iso_now_ms();
     let record_id = uuid_v4();
     let conn = open_state_rw()?;
