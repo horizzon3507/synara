@@ -1786,9 +1786,7 @@ fn run_turn(thread_id: &str, message_id: &str, text: &str, cwd: &str) -> Result<
                     "updatedAt": iso_now_ms(),
                 }),
             )?;
-            if cancelled_flag {
-                crate::orchestration_engine::continue_queued_turn(thread_id);
-            }
+            crate::orchestration_engine::continue_queued_turn(thread_id);
             Err(e)
         }
     }
