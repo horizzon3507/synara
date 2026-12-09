@@ -4751,7 +4751,13 @@ fn provider_input_for_thread_turn(
             // gate is the authoritative suppressor once the provider answers.
             wrapped
         }
-        None => base.to_string(),
+        None => crate::transcript_bootstrap::sidechat_bootstrap_input(
+            conn,
+            thread_id,
+            current_message_id,
+            base,
+        )
+        .unwrap_or_else(|| base.to_string()),
     };
     with_provider_goal_prompt(conn, thread_id, &base)
 }
