@@ -696,9 +696,12 @@ fn capture_turn_checkpoint_inner(
 
 fn stamp_projection_hot(conn: &Connection, sequence: i64) -> Result<(), WsErr> {
     conn.execute(
-        "INSERT OR REPLACE INTO projection_state \
+        "INSERT INTO projection_state \
          (projector, last_applied_sequence, updated_at) \
-         VALUES ('projection.hot', ?1, ?2)",
+         VALUES ('projection.hot', ?1, ?2) \
+         ON CONFLICT(projector) DO UPDATE SET \
+           last_applied_sequence = MAX(projection_state.last_applied_sequence, excluded.last_applied_sequence), \
+           updated_at = excluded.updated_at",
         params![sequence, crate::todo::iso_now_ms()],
     )
     .map_err(|e| err(format!("stamp live checkpoint projection cursor: {e}")))?;
@@ -718,7 +721,7 @@ fn append_live_turn_diff_event(
     files: &Value,
 ) -> Result<i64, WsErr> {
     let occurred_at = crate::todo::iso_now_ms();
-    crate::acp_runner::append_event(
+    crate::acp_runner::append_event_in_transaction(
         conn,
         thread_id,
         "thread.turn-diff-completed",
@@ -851,38 +854,64 @@ fn publish_live_turn_snapshot(
     let turn_count = existing_count.unwrap_or_else(|| latest_turn_count(conn, thread_id) + 1);
     let files_value = json!(files);
     let files_json = files_value.to_string();
-    let updated = match conn.execute(
-        "UPDATE projection_turns SET checkpoint_turn_count = ?3, checkpoint_ref = ?4, \
-         checkpoint_status = 'missing', checkpoint_files_json = ?5 \
-         WHERE thread_id = ?1 AND turn_id = ?2 AND state = 'running' \
-           AND (checkpoint_ref IS NULL OR checkpoint_ref = '' OR checkpoint_ref LIKE 'provider-diff:%')",
-        params![
+    // The projection row, journal event, and snapshot cursor are one durable
+    // publication. If journaling fails, rolling back the row lets a later poll
+    // retry; otherwise the unchanged-tree fast path would suppress that retry
+    // forever and subscribers would never learn about the snapshot.
+    let _ = conn.execute_batch("PRAGMA busy_timeout = 5000;");
+    if let Err(error) = conn.execute_batch("BEGIN IMMEDIATE") {
+        delete_checkpoint_ref(root, &live_ref);
+        return Err(err(format!("begin live checkpoint publication: {error}")));
+    }
+    let publication: Result<bool, WsErr> = (|| {
+        let updated = conn
+            .execute(
+                "UPDATE projection_turns SET checkpoint_turn_count = ?3, checkpoint_ref = ?4, \
+                 checkpoint_status = 'missing', checkpoint_files_json = ?5 \
+                 WHERE thread_id = ?1 AND turn_id = ?2 AND state = 'running' \
+                   AND (checkpoint_ref IS NULL OR checkpoint_ref = '' OR checkpoint_ref LIKE 'provider-diff:%')",
+                params![
+                    thread_id,
+                    turn_id,
+                    turn_count,
+                    format!("provider-diff:{revision}"),
+                    files_json
+                ],
+            )
+            .map_err(|error| err(format!("live checkpoint projection: {error}")))?;
+        if updated == 0 {
+            return Ok(false);
+        }
+        let event_sequence = append_live_turn_diff_event(
+            conn,
             thread_id,
             turn_id,
             turn_count,
-            format!("provider-diff:{revision}"),
-            files_json
-        ],
-    ) {
-        Ok(updated) => updated,
-        Err(error) => {
-            delete_checkpoint_ref(root, &live_ref);
-            return Err(err(format!("live checkpoint projection: {error}")));
+            revision,
+            &files_value,
+        )?;
+        stamp_projection_hot(conn, event_sequence)?;
+        Ok(true)
+    })();
+    match publication {
+        Ok(true) => {
+            if let Err(error) = conn.execute_batch("COMMIT") {
+                let _ = conn.execute_batch("ROLLBACK");
+                delete_checkpoint_ref(root, &live_ref);
+                return Err(err(format!("commit live checkpoint publication: {error}")));
+            }
         }
-    };
-    if updated == 0 {
-        delete_checkpoint_ref(root, &live_ref);
-        return Ok(false);
+        Ok(false) => {
+            let _ = conn.execute_batch("ROLLBACK");
+            delete_checkpoint_ref(root, &live_ref);
+            return Ok(false);
+        }
+        Err(error) => {
+            let _ = conn.execute_batch("ROLLBACK");
+            delete_checkpoint_ref(root, &live_ref);
+            return Err(error);
+        }
     }
-    let event_sequence = append_live_turn_diff_event(
-        conn,
-        thread_id,
-        turn_id,
-        turn_count,
-        revision,
-        &files_value,
-    )?;
-    stamp_projection_hot(conn, event_sequence)?;
     if let Some(previous) = previous_revision {
         if previous != revision {
             delete_checkpoint_ref(root, &ref_for_turn_live(thread_id, turn_id, previous));
@@ -1433,6 +1462,51 @@ exit 0
         )
         .unwrap();
         assert!(diff.contains("live edit"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn failed_live_event_journal_rolls_back_projection_for_retry() {
+        let dir = temp_repo();
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE projection_turns (
+              thread_id TEXT,
+              turn_id TEXT,
+              state TEXT,
+              checkpoint_turn_count INTEGER,
+              checkpoint_ref TEXT,
+              checkpoint_status TEXT,
+              checkpoint_files_json TEXT NOT NULL DEFAULT '[]'
+            );
+            CREATE TABLE projection_state (
+              projector TEXT PRIMARY KEY,
+              last_applied_sequence INTEGER NOT NULL,
+              updated_at TEXT NOT NULL
+            )",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO projection_turns \
+             (thread_id, turn_id, state, checkpoint_files_json) \
+             VALUES ('t', 'turn', 'running', '[]')",
+            [],
+        )
+        .unwrap();
+        let baseline = ref_for_turn_start("t", "turn");
+        capture(&dir, &baseline).unwrap();
+        std::fs::write(dir.join("a.txt"), "live edit").unwrap();
+
+        assert!(publish_live_turn_snapshot(&conn, &dir, "t", "turn", "rev-err").is_err());
+
+        let checkpoint_ref: Option<String> = conn
+            .query_row(
+                "SELECT checkpoint_ref FROM projection_turns WHERE thread_id = 't' AND turn_id = 'turn'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(checkpoint_ref, None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
