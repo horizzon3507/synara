@@ -49,6 +49,12 @@ pub fn browser_routing_instructions() -> String {
     )
 }
 
+/// Harness policy plus browser routing for provider-native system channels
+/// (upstream `systemPrompt.append`), without user-message framing.
+pub fn system_prompt_append() -> String {
+    format!("{}\n{}", harness_policy(), browser_routing_instructions())
+}
+
 /// The full first-prompt prefix: harness policy plus browser routing.
 pub fn first_prompt_prefix() -> String {
     format!(

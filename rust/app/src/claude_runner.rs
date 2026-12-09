@@ -832,6 +832,12 @@ fn spawn_claude(
         args.push("--resume".to_string());
         args.push(sid.to_string());
     }
+    // Upstream delivers the host policy through the native system channel
+    // (`systemPrompt.append`) on every spawn, so user prompts never carry it
+    // and slash commands can never swallow it for the session lifetime.
+    args.push("--append-system-prompt".to_string());
+    args.push(crate::harness_policy::system_prompt_append());
+
     let mcp_config = json!({
         "mcpServers": {"synara": {
             "type": "http",
@@ -1400,26 +1406,17 @@ fn run_turn(thread_id: &str, message_id: &str, text: &str, cwd: &str) -> Result<
         }
     };
 
-    let fresh_native_session = stored_session.is_none() || native_resume_failed;
-    // Native slash commands must reach the CLI unwrapped even on a fresh or
-    // recovered session: any prefix turns them into plain chat text.
+    // Native slash commands must reach the CLI unwrapped even on a recovered
+    // session: bootstrap framing turns them into plain chat text. The harness
+    // policy itself rides the native system channel on every spawn instead.
     let command_candidate = crate::transcript_bootstrap::is_native_command_candidate(text);
-    let prompt_text = if command_candidate {
-        text.to_string()
-    } else if native_resume_failed {
-        let bootstrapped = crate::transcript_bootstrap::with_prior_transcript_bootstrap(
+    let prompt_text = if native_resume_failed && !command_candidate {
+        crate::transcript_bootstrap::with_prior_transcript_bootstrap(
             &conn,
             thread_id,
             Some(message_id),
             text,
-        );
-        format!(
-            "{}{}",
-            crate::harness_policy::first_prompt_prefix(),
-            bootstrapped
         )
-    } else if fresh && fresh_native_session {
-        format!("{}{}", crate::harness_policy::first_prompt_prefix(), text)
     } else {
         text.to_string()
     };
