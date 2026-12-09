@@ -241,31 +241,50 @@ pub(crate) fn append_event(
     occurred_at: &str,
     payload: Value,
 ) -> Result<(), WsErr> {
-    let stream_version: i64 = conn
-        .query_row(
-            "SELECT COALESCE(MAX(stream_version), 0) + 1 \
-             FROM orchestration_events WHERE aggregate_kind = 'thread' AND stream_id = ?1",
-            params![thread_id],
-            |r| r.get(0),
+    // Version allocation and insertion must share one immediate write
+    // transaction. Provider writers and the live checkpoint scanner use
+    // separate SQLite connections; a read-then-insert outside that write lock
+    // can hand both writers the same stream version and lose one event to the
+    // unique stream index.
+    let _ = conn.execute_batch("PRAGMA busy_timeout = 5000;");
+    conn.execute_batch("BEGIN IMMEDIATE")
+        .map_err(|e| err(format!("begin append {event_type}: {e}")))?;
+    let result = (|| {
+        let stream_version: i64 = conn
+            .query_row(
+                "SELECT COALESCE(MAX(stream_version), 0) + 1 \
+                 FROM orchestration_events WHERE aggregate_kind = 'thread' AND stream_id = ?1",
+                params![thread_id],
+                |r| r.get(0),
+            )
+            .map_err(|e| err(e.to_string()))?;
+        conn.execute(
+            "INSERT INTO orchestration_events \
+             (event_id, aggregate_kind, stream_id, stream_version, event_type, occurred_at, \
+              command_id, causation_event_id, correlation_id, actor_kind, payload_json, metadata_json) \
+             VALUES (?1, 'thread', ?2, ?3, ?4, ?5, NULL, NULL, NULL, 'provider', ?6, ?7)",
+            params![
+                uuid_v4(),
+                thread_id,
+                stream_version,
+                event_type,
+                occurred_at,
+                payload.to_string(),
+                crate::orchestration_engine::persisted_metadata_json(None),
+            ],
         )
-        .map_err(|e| err(e.to_string()))?;
-    conn.execute(
-        "INSERT INTO orchestration_events \
-         (event_id, aggregate_kind, stream_id, stream_version, event_type, occurred_at, \
-          command_id, causation_event_id, correlation_id, actor_kind, payload_json, metadata_json) \
-         VALUES (?1, 'thread', ?2, ?3, ?4, ?5, NULL, NULL, NULL, 'provider', ?6, ?7)",
-        params![
-            uuid_v4(),
-            thread_id,
-            stream_version,
-            event_type,
-            occurred_at,
-            payload.to_string(),
-            crate::orchestration_engine::persisted_metadata_json(None),
-        ],
-    )
-    .map_err(|e| err(format!("append {event_type}: {e}")))?;
-    Ok(())
+        .map_err(|e| err(format!("append {event_type}: {e}")))?;
+        Ok(())
+    })();
+    match result {
+        Ok(()) => conn
+            .execute_batch("COMMIT")
+            .map_err(|e| err(format!("commit append {event_type}: {e}"))),
+        Err(error) => {
+            let _ = conn.execute_batch("ROLLBACK");
+            Err(error)
+        }
+    }
 }
 
 pub(crate) fn session_set_event(
@@ -6105,4 +6124,72 @@ mod tests {
         assert_eq!(row.3, "2026-01-01T00:00:00.000Z");
         assert_eq!(row.4.as_deref(), Some("2026-01-01T00:00:01.000Z"));
     }
+
+    #[test]
+    fn concurrent_append_events_allocate_unique_stream_versions() {
+        let root = std::env::temp_dir().join(format!("synara-append-event-test-{}", uuid_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let db = root.join("state.sqlite");
+        {
+            let conn = Connection::open(&db).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE orchestration_events (
+                  sequence INTEGER PRIMARY KEY AUTOINCREMENT,
+                  event_id TEXT NOT NULL UNIQUE,
+                  aggregate_kind TEXT NOT NULL,
+                  stream_id TEXT NOT NULL,
+                  stream_version INTEGER NOT NULL,
+                  event_type TEXT NOT NULL,
+                  occurred_at TEXT NOT NULL,
+                  command_id TEXT,
+                  causation_event_id TEXT,
+                  correlation_id TEXT,
+                  actor_kind TEXT NOT NULL,
+                  payload_json TEXT NOT NULL,
+                  metadata_json TEXT NOT NULL
+                );
+                CREATE UNIQUE INDEX idx_orch_events_stream_version
+                  ON orchestration_events(aggregate_kind, stream_id, stream_version);",
+            )
+            .unwrap();
+        }
+
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let db = db.clone();
+            handles.push(std::thread::spawn(move || {
+                let conn = Connection::open(db).unwrap();
+                for _ in 0..5 {
+                    append_event(
+                        &conn,
+                        "thread",
+                        "thread.turn-diff-completed",
+                        "2026-01-01T00:00:00.000Z",
+                        json!({"threadId": "thread"}),
+                    )
+                    .unwrap();
+                }
+            }));
+        }
+        for handle in handles {
+            handle.join().unwrap();
+        }
+
+        let conn = Connection::open(&db).unwrap();
+        let count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM orchestration_events", [], |row| row.get(0))
+            .unwrap();
+        let distinct: i64 = conn
+            .query_row(
+                "SELECT COUNT(DISTINCT stream_version) FROM orchestration_events \
+                 WHERE aggregate_kind = 'thread' AND stream_id = 'thread'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 40);
+        assert_eq!(distinct, 40);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
 }
