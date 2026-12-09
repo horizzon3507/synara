@@ -4267,14 +4267,6 @@ fn thread_turn_resume(command: &Map<String, Value>) -> Result<Value, WsErr> {
 /// continuation restart goes through `thread.turn.resume` so the provider
 /// turn actually starts again.
 pub fn fire_due_usage_limit_recoveries() -> usize {
-    let settings = crate::server_settings::current();
-    if !settings
-        .get("autoResumeAfterUsageLimits")
-        .and_then(Value::as_bool)
-        .unwrap_or(false)
-    {
-        return 0;
-    }
     let Ok(conn) = open_state_rw() else { return 0 };
     let rows: Vec<(String, String)> = conn
         .prepare("SELECT thread_id, usage_limit_recovery_json FROM projection_threads                   WHERE usage_limit_recovery_json IS NOT NULL AND usage_limit_recovery_json != 'null'")
@@ -4294,6 +4286,30 @@ pub fn fire_due_usage_limit_recoveries() -> usize {
         let Ok(recovery) = serde_json::from_str::<Value>(&raw) else {
             continue;
         };
+        let settings = crate::server_settings::current();
+        let auto_enabled = settings
+            .get("autoResumeAfterUsageLimits")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let epoch = recovery.get("policyEpoch").cloned().unwrap_or(Value::Null);
+        let epoch_matches = epoch == settings.get("usageLimitRecoveryEpoch").cloned().unwrap_or(Value::Null);
+        let now = iso_now_ms();
+        if !auto_enabled || !epoch_matches {
+            let Some(recovery_id) = recovery.get("id").and_then(Value::as_str) else {
+                continue;
+            };
+            let mut cancel_cmd = Map::new();
+            cancel_cmd.insert("type".into(), json!("thread.usage-limit.cancel"));
+            cancel_cmd.insert(
+                "commandId".into(),
+                json!(format!("ul-cancel:{recovery_id}")),
+            );
+            cancel_cmd.insert("threadId".into(), json!(thread_id));
+            cancel_cmd.insert("recoveryId".into(), json!(recovery_id));
+            cancel_cmd.insert("createdAt".into(), json!(now));
+            let _ = usage_limit_dispatch(&cancel_cmd);
+            continue;
+        }
         if recovery.get("state").and_then(Value::as_str) != Some("waiting") {
             continue;
         }
@@ -4309,11 +4325,6 @@ pub fn fire_due_usage_limit_recoveries() -> usize {
         let Some(recovery_id) = recovery.get("id").and_then(Value::as_str) else {
             continue;
         };
-        let epoch = recovery.get("policyEpoch").cloned().unwrap_or(Value::Null);
-        if epoch != settings.get("usageLimitRecoveryEpoch").cloned().unwrap_or(Value::Null) {
-            continue;
-        }
-        let now = iso_now_ms();
         let mut resume_cmd = Map::new();
         resume_cmd.insert("type".into(), json!("thread.usage-limit.resume"));
         resume_cmd.insert(
@@ -9563,7 +9574,18 @@ fn usage_limit_dispatch(command: &Map<String, Value>) -> Result<Value, WsErr> {
                 let goal_mismatch = rec_paused.is_some()
                     && (ctx.goal_paused_at.as_deref() != rec_paused
                         || ctx.goal_started_at != gs(&recovery, "goalStartedAt"));
+                let settings = crate::server_settings::current();
+                let policy_current = settings
+                    .get("autoResumeAfterUsageLimits")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+                    && gv(&recovery, "policyEpoch")
+                        == settings
+                            .get("usageLimitRecoveryEpoch")
+                            .cloned()
+                            .unwrap_or(Value::Null);
                 let stale = gv(&recovery, "policyEpoch") != gc("policyEpoch")
+                    || !policy_current
                     || ctx.archived_at.is_some()
                     || ctx.settled_at.is_some()
                     || ctx.parent_thread_id.is_some()
