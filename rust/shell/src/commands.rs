@@ -1475,6 +1475,16 @@ fn handle_goal_slash_message(
             }
         }
     }
+    if !attachment_names.is_empty() {
+        let restore = attachment_names.to_vec();
+        handle.update(move |s, _tx| {
+            for name in restore {
+                if !s.attachments.contains(&name) {
+                    s.attachments.push(name);
+                }
+            }
+        });
+    }
 }
 
 fn send_message(
