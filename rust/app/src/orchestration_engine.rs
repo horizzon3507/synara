@@ -9617,7 +9617,6 @@ fn apply_checkpoint_revert_projection(
     for table in [
         "projection_thread_activities",
         "projection_thread_proposed_plans",
-        "projection_pending_interactions",
     ] {
         let turn_ids: Vec<String> = conn
             .prepare(&format!(
@@ -9702,11 +9701,6 @@ fn apply_conversation_rollback_projection(
             params![thread_id, turn_id],
         )
         .map_err(|e| err(format!("rollback plans: {e}")))?;
-        conn.execute(
-            "DELETE FROM projection_pending_interactions WHERE thread_id=?1 AND turn_id=?2",
-            params![thread_id, turn_id],
-        )
-        .map_err(|e| err(format!("rollback pending interactions: {e}")))?;
     }
     conn.execute(
         "UPDATE projection_thread_messages SET text_event_sequence=?2 WHERE thread_id=?1",
@@ -13213,18 +13207,6 @@ fn replay_projection_event(
 }
 
 
-/// Destructive history edits are not idempotent against non-reset thread
-/// projections. Repair intentionally preserves existing thread rows (upstream
-/// does the same to avoid losing history unavailable in the event log), so an
-/// already-applied revert/rollback must not be interpreted a second time and
-/// delete interactions that were created after it.
-fn repair_replays_projection_event(event_type: &str) -> bool {
-    !matches!(
-        event_type,
-        "thread.reverted" | "thread.conversation-rolled-back"
-    )
-}
-
 fn repair_state() -> Result<Value, WsErr> {
     let conn = open_state_rw()?;
     conn.execute_batch("PRAGMA busy_timeout = 5000;")
@@ -13299,16 +13281,14 @@ fn repair_state() -> Result<Value, WsErr> {
             let metadata_json: String = row.get(5).map_err(|e| err(e.to_string()))?;
             let parsed: Value = serde_json::from_str(&payload_json).unwrap_or(Value::Null);
             let payload = payload_after_persisted_upcast(&event_type, &parsed, &metadata_json);
-            if repair_replays_projection_event(&event_type) {
-                replay_projection_event(
-                    &conn,
-                    &event_type,
-                    &stream_id,
-                    &payload,
-                    sequence,
-                    &occurred_at,
-                )?;
-            }
+            replay_projection_event(
+                &conn,
+                &event_type,
+                &stream_id,
+                &payload,
+                sequence,
+                &occurred_at,
+            )?;
         }
         Ok(())
     })();
@@ -15136,7 +15116,10 @@ mod checkpoint_revert_projection_tests {
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )
             .unwrap();
-        assert_eq!(scoped_counts, (0, 0, 0));
+        // Upstream history rewrites do not delete runtime pending-interaction
+        // rows: they are not fully reconstructible from the activity log. The
+        // row is hidden from counts because its request activity was removed.
+        assert_eq!(scoped_counts, (0, 0, 1));
         let summary: (Option<String>, Option<String>, Option<String>, i64, i64, String) = conn
             .query_row(
                 "SELECT latest_turn_id, latest_user_message_at, latest_human_message_at,                  has_actionable_proposed_plan, pending_approval_count, updated_at                  FROM projection_threads WHERE thread_id = 't'",
@@ -15235,6 +15218,98 @@ mod checkpoint_revert_projection_tests {
     }
 
     #[test]
+    fn replayed_revert_prunes_resurrected_history_without_erasing_interactions() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE projection_threads (
+              thread_id TEXT PRIMARY KEY,
+              latest_turn_id TEXT,
+              latest_user_message_at TEXT,
+              latest_human_message_at TEXT,
+              has_actionable_proposed_plan INTEGER,
+              pending_approval_count INTEGER,
+              pending_user_input_count INTEGER,
+              updated_at TEXT
+            );
+            CREATE TABLE projection_turns (
+              thread_id TEXT, turn_id TEXT, pending_message_id TEXT,
+              assistant_message_id TEXT, state TEXT, requested_at TEXT,
+              checkpoint_turn_count INTEGER
+            );
+            CREATE TABLE projection_thread_messages (
+              thread_id TEXT, message_id TEXT, turn_id TEXT, role TEXT,
+              created_at TEXT, updated_at TEXT, dispatch_origin TEXT, source TEXT
+            );
+            CREATE TABLE message_text_chunks (thread_id TEXT, message_id TEXT);
+            CREATE TABLE message_text_segments (thread_id TEXT, message_id TEXT);
+            CREATE TABLE projection_thread_activities (
+              thread_id TEXT, turn_id TEXT, kind TEXT, payload_json TEXT
+            );
+            CREATE TABLE projection_thread_proposed_plans (
+              thread_id TEXT, turn_id TEXT, implemented_at TEXT,
+              updated_at TEXT, plan_id TEXT
+            );
+            CREATE TABLE projection_pending_interactions (
+              thread_id TEXT, turn_id TEXT, interaction_kind TEXT,
+              request_id TEXT, status TEXT
+            );",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO projection_threads VALUES              ('t', NULL, NULL, NULL, 0, 0, 0, 'old')",
+            [],
+        )
+        .unwrap();
+        conn.execute_batch(
+            "INSERT INTO projection_turns VALUES
+              ('t', 'turn-1', 'u1', 'a1', 'completed', 't1', 1),
+              ('t', 'turn-2', 'u2', 'a2', 'completed', 't2', 2),
+              ('t', 'turn-post', 'u-post', 'a-post', 'completed', 't3', 2);
+             INSERT INTO projection_thread_messages VALUES
+              ('t', 'u1', 'turn-1', 'user', 't1', 't1', 'user', 'native'),
+              ('t', 'a1', 'turn-1', 'assistant', 't1a', 't1a', NULL, 'native'),
+              ('t', 'u2', 'turn-2', 'user', 't2', 't2', 'user', 'native'),
+              ('t', 'a2', 'turn-2', 'assistant', 't2a', 't2a', NULL, 'native');
+             INSERT INTO projection_pending_interactions VALUES
+              ('t', 'turn-post', 'approval', 'approval-post', 'pending');",
+        )
+        .unwrap();
+
+        // Repair preserves rows and replays original message/turn events before
+        // the old revert. Simulate those resurrected rows, then reapply the
+        // destructive event exactly as ordered repair replay now does.
+        apply_checkpoint_revert_projection(&conn, "t", 1, "first-revert").unwrap();
+        conn.execute_batch(
+            "INSERT OR REPLACE INTO projection_turns VALUES
+              ('t', 'turn-2', 'u2', 'a2', 'completed', 't2', 2);
+             INSERT OR REPLACE INTO projection_thread_messages VALUES
+              ('t', 'u2', 'turn-2', 'user', 't2', 't2', 'user', 'native'),
+              ('t', 'a2', 'turn-2', 'assistant', 't2a', 't2a', NULL, 'native');",
+        )
+        .unwrap();
+        apply_checkpoint_revert_projection(&conn, "t", 1, "repair-revert").unwrap();
+
+        let remaining_messages: Vec<String> = conn
+            .prepare(
+                "SELECT message_id FROM projection_thread_messages                  WHERE thread_id = 't' AND message_id IN ('u2', 'a2')",
+            )
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert!(remaining_messages.is_empty());
+        let pending: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM projection_pending_interactions                  WHERE thread_id = 't' AND request_id = 'approval-post'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(pending, 1);
+    }
+
+    #[test]
     fn failed_revert_projection_rolls_back_completion_events() {
         let conn = rusqlite::Connection::open_in_memory().unwrap();
         conn.execute_batch(
@@ -15285,14 +15360,6 @@ mod checkpoint_revert_projection_tests {
         assert_eq!(counts, (0, 0, 0, 0));
     }
 
-    #[test]
-    fn repair_skips_non_idempotent_history_rewrites() {
-        assert!(!super::repair_replays_projection_event("thread.reverted"));
-        assert!(!super::repair_replays_projection_event(
-            "thread.conversation-rolled-back"
-        ));
-        assert!(super::repair_replays_projection_event("thread.message-sent"));
-    }
 }
 
 #[cfg(test)]
