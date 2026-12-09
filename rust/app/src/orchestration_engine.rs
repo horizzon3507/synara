@@ -11448,20 +11448,30 @@ pub fn recover_orphaned_turns() -> (Vec<String>, Vec<String>) {
         affected_threads.insert(thread_id.clone());
     }
 
+    let orphan_turn_threads: std::collections::HashSet<String> = orphans
+        .iter()
+        .map(|(thread_id, _)| thread_id.clone())
+        .collect();
+
     // Any session that still looks active is orphaned for the same reason,
     // even when its turn row is missing or already settled (crash between
     // finalize steps).
-    let stuck_sessions: Vec<(String, Option<String>, Option<String>)> = conn
+    let stuck_sessions: Vec<(String, String, Option<String>, Option<String>, Option<String>, Option<String>)> = conn
         .prepare(
-            "SELECT thread_id, runtime_mode, provider_name FROM projection_thread_sessions              WHERE status IN ('starting', 'running')                 OR (status != 'error' AND active_turn_id IS NOT NULL)",
+            "SELECT thread_id, status, active_turn_id, runtime_mode, provider_name, last_error \
+             FROM projection_thread_sessions \
+             WHERE status IN ('starting', 'running') OR active_turn_id IS NOT NULL",
         )
         .and_then(|mut stmt| {
             let rows = stmt
                 .query_map([], |r| {
                     Ok((
                         r.get::<_, String>(0)?,
-                        r.get::<_, Option<String>>(1)?,
+                        r.get::<_, String>(1)?,
                         r.get::<_, Option<String>>(2)?,
+                        r.get::<_, Option<String>>(3)?,
+                        r.get::<_, Option<String>>(4)?,
+                        r.get::<_, Option<String>>(5)?,
                     ))
                 })?
                 .filter_map(|row| row.ok())
@@ -11469,10 +11479,19 @@ pub fn recover_orphaned_turns() -> (Vec<String>, Vec<String>) {
             Ok(rows)
         })
         .unwrap_or_default();
-    for (thread_id, runtime_mode, provider_name) in &stuck_sessions {
+    for (thread_id, status, active_turn_id, runtime_mode, provider_name, last_error) in &stuck_sessions {
+        let preserve_error = status == "error"
+            && active_turn_id.is_some()
+            && !orphan_turn_threads.contains(thread_id);
+        let next_status = if preserve_error { status.as_str() } else { "interrupted" };
+        let next_error = if preserve_error {
+            last_error.clone().map_or(Value::Null, Value::String)
+        } else {
+            Value::Null
+        };
         let _ = conn.execute(
-            "UPDATE projection_thread_sessions              SET status = 'interrupted', active_turn_id = NULL, last_error = NULL, updated_at = ?2              WHERE thread_id = ?1",
-            params![thread_id, now],
+            "UPDATE projection_thread_sessions              SET status = ?2, active_turn_id = NULL, last_error = ?3, updated_at = ?4              WHERE thread_id = ?1",
+            params![thread_id, next_status, json_to_sql(&next_error), now],
         );
         affected_threads.insert(thread_id.clone());
         let _ = crate::acp_runner::append_event(
@@ -11484,11 +11503,11 @@ pub fn recover_orphaned_turns() -> (Vec<String>, Vec<String>) {
                 "threadId": thread_id,
                 "session": {
                     "threadId": thread_id,
-                    "status": "interrupted",
+                    "status": next_status,
                     "providerName": provider_name,
                     "activeTurnId": null,
                     "runtimeMode": runtime_mode,
-                    "lastError": null,
+                    "lastError": next_error,
                     "updatedAt": now,
                 },
             }),
