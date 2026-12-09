@@ -210,15 +210,23 @@ fn open_worktree_instance_lock(path: &Path) -> Option<std::fs::File> {
     }
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
-    if metadata.is_none() {
-        // Existing locks are never written, so a read-only shared lock still
-        // coordinates creation. Only the initial creator needs write access.
-        options.write(true).create(true);
-    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
         options.custom_flags(libc::O_NOFOLLOW);
+    }
+    if metadata.is_none() {
+        options.write(true).create(true);
+        return options.open(path).ok();
+    }
+    // Prefer a writable existing lock: NFS implementations can require a
+    // write handle for an exclusive lock. Shared checkouts fall back to the
+    // read-only handle, which is enough on local filesystems because the
+    // lock contents are never written.
+    let mut writable = options.clone();
+    writable.write(true);
+    if let Ok(file) = writable.open(path) {
+        return Some(file);
     }
     options.open(path).ok()
 }
