@@ -9223,22 +9223,39 @@ fn write_usage_limit_recovery_patch(conn: &Connection, thread_id: &str, patch: V
             }
         })
         .unwrap_or(None);
-    let _ = conn.execute(
-        "UPDATE projection_threads SET usage_limit_recovery_json = ?2, updated_at = ?3 \
-         WHERE thread_id = ?1",
-        params![thread_id, sql_value, now],
-    );
-    let _ = crate::acp_runner::append_event(
-        conn,
-        thread_id,
-        "thread.meta-updated",
-        &now,
-        json!({
-            "threadId": thread_id,
-            "updatedAt": now,
-            "usageLimitRecovery": patch.get("usageLimitRecovery").cloned().unwrap_or(Value::Null),
-        }),
-    );
+    let result = (|| -> Result<(), WsErr> {
+        conn.execute_batch("BEGIN IMMEDIATE")
+            .map_err(|e| err(format!("begin usage recovery patch: {e}")))?;
+        conn.execute(
+            "UPDATE projection_threads SET usage_limit_recovery_json = ?2, updated_at = ?3 \
+             WHERE thread_id = ?1",
+            params![thread_id, sql_value, now],
+        )
+        .map_err(|e| err(format!("usage recovery projection: {e}")))?;
+        crate::acp_runner::append_event_in_transaction(
+            conn,
+            thread_id,
+            "thread.meta-updated",
+            &now,
+            json!({
+                "threadId": thread_id,
+                "updatedAt": now,
+                "usageLimitRecovery": patch.get("usageLimitRecovery").cloned().unwrap_or(Value::Null),
+            }),
+        )
+    })();
+    match result {
+        Ok(()) => {
+            if let Err(error) = conn.execute_batch("COMMIT") {
+                let _ = conn.execute_batch("ROLLBACK");
+                eprintln!("usage recovery patch commit failed for {thread_id}: {error}");
+            }
+        }
+        Err(error) => {
+            let _ = conn.execute_batch("ROLLBACK");
+            eprintln!("usage recovery patch failed for {thread_id}: {}", error.0);
+        }
+    }
 }
 
 /// Provider runners call this when the hidden recovery continuation receives
