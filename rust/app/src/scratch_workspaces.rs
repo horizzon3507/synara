@@ -110,6 +110,10 @@ pub(crate) fn scratch_workspaces_root() -> Option<PathBuf> {
     home_dir().map(|home| scratch_workspaces_root_in_home(&home))
 }
 
+fn legacy_scratch_workspaces_root() -> PathBuf {
+    std::env::temp_dir().join(SCRATCH_WORKSPACES_DIRNAME)
+}
+
 #[cfg(unix)]
 fn existing_private_dir(path: &Path) -> bool {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
@@ -129,6 +133,92 @@ fn existing_private_dir(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
+#[cfg(unix)]
+fn open_owned_real_dir(path: &Path) -> Option<std::fs::File> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY)
+        .open(path)
+        .ok()?;
+    let metadata = file.metadata().ok()?;
+    if !metadata.is_dir() || metadata.uid() != unsafe { libc::getuid() } {
+        return None;
+    }
+    Some(file)
+}
+
+#[cfg(unix)]
+fn same_open_directory_identity(file: &std::fs::File, path: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+
+    let Ok(opened) = file.metadata() else {
+        return false;
+    };
+    let Ok(current) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    current.is_dir()
+        && !current.file_type().is_symlink()
+        && current.dev() == opened.dev()
+        && current.ino() == opened.ino()
+}
+
+#[cfg(unix)]
+fn repair_owned_scratch_workspace(workspace: &Path) -> Option<()> {
+    use std::os::fd::AsRawFd;
+
+    let file = open_owned_real_dir(workspace)?;
+    // Chmod the opened inode, never a path that a local agent may have swapped
+    // for a symlink after validation.
+    if unsafe { libc::fchmod(file.as_raw_fd(), 0o700) } != 0 {
+        return None;
+    }
+    same_open_directory_identity(&file, workspace).then_some(())
+}
+
+#[cfg(not(unix))]
+fn repair_owned_scratch_workspace(workspace: &Path) -> Option<()> {
+    existing_private_dir(workspace).then_some(())
+}
+
+#[cfg(unix)]
+fn secure_owned_legacy_root(root: &Path) -> bool {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::PermissionsExt;
+
+    let Some(file) = open_owned_real_dir(root) else {
+        return false;
+    };
+    let Ok(metadata) = file.metadata() else {
+        return false;
+    };
+    let mode = metadata.permissions().mode();
+    if mode & 0o022 != 0 && mode & 0o1000 == 0 {
+        // Legacy roots lived in shared temp directories. Preserve multi-user
+        // access where it existed, but add the sticky bit so another user
+        // cannot replace this user's workspace entry after validation.
+        if unsafe { libc::fchmod(file.as_raw_fd(), (mode & 0o7777) | 0o1000) } != 0 {
+            return false;
+        }
+    }
+    same_open_directory_identity(&file, root)
+}
+
+#[cfg(not(unix))]
+fn secure_owned_legacy_root(root: &Path) -> bool {
+    existing_private_dir(root)
+}
+
+fn repair_legacy_scratch_workspace(legacy_root: &Path, workspace_segment: &str) -> Option<PathBuf> {
+    if !secure_owned_legacy_root(legacy_root) {
+        return None;
+    }
+    let workspace = legacy_root.join(workspace_segment);
+    repair_owned_scratch_workspace(&workspace).map(|_| workspace)
+}
+
 fn existing_thread_workspace_in_home(thread_id: &str, home: &Path) -> Option<PathBuf> {
     let cache = cache_root(home);
     let owner_container = cache.join(format!(".synara-{}", owner_segment(home)));
@@ -142,17 +232,32 @@ fn existing_thread_workspace_in_home(thread_id: &str, home: &Path) -> Option<Pat
     Some(workspace)
 }
 
+fn existing_thread_workspace_with_legacy(
+    thread_id: &str,
+    home: &Path,
+    legacy_root: Option<&Path>,
+) -> Option<PathBuf> {
+    let segment = workspace_segment(thread_id);
+    if let Some(legacy_root) = legacy_root
+        && let Some(workspace) = repair_legacy_scratch_workspace(legacy_root, &segment)
+    {
+        return Some(workspace);
+    }
+    existing_thread_workspace_in_home(thread_id, home)
+}
+
 /// Return the thread scratch cwd only when it already exists as a valid
 /// private workspace. Unlike `ensure_thread_workspace`, this never creates a
 /// directory merely because a read or checkpoint operation looked at a chat.
 pub(crate) fn existing_thread_workspace(thread_id: &str) -> Option<PathBuf> {
     let home = home_dir()?;
-    existing_thread_workspace_in_home(thread_id, &home)
+    existing_thread_workspace_with_legacy(thread_id, &home, Some(&legacy_scratch_workspaces_root()))
 }
 
 #[cfg(unix)]
 fn ensure_private_dir(path: &Path) -> std::io::Result<()> {
-    use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::DirBuilderExt;
 
     if let Ok(metadata) = std::fs::symlink_metadata(path) {
         if metadata.file_type().is_symlink() || !metadata.is_dir() {
@@ -161,21 +266,22 @@ fn ensure_private_dir(path: &Path) -> std::io::Result<()> {
                 "scratch path is not an owned real directory",
             ));
         }
-        if metadata.uid() != unsafe { libc::getuid() } {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::PermissionDenied,
-                "scratch path is owned by another user",
-            ));
-        }
     } else {
         std::fs::DirBuilder::new()
             .recursive(true)
             .mode(0o700)
             .create(path)?;
     }
-    let mut permissions = std::fs::metadata(path)?.permissions();
-    permissions.set_mode(0o700);
-    std::fs::set_permissions(path, permissions)
+    let file = open_owned_real_dir(path).ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "scratch path is not an owned real directory",
+        )
+    })?;
+    if unsafe { libc::fchmod(file.as_raw_fd(), 0o700) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 #[cfg(not(unix))]
@@ -207,14 +313,36 @@ fn ensure_thread_workspace_in_home(thread_id: &str, home: &Path) -> Option<PathB
     Some(workspace)
 }
 
+fn ensure_thread_workspace_with_legacy(
+    thread_id: &str,
+    home: &Path,
+    legacy_root: Option<&Path>,
+) -> Option<PathBuf> {
+    let segment = workspace_segment(thread_id);
+    if let Some(legacy_root) = legacy_root
+        && let Some(workspace) = repair_legacy_scratch_workspace(legacy_root, &segment)
+    {
+        return Some(workspace);
+    }
+    ensure_thread_workspace_in_home(thread_id, home)
+}
+
 pub(crate) fn ensure_thread_workspace(thread_id: &str) -> Option<PathBuf> {
     let home = home_dir()?;
-    ensure_thread_workspace_in_home(thread_id, &home)
+    ensure_thread_workspace_with_legacy(thread_id, &home, Some(&legacy_scratch_workspaces_root()))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn scratch_test_base(name: &str) -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "synara-scratch-{name}-{}-{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default()
+        ))
+    }
 
     #[test]
     fn scratch_path_is_private_per_thread_and_deterministic() {
@@ -229,7 +357,6 @@ mod tests {
         assert!(text.contains(SCRATCH_WORKSPACES_DIRNAME));
         assert!(!text.contains("thread/one"));
     }
-
 
     #[test]
     fn scratch_cache_root_is_flavor_isolated() {
@@ -283,6 +410,110 @@ mod tests {
             workspace,
             ensure_thread_workspace_in_home("thread/one", &home).unwrap()
         );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reused_private_workspace_permissions_are_tightened() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let base = scratch_test_base("tighten");
+        let home = base.join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let workspace = ensure_thread_workspace_in_home("thread/reused", &home)
+            .expect("scratch workspace created");
+        std::fs::set_permissions(&workspace, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        assert_eq!(
+            ensure_thread_workspace_in_home("thread/reused", &home),
+            Some(workspace.clone())
+        );
+        assert_eq!(
+            std::fs::metadata(&workspace).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn legacy_workspace_is_securely_reused() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let base = scratch_test_base("legacy");
+        let home = base.join("home");
+        let legacy_root = base.join("legacy").join(SCRATCH_WORKSPACES_DIRNAME);
+        let segment = workspace_segment("thread/legacy");
+        let legacy_workspace = legacy_root.join(&segment);
+        std::fs::create_dir_all(&legacy_workspace).unwrap();
+        std::fs::write(legacy_workspace.join("resume.txt"), "preserved").unwrap();
+        std::fs::set_permissions(&legacy_root, std::fs::Permissions::from_mode(0o777)).unwrap();
+        std::fs::set_permissions(&legacy_workspace, std::fs::Permissions::from_mode(0o755))
+            .unwrap();
+
+        let workspace =
+            ensure_thread_workspace_with_legacy("thread/legacy", &home, Some(&legacy_root))
+                .expect("legacy workspace reused");
+
+        assert_eq!(workspace, legacy_workspace);
+        assert_eq!(
+            std::fs::read_to_string(workspace.join("resume.txt")).unwrap(),
+            "preserved"
+        );
+        assert_eq!(
+            std::fs::metadata(&legacy_root)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o1777,
+            0o1777
+        );
+        assert_eq!(
+            std::fs::metadata(&workspace).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn legacy_root_symlink_falls_back_to_private_workspace() {
+        use std::os::unix::fs::symlink;
+
+        let base = scratch_test_base("legacy-symlink");
+        let home = base.join("home");
+        let redirected = base.join("redirected");
+        let legacy_root = base.join("legacy-link");
+        std::fs::create_dir_all(&redirected).unwrap();
+        symlink(&redirected, &legacy_root).unwrap();
+
+        let workspace =
+            ensure_thread_workspace_with_legacy("thread/legacy-symlink", &home, Some(&legacy_root))
+                .expect("private workspace created");
+
+        assert_eq!(
+            workspace,
+            scratch_workspace_path("thread/legacy-symlink", &home)
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reused_workspace_symlink_is_refused() {
+        use std::os::unix::fs::symlink;
+
+        let base = scratch_test_base("workspace-symlink");
+        let home = base.join("home");
+        let workspace = ensure_thread_workspace_in_home("thread/symlinked", &home)
+            .expect("scratch workspace created");
+        let redirected = base.join("redirected");
+        std::fs::create_dir_all(&redirected).unwrap();
+        std::fs::remove_dir_all(&workspace).unwrap();
+        symlink(&redirected, &workspace).unwrap();
+
+        assert!(ensure_thread_workspace_in_home("thread/symlinked", &home).is_none());
         let _ = std::fs::remove_dir_all(&base);
     }
 }
