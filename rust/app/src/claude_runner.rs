@@ -1304,11 +1304,7 @@ fn run_turn(thread_id: &str, message_id: &str, text: &str, cwd: &str) -> Result<
     let selected_model = selected_claude_model(&model_selection);
     let selected_effort = selected_claude_effort(&model_selection);
     let selected_settings = selected_claude_settings(&model_selection);
-    let cwd = if !cwd.is_empty() && std::path::Path::new(cwd).is_dir() {
-        cwd.to_string()
-    } else {
-        std::env::var("HOME").unwrap_or_else(|_| "/".to_string())
-    };
+    let cwd = cwd.to_string();
     let launch_key = format!(
         "{}|{}|{}|{}|{}|{}",
         claude_binary(),

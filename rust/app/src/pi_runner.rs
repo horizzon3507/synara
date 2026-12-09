@@ -515,11 +515,7 @@ fn run_turn(thread_id: &str, message_id: &str, text: &str, cwd: &str) -> Result<
         &json!({"threadId": thread_id, "status": "running", "providerName": "pi", "activeTurnId": turn_id, "runtimeMode": turn_runtime_mode, "lastError": null, "updatedAt": now}),
     )?;
 
-    let cwd = if !cwd.is_empty() && std::path::Path::new(cwd).is_dir() {
-        cwd.to_string()
-    } else {
-        std::env::var("HOME").unwrap_or_else(|_| "/".to_string())
-    };
+    let cwd = cwd.to_string();
     let model_selection = conn
         .query_row(
             "SELECT model_selection_json FROM projection_threads WHERE thread_id = ?1",

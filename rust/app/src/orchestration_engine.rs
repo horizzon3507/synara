@@ -8,7 +8,7 @@
 
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Map, Value, json};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crate::todo::{WsErr, iso_from_ms, iso_now_ms, state_dir};
 
@@ -3008,6 +3008,10 @@ pub(crate) fn resolve_thread_workspace_cwd(
     })
 }
 
+fn existing_provider_workspace(cwd: String) -> Option<String> {
+    (!cwd.is_empty() && Path::new(&cwd).is_dir()).then_some(cwd)
+}
+
 /// Provider launches need a concrete cwd even when a folderless Home chat has
 /// no workspace yet. Upstream leaves cwd unset and the provider layer assigns
 /// the per-thread scratch workspace; the Rust runners already require a path,
@@ -3016,10 +3020,14 @@ pub(crate) fn resolve_thread_provider_cwd(
     conn: &rusqlite::Connection,
     thread_id: &str,
 ) -> Option<String> {
-    resolve_thread_workspace_cwd(conn, thread_id).or_else(|| {
-        crate::scratch_workspaces::ensure_thread_workspace(thread_id)
-            .map(|path| path.to_string_lossy().into_owned())
-    })
+    match resolve_thread_workspace_cwd(conn, thread_id) {
+        // A deleted project/worktree must fail closed. Falling back to HOME or
+        // silently retargeting the scratch workspace would let an agent write
+        // outside the workspace the user approved for the thread.
+        Some(cwd) => existing_provider_workspace(cwd),
+        None => crate::scratch_workspaces::ensure_thread_workspace(thread_id)
+            .map(|path| path.to_string_lossy().into_owned()),
+    }
 }
 
 /// Upstream threadResumePreconditionViolation: the precondition holds only
@@ -3198,6 +3206,21 @@ fn thread_turn_start(command: &Map<String, Value>) -> Result<Value, WsErr> {
     let should_queue = row.parent_thread_id.is_none()
         && (row.claude_cache_review.is_some() || (provider_turn_live && !native_steer));
     let starts_new_turn = !native_steer;
+
+    let uses_supported_provider = active_provider.as_deref().is_some_and(|provider| {
+        crate::codex_runner::supports_provider(provider)
+            || crate::claude_runner::supports_provider(provider)
+            || crate::opencode_runner::supports_provider(provider)
+            || crate::pi_runner::supports_provider(provider)
+            || crate::commandcode_runner::supports_provider(provider)
+            || crate::acp_runner::supports_provider(provider)
+    });
+    if uses_supported_provider
+        && !native_steer
+        && resolve_thread_provider_cwd(&conn, &thread_id).is_none()
+    {
+        return Err(err("This thread's workspace is no longer available."));
+    }
 
     let mut events: Vec<OutEvent> = Vec::new();
     if dispatch_origin == "user"
@@ -10649,7 +10672,7 @@ mod runtime_mode_tests {
 mod workspace_resolution_tests {
     use super::{
         insert_pending_turn_start_if_missing, mark_started_without_git_workspace,
-        resolve_thread_workspace_cwd_values,
+        resolve_thread_provider_cwd, resolve_thread_workspace_cwd_values, uuid_v4,
     };
 
     #[test]
@@ -10779,6 +10802,34 @@ mod workspace_resolution_tests {
             ),
             Some("/repo/.synara/worktrees/thread".to_string())
         );
+    }
+
+    #[test]
+    fn deleted_project_workspace_does_not_fall_back_to_scratch_or_home() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE projection_threads (
+              thread_id TEXT, project_id TEXT, env_mode TEXT, worktree_path TEXT, working_directory TEXT
+            );
+            CREATE TABLE projection_projects (
+              project_id TEXT, kind TEXT, workspace_root TEXT
+            );",
+        )
+        .unwrap();
+        let missing = format!("/synara-missing-workspace-{}", uuid_v4());
+        conn.execute(
+            "INSERT INTO projection_projects (project_id, kind, workspace_root) VALUES ('p', 'project', ?1)",
+            [&missing],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO projection_threads \
+             (thread_id, project_id, env_mode, worktree_path, working_directory) \
+             VALUES ('t', 'p', 'local', NULL, NULL)",
+            [],
+        )
+        .unwrap();
+        assert_eq!(resolve_thread_provider_cwd(&conn, "t"), None);
     }
 }
 

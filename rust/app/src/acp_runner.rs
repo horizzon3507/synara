@@ -4440,17 +4440,7 @@ fn run_turn(
         }),
     )?;
 
-    let cwd = if !cwd.is_empty() && !std::path::Path::new(&cwd).is_dir() {
-        eprintln!("acp_runner: workspace missing on disk: {cwd} — falling back to home");
-        std::env::var("HOME").unwrap_or_default()
-    } else {
-        cwd.to_string()
-    };
-    let cwd = if cwd.is_empty() {
-        std::env::var("HOME").unwrap_or_else(|_| "/".to_string())
-    } else {
-        cwd
-    };
+    let cwd = cwd.to_string();
     let model_value: Value = conn
         .query_row(
             "SELECT model_selection_json FROM projection_threads WHERE thread_id = ?1",
