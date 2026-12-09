@@ -586,19 +586,6 @@ fn capture_tree_at_head(cwd: &Path, reference: &str) -> Result<Option<String>, W
     Ok(Some(commit_id))
 }
 
-/// Spawn the capture off the caller thread; capture cost scales with
-/// worktree size and must not block provider turn teardown.
-pub(crate) fn spawn_capture_with_status(
-    thread_id: String,
-    turn_id: String,
-    root: PathBuf,
-    checkpoint_status: &'static str,
-) {
-    std::thread::spawn(move || {
-        capture_turn_checkpoint_with_status(&thread_id, &turn_id, root, checkpoint_status);
-    });
-}
-
 /// Restore the worktree to the checkpoint recorded for `turn_count`, then
 /// report completion through the internal command channel so the projection
 /// lifecycle matches upstream (`checkpoint.revert.succeeded` /

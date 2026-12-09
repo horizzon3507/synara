@@ -377,11 +377,13 @@ pub(crate) fn set_turn_state(
     .map_err(|e| err(format!("message settle: {e}")))?;
     if let Some((root, since)) = format_context {
         crate::turn_format::spawn_after_turn(root.clone(), since);
-        // Capture the terminal workspace checkpoint for every provider state,
-        // mirroring upstream CheckpointReactor's provider-independent trigger.
-        crate::checkpointing::spawn_capture_with_status(
-            thread_id.to_string(),
-            turn_id.to_string(),
+        // Capture the terminal workspace checkpoint synchronously for every
+        // provider state. Upstream can wait through its workspace lease; this
+        // port has no lease yet, and queued turns must not start (and mutate
+        // the tree) before the terminal snapshot and turn count are durable.
+        crate::checkpointing::capture_turn_checkpoint_with_status(
+            thread_id,
+            turn_id,
             root,
             crate::checkpointing::status_for_terminal_turn_state(state),
         );
