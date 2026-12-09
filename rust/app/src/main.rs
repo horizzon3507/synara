@@ -342,10 +342,20 @@ async fn main() {
         if cancelled_secret_requests > 0 {
             eprintln!("startup recovery: cancelled {cancelled_secret_requests} orphaned secret request(s)");
         }
+        // An explicit quit-resume record takes precedence over crash capture,
+        // exactly as upstream: including an unreadable/invalid record. The
+        // orphan turns are still settled below, and the record consumer applies
+        // its own preconditions before dispatching continuations.
+        let quit_resume_record_pending = std::path::PathBuf::from(todo::state_dir())
+            .join("quit-resume.json")
+            .exists();
         let (orphans, pending_decision_threads) = orchestration_engine::recover_orphaned_turns();
         if !orphans.is_empty() {
-            let crash_resumed =
-                orchestration_engine::resume_orphaned_turns(&orphans, &pending_decision_threads);
+            let crash_resumed = if quit_resume_record_pending {
+                0
+            } else {
+                orchestration_engine::resume_orphaned_turns(&orphans, &pending_decision_threads)
+            };
             eprintln!(
                 "startup recovery: settled {} orphaned thread(s), resumed {crash_resumed}",
                 orphans.len()
