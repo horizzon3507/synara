@@ -377,8 +377,8 @@ fn changed_files(cwd: &Path, from_ref: &str, to_ref: &str) -> Vec<Value> {
             .filter(|part| !part.is_empty())
             .collect()
     }
-    fn utf8(part: &[u8]) -> Option<&str> {
-        std::str::from_utf8(part).ok()
+    fn lossy(part: &[u8]) -> String {
+        String::from_utf8_lossy(part).into_owned()
     }
 
     let mut kinds: std::collections::HashMap<String, String> = std::collections::HashMap::new();
@@ -387,10 +387,7 @@ fn changed_files(cwd: &Path, from_ref: &str, to_ref: &str) -> Vec<Value> {
             let parts = zparts(&o.stdout);
             let mut index = 0;
             while index < parts.len() {
-                let Some(status) = utf8(parts[index]) else {
-                    index += 1;
-                    continue;
-                };
+                let status = lossy(parts[index]);
                 let mut chars = status.chars();
                 let kind = match chars.next() {
                     Some('A') => "added",
@@ -404,17 +401,15 @@ fn changed_files(cwd: &Path, from_ref: &str, to_ref: &str) -> Vec<Value> {
                     if index + 2 >= parts.len() {
                         break;
                     }
-                    if let Some(path) = utf8(parts[index + 2]) {
-                        kinds.insert(path.to_string(), kind.to_string());
-                    }
+                    let path = lossy(parts[index + 2]);
+                    kinds.insert(path, kind.to_string());
                     index += 3;
                 } else {
                     if index + 1 >= parts.len() {
                         break;
                     }
-                    if let Some(path) = utf8(parts[index + 1]) {
-                        kinds.insert(path.to_string(), kind.to_string());
-                    }
+                    let path = lossy(parts[index + 1]);
+                    kinds.insert(path, kind.to_string());
                     index += 2;
                 }
             }
@@ -427,10 +422,7 @@ fn changed_files(cwd: &Path, from_ref: &str, to_ref: &str) -> Vec<Value> {
             let mut rows: Vec<(String, i64, i64)> = Vec::new();
             let mut index = 0;
             while index < parts.len() {
-                let Some(header) = utf8(parts[index]) else {
-                    index += 1;
-                    continue;
-                };
+                let header = lossy(parts[index]);
                 let mut cols = header.splitn(3, '\t');
                 let (Some(adds), Some(dels), Some(path)) = (cols.next(), cols.next(), cols.next())
                 else {
@@ -448,9 +440,8 @@ fn changed_files(cwd: &Path, from_ref: &str, to_ref: &str) -> Vec<Value> {
                     if index + 2 >= parts.len() {
                         break;
                     }
-                    if let Some(path) = utf8(parts[index + 2]) {
-                        rows.push((path.to_string(), additions, deletions));
-                    }
+                    let path = lossy(parts[index + 2]);
+                    rows.push((path, additions, deletions));
                     index += 3;
                 }
             }
@@ -1442,6 +1433,28 @@ exit 0
         )
         .unwrap();
         assert!(diff.contains("live edit"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_utf8_file_names_are_lossy_but_not_dropped() {
+        use std::os::unix::ffi::OsStringExt;
+
+        let dir = temp_repo();
+        let baseline = ref_for_turn_start("t", "turn");
+        capture(&dir, &baseline).unwrap();
+        let name = std::ffi::OsString::from_vec(vec![b'b', b'a', b'd', 0xff, b'.', b't', b'x', b't']);
+        std::fs::write(dir.join(name), "non utf8").unwrap();
+        let target = ref_for_turn("t", 1);
+        capture(&dir, &target).unwrap();
+
+        let files = changed_files(&dir, &baseline, &target);
+
+        assert_eq!(files.len(), 1, "{files:?}");
+        let path = files[0]["path"].as_str().unwrap();
+        assert!(path.contains('\u{fffd}'), "{path}");
+        assert_eq!(files[0]["kind"], "added");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
