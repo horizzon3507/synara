@@ -4039,7 +4039,12 @@ fn start_hidden_resume_provider_turn(
             }
         }),
     );
-    let message_id = format!("resume-{command_id}");
+    let message_id = command
+        .get("messageId")
+        .and_then(Value::as_str)
+        .filter(|message_id| !message_id.trim().is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("resume-{command_id}"));
     let mut turn_ev = out_event(
         "thread.turn-start-requested",
         thread_id,
@@ -4079,6 +4084,8 @@ fn start_hidden_resume_provider_turn(
             "Thread '{thread_id}' has no workspace to resume in."
         )));
     };
+    insert_pending_turn_start_if_missing(conn, thread_id, &message_id, created_at)
+        .map_err(|error| err(format!("record hidden resume turn: {}", error.0)))?;
     capture_pre_turn_checkpoint(conn, thread_id, &message_id, &cwd);
     let provider_text = with_provider_goal_prompt(conn, thread_id, continuation);
     if crate::codex_runner::supports_provider(provider) {
