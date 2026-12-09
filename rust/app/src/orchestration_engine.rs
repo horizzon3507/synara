@@ -1384,6 +1384,7 @@ pub fn handle(tag: &str, payload: &Value) -> Result<Value, WsErr> {
                     ],
                 )
                 .map_err(|e| err(format!("resolve approval: {e}")))?;
+                refresh_pending_interaction_counts(&conn, &tid);
                 let _ = crate::computer_approval::gate().respond(
                     &tid,
                     &rid,
@@ -1456,6 +1457,7 @@ pub fn handle(tag: &str, payload: &Value) -> Result<Value, WsErr> {
                     ],
                 )
                 .map_err(|e| err(format!("resolve user-input: {e}")))?;
+                refresh_pending_interaction_counts(&conn, &tid);
             }
             let drain_thread = s(command, "threadId");
             let result = thread_simple(command, "thread.user-input-response-requested");
@@ -1725,6 +1727,13 @@ fn commit_events(conn: &Connection, events: &[OutEvent], command_id: &str) -> Re
 }
 
 /// UPDATE projection_threads SET col=?, ... WHERE thread_id=?
+pub(crate) fn refresh_pending_interaction_counts(conn: &Connection, thread_id: &str) {
+    let _ = conn.execute(
+        "UPDATE projection_threads SET          pending_approval_count = (           SELECT COUNT(*) FROM projection_pending_interactions            WHERE thread_id = ?1 AND interaction_kind = 'approval' AND status = 'pending'         ),          pending_user_input_count = (           SELECT COUNT(*) FROM projection_pending_interactions            WHERE thread_id = ?1 AND interaction_kind = 'userInput' AND status = 'pending'         )          WHERE thread_id = ?1",
+        params![thread_id],
+    );
+}
+
 fn update_projection(
     conn: &Connection,
     thread_id: &str,
@@ -13264,6 +13273,56 @@ mod workspace_resolution_tests {
                 "thread.activity-appended".to_string()
             ]
         );
+    }
+}
+
+#[cfg(test)]
+mod pending_interaction_count_tests {
+    use super::*;
+
+    #[test]
+    fn refresh_counts_only_open_interactions() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE projection_threads (
+              thread_id TEXT PRIMARY KEY,
+              pending_approval_count INTEGER NOT NULL DEFAULT 0,
+              pending_user_input_count INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE TABLE projection_pending_interactions (
+              interaction_kind TEXT,
+              request_id TEXT,
+              thread_id TEXT,
+              status TEXT
+            );",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO projection_threads VALUES ('t', 0, 0)",
+            [],
+        )
+        .unwrap();
+        for (kind, request_id, status) in [
+            ("approval", "a-open", "pending"),
+            ("approval", "a-confirmed", "confirmed"),
+            ("userInput", "u-open", "pending"),
+            ("userInput", "u-confirmed", "confirmed"),
+        ] {
+            conn.execute(
+                "INSERT INTO projection_pending_interactions VALUES (?1, ?2, 't', ?3)",
+                params![kind, request_id, status],
+            )
+            .unwrap();
+        }
+        refresh_pending_interaction_counts(&conn, "t");
+        let counts: (i64, i64) = conn
+            .query_row(
+                "SELECT pending_approval_count, pending_user_input_count                  FROM projection_threads WHERE thread_id = 't'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(counts, (1, 1));
     }
 }
 

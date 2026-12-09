@@ -603,6 +603,17 @@ pub(crate) fn upsert_activity(
         ],
     )
     .map_err(|e| err(format!("activity projection: {e}")))?;
+    if matches!(
+        kind,
+        "approval.requested"
+            | "approval.resolved"
+            | "user-input.requested"
+            | "user-input.resolved"
+            | "provider.approval.respond.failed"
+            | "provider.user-input.respond.failed"
+    ) {
+        crate::orchestration_engine::refresh_pending_interaction_counts(conn, thread_id);
+    }
     append_event(
         conn,
         thread_id,
@@ -6147,6 +6158,103 @@ mod tests {
             assert!(super::is_executable_file(&path));
         }
         let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn interaction_activities_refresh_pending_counts() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE projection_thread_activities (
+              activity_id TEXT PRIMARY KEY,
+              thread_id TEXT,
+              turn_id TEXT,
+              tone TEXT,
+              kind TEXT,
+              summary TEXT,
+              payload_json TEXT,
+              created_at TEXT,
+              sequence INTEGER
+            );
+            CREATE TABLE projection_threads (
+              thread_id TEXT PRIMARY KEY,
+              pending_approval_count INTEGER NOT NULL DEFAULT 0,
+              pending_user_input_count INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE TABLE projection_pending_interactions (
+              interaction_kind TEXT,
+              request_id TEXT,
+              thread_id TEXT,
+              status TEXT
+            );
+            CREATE TABLE orchestration_events (
+              sequence INTEGER PRIMARY KEY AUTOINCREMENT,
+              event_id TEXT NOT NULL UNIQUE,
+              aggregate_kind TEXT NOT NULL,
+              stream_id TEXT NOT NULL,
+              stream_version INTEGER NOT NULL,
+              event_type TEXT NOT NULL,
+              occurred_at TEXT NOT NULL,
+              command_id TEXT,
+              causation_event_id TEXT,
+              correlation_id TEXT,
+              actor_kind TEXT NOT NULL,
+              payload_json TEXT NOT NULL,
+              metadata_json TEXT NOT NULL
+            );",
+        )
+        .unwrap();
+        conn.execute("INSERT INTO projection_threads VALUES ('thread', 0, 0)", [])
+            .unwrap();
+        conn.execute(
+            "INSERT INTO projection_pending_interactions VALUES ('approval', 'request', 'thread', 'pending')",
+            [],
+        )
+        .unwrap();
+
+        upsert_activity(
+            &conn,
+            "activity-request",
+            "thread",
+            "turn",
+            "warn",
+            "approval.requested",
+            "Approval requested",
+            &json!({"requestId":"request"}),
+        )
+        .unwrap();
+        let pending: i64 = conn
+            .query_row(
+                "SELECT pending_approval_count FROM projection_threads WHERE thread_id='thread'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(pending, 1);
+
+        conn.execute(
+            "DELETE FROM projection_pending_interactions WHERE thread_id='thread'",
+            [],
+        )
+        .unwrap();
+        upsert_activity(
+            &conn,
+            "activity-resolved",
+            "thread",
+            "turn",
+            "info",
+            "approval.resolved",
+            "Approval resolved",
+            &json!({"requestId":"request","decision":"accept"}),
+        )
+        .unwrap();
+        let pending: i64 = conn
+            .query_row(
+                "SELECT pending_approval_count FROM projection_threads WHERE thread_id='thread'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(pending, 0);
     }
 
     #[test]
