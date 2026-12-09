@@ -9382,7 +9382,231 @@ fn revert_complete(command: &Map<String, Value>) -> Result<Value, WsErr> {
         .cloned()
         .unwrap_or(Value::Null);
     append_activity_projection(&conn, &thread_id, &activity, seq)?;
+    apply_checkpoint_revert_projection(&conn, &thread_id, turn_count, &created_at)?;
     Ok(json!({ "sequence": seq }))
+}
+
+fn rebuild_thread_shell_summary_after_history_edit(
+    conn: &Connection,
+    thread_id: &str,
+    occurred_at: &str,
+) -> Result<(), WsErr> {
+    let latest_user: Option<String> = conn
+        .query_row(
+            "SELECT MAX(created_at) FROM projection_thread_messages              WHERE thread_id = ?1 AND role = 'user'",
+            params![thread_id],
+            |row| row.get(0),
+        )
+        .ok()
+        .flatten();
+    let latest_human: Option<String> = conn
+        .query_row(
+            "SELECT MAX(created_at, updated_at) FROM projection_thread_messages WHERE thread_id = ?1 AND role = 'user' AND (dispatch_origin IS NULL OR dispatch_origin = 'user') ORDER BY 1 DESC LIMIT 1",
+            params![thread_id],
+            |row| row.get(0),
+        )
+        .ok()
+        .flatten();
+    // Destructive history edits can remove the activity that made a pending
+    // interaction renderable. Upstream therefore counts only pending/retryable
+    // rows whose original request activity still exists.
+    let pending_approvals: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM projection_pending_interactions AS pending              WHERE pending.thread_id = ?1 AND pending.interaction_kind = 'approval'                AND pending.status IN ('pending', 'retryable')                AND EXISTS (                 SELECT 1 FROM projection_thread_activities AS activity                  WHERE activity.thread_id = pending.thread_id                    AND activity.kind = 'approval.requested'                    AND json_extract(activity.payload_json, '$.requestId') = pending.request_id               )",
+            params![thread_id],
+            |row| row.get(0),
+        )
+        .unwrap_or(0);
+    let pending_inputs: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM projection_pending_interactions AS pending              WHERE pending.thread_id = ?1 AND pending.interaction_kind = 'userInput'                AND pending.status IN ('pending', 'retryable')                AND EXISTS (                 SELECT 1 FROM projection_thread_activities AS activity                  WHERE activity.thread_id = pending.thread_id                    AND activity.kind = 'user-input.requested'                    AND json_extract(activity.payload_json, '$.requestId') = pending.request_id               )",
+            params![thread_id],
+            |row| row.get(0),
+        )
+        .unwrap_or(0);
+    let latest_plan_unimplemented: Option<Option<String>> = conn
+        .query_row(
+            "SELECT implemented_at FROM projection_thread_proposed_plans \
+             WHERE thread_id = ?1 ORDER BY updated_at DESC, plan_id DESC LIMIT 1",
+            params![thread_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .unwrap_or(None);
+    let actionable = i64::from(matches!(latest_plan_unimplemented, Some(None)));
+    conn.execute(
+        "UPDATE projection_threads SET          latest_turn_id = NULL, latest_user_message_at = ?2, latest_human_message_at = ?3,          has_actionable_proposed_plan = ?4, pending_approval_count = ?5,          pending_user_input_count = ?6,          updated_at = CASE WHEN updated_at > ?7 THEN updated_at ELSE ?7 END          WHERE thread_id = ?1",
+        params![
+            thread_id,
+            latest_user,
+            latest_human,
+            actionable,
+            pending_approvals,
+            pending_inputs,
+            occurred_at,
+        ],
+    )
+    .map_err(|e| err(format!("rebuild thread shell summary: {e}")))?;
+    Ok(())
+}
+
+fn apply_checkpoint_revert_projection(
+    conn: &Connection,
+    thread_id: &str,
+    turn_count: i64,
+    occurred_at: &str,
+) -> Result<(), WsErr> {
+    use std::collections::HashSet;
+
+    let turn_rows: Vec<(Option<String>, Option<String>, Option<String>, Option<i64>)> = conn
+        .prepare(
+            "SELECT turn_id, pending_message_id, assistant_message_id, checkpoint_turn_count              FROM projection_turns WHERE thread_id = ?1",
+        )
+        .and_then(|mut stmt| {
+            let rows = stmt
+                .query_map(params![thread_id], |row| {
+                    Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(rows)
+        })
+        .map_err(|e| err(format!("read revert turns: {e}")))?;
+    let kept_turn_ids: HashSet<String> = turn_rows
+        .iter()
+        .filter(|(turn_id, _, _, checkpoint_count)| {
+            turn_id.is_some()
+                && checkpoint_count.is_some_and(|count| count <= turn_count)
+        })
+        .filter_map(|(turn_id, _, _, _)| turn_id.clone())
+        .collect();
+    let mut retained_message_ids: HashSet<String> = HashSet::new();
+    for (turn_id, pending_message_id, assistant_message_id, _) in &turn_rows {
+        if turn_id
+            .as_ref()
+            .is_some_and(|turn_id| kept_turn_ids.contains(turn_id))
+        {
+            if let Some(message_id) = pending_message_id {
+                retained_message_ids.insert(message_id.clone());
+            }
+            if let Some(message_id) = assistant_message_id {
+                retained_message_ids.insert(message_id.clone());
+            }
+        }
+    }
+
+    let messages: Vec<(String, String, Option<String>)> = conn
+        .prepare(
+            "SELECT message_id, role, turn_id FROM projection_thread_messages              WHERE thread_id = ?1 ORDER BY created_at ASC, message_id ASC",
+        )
+        .and_then(|mut stmt| {
+            let rows = stmt
+                .query_map(params![thread_id], |row| {
+                    Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(rows)
+        })
+        .map_err(|e| err(format!("read revert messages: {e}")))?;
+    for (message_id, role, message_turn_id) in &messages {
+        if role == "system"
+            || message_turn_id
+                .as_ref()
+                .is_some_and(|turn_id| kept_turn_ids.contains(turn_id))
+        {
+            retained_message_ids.insert(message_id.clone());
+        }
+    }
+    // Legacy rows can lack turn links. Upstream backfills the oldest unlinked
+    // user/assistant messages up to the retained checkpoint count rather than
+    // dropping the whole pre-turn transcript.
+    for role in ["user", "assistant"] {
+        let retained_count = messages
+            .iter()
+            .filter(|(message_id, message_role, _)| {
+                message_role == role && retained_message_ids.contains(message_id)
+            })
+            .count();
+        let missing = usize::try_from(turn_count).unwrap_or(0).saturating_sub(retained_count);
+        if missing == 0 {
+            continue;
+        }
+        let mut added = 0usize;
+        for (message_id, message_role, message_turn_id) in &messages {
+            if added == missing {
+                break;
+            }
+            let turn_link_retained = message_turn_id
+                .as_ref()
+                .is_none_or(|turn_id| kept_turn_ids.contains(turn_id));
+            if message_role == role
+                && turn_link_retained
+                && !retained_message_ids.contains(message_id)
+            {
+                retained_message_ids.insert(message_id.clone());
+                added += 1;
+            }
+        }
+    }
+
+    {
+        let mut delete_message = conn
+            .prepare(
+                "DELETE FROM projection_thread_messages                  WHERE thread_id = ?1 AND message_id = ?2",
+            )
+            .map_err(|e| err(format!("prepare revert message delete: {e}")))?;
+        for (message_id, _, _) in &messages {
+            if !retained_message_ids.contains(message_id) {
+                delete_message
+                    .execute(params![thread_id, message_id])
+                    .map_err(|e| err(format!("delete reverted message: {e}")))?;
+            }
+        }
+    }
+    conn.execute(
+        "DELETE FROM message_text_chunks          WHERE thread_id = ?1 AND message_id NOT IN (           SELECT message_id FROM projection_thread_messages WHERE thread_id = ?1         )",
+        params![thread_id],
+    )
+    .ok();
+    conn.execute(
+        "DELETE FROM message_text_segments          WHERE thread_id = ?1 AND message_id NOT IN (           SELECT message_id FROM projection_thread_messages WHERE thread_id = ?1         )",
+        params![thread_id],
+    )
+    .ok();
+
+    for table in [
+        "projection_thread_activities",
+        "projection_thread_proposed_plans",
+        "projection_pending_interactions",
+    ] {
+        let turn_ids: Vec<String> = conn
+            .prepare(&format!(
+                "SELECT DISTINCT turn_id FROM {table} WHERE thread_id = ?1 AND turn_id IS NOT NULL"
+            ))
+            .and_then(|mut stmt| {
+                let rows = stmt
+                    .query_map(params![thread_id], |row| row.get::<_, String>(0))?
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok(rows)
+            })
+            .map_err(|e| err(format!("read reverted {table}: {e}")))?;
+        for turn_id in turn_ids {
+            if !kept_turn_ids.contains(&turn_id) {
+                conn.execute(
+                    &format!(
+                        "DELETE FROM {table} WHERE thread_id = ?1 AND turn_id = ?2"
+                    ),
+                    params![thread_id, turn_id],
+                )
+                .map_err(|e| err(format!("delete reverted {table}: {e}")))?;
+            }
+        }
+    }
+    conn.execute(
+        "DELETE FROM projection_turns          WHERE thread_id = ?1 AND NOT (           turn_id IS NOT NULL AND checkpoint_turn_count IS NOT NULL            AND checkpoint_turn_count <= ?2         )",
+        params![thread_id, turn_count],
+    )
+    .map_err(|e| err(format!("delete reverted turns: {e}")))?;
+    rebuild_thread_shell_summary_after_history_edit(conn, thread_id, occurred_at)
 }
 
 fn apply_conversation_rollback_projection(
@@ -9448,50 +9672,7 @@ fn apply_conversation_rollback_projection(
         params![thread_id, event_sequence],
     )
     .ok();
-    let latest_user: Option<String> = conn
-        .query_row(
-            "SELECT MAX(created_at) FROM projection_thread_messages WHERE thread_id=?1 AND role='user'",
-            params![thread_id],
-            |r| r.get(0),
-        )
-        .ok()
-        .flatten();
-    let latest_turn: Option<String> = conn
-        .query_row(
-            "SELECT turn_id FROM projection_turns WHERE thread_id=?1 ORDER BY requested_at DESC LIMIT 1",
-            params![thread_id],
-            |r| r.get(0),
-        )
-        .ok()
-        .flatten();
-    let actionable: i64 = conn
-        .query_row(
-            "SELECT COUNT(*) FROM projection_thread_proposed_plans WHERE thread_id=?1 AND implemented_at IS NULL",
-            params![thread_id],
-            |r| r.get(0),
-        )
-        .unwrap_or(0);
-    let pending_approvals: i64 = conn
-        .query_row(
-            "SELECT COUNT(*) FROM projection_pending_interactions WHERE thread_id=?1 AND status='pending' AND interaction_kind='approval'",
-            params![thread_id],
-            |r| r.get(0),
-        )
-        .unwrap_or(0);
-    let pending_inputs: i64 = conn
-        .query_row(
-            "SELECT COUNT(*) FROM projection_pending_interactions WHERE thread_id=?1 AND status='pending' AND interaction_kind='userInput'",
-            params![thread_id],
-            |r| r.get(0),
-        )
-        .unwrap_or(0);
-    conn.execute(
-        "UPDATE projection_threads SET latest_turn_id=?2, latest_user_message_at=?3, latest_human_message_at=?3, \
-         has_actionable_proposed_plan=?4, pending_approval_count=?5, pending_user_input_count=?6, updated_at=?7 \
-         WHERE thread_id=?1",
-        params![thread_id, latest_turn, latest_user, actionable > 0, pending_approvals, pending_inputs, occurred_at],
-    )
-    .map_err(|e| err(format!("rollback thread summary: {e}")))?;
+    rebuild_thread_shell_summary_after_history_edit(conn, thread_id, occurred_at)?;
     Ok(())
 }
 
@@ -12951,6 +13132,13 @@ fn replay_projection_event(
                 append_activity_projection(conn, stream_id, &activity, sequence)?;
             }
         }
+        "thread.reverted" => {
+            let turn_count = payload
+                .get("turnCount")
+                .and_then(Value::as_i64)
+                .unwrap_or(0);
+            apply_checkpoint_revert_projection(conn, stream_id, turn_count, occurred_at)?;
+        }
         "thread.conversation-rolled-back" => {
             let removed_turn_ids: Vec<String> = payload
                 .get("removedTurnIds")
@@ -14792,6 +14980,197 @@ mod resume_recovery_tests {
             )
             .unwrap();
         assert_eq!(count, 0);
+    }
+}
+
+#[cfg(test)]
+mod checkpoint_revert_projection_tests {
+    use super::apply_checkpoint_revert_projection;
+
+    #[test]
+    fn checkpoint_revert_removes_turn_scoped_history_and_rebuilds_summary() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE projection_threads (
+              thread_id TEXT PRIMARY KEY,
+              latest_turn_id TEXT,
+              latest_user_message_at TEXT,
+              latest_human_message_at TEXT,
+              has_actionable_proposed_plan INTEGER,
+              pending_approval_count INTEGER,
+              pending_user_input_count INTEGER,
+              updated_at TEXT
+            );
+            CREATE TABLE projection_turns (
+              thread_id TEXT, turn_id TEXT, pending_message_id TEXT,
+              assistant_message_id TEXT, state TEXT, requested_at TEXT,
+              checkpoint_turn_count INTEGER
+            );
+            CREATE TABLE projection_thread_messages (
+              thread_id TEXT, message_id TEXT, turn_id TEXT, role TEXT,
+              created_at TEXT, updated_at TEXT, dispatch_origin TEXT
+            );
+            CREATE TABLE message_text_chunks (thread_id TEXT, message_id TEXT);
+            CREATE TABLE message_text_segments (thread_id TEXT, message_id TEXT);
+            CREATE TABLE projection_thread_activities (
+              thread_id TEXT, turn_id TEXT, kind TEXT, payload_json TEXT
+            );
+            CREATE TABLE projection_thread_proposed_plans (
+              thread_id TEXT, turn_id TEXT, implemented_at TEXT,
+              updated_at TEXT, plan_id TEXT
+            );
+            CREATE TABLE projection_pending_interactions (
+              thread_id TEXT, turn_id TEXT, interaction_kind TEXT,
+              request_id TEXT, status TEXT
+            );",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO projection_threads VALUES              ('t', 'turn-2', 'u2-created', 'u2-created', 1, 1, 0, 'old')",
+            [],
+        )
+        .unwrap();
+        conn.execute_batch(
+            "INSERT INTO projection_turns VALUES
+              ('t', 'turn-1', 'u1', 'a1', 'completed', 't1', 1),
+              ('t', 'turn-2', 'u2', 'a2', 'completed', 't2', 2);
+             INSERT INTO projection_thread_messages VALUES
+              ('t', 'sys', NULL, 'system', 't0', 't0', NULL),
+              ('t', 'u1', 'turn-1', 'user', 't1', 't1', 'user'),
+              ('t', 'a1', 'turn-1', 'assistant', 't1a', 't1a', NULL),
+              ('t', 'u2', 'turn-2', 'user', 't2', 't2', 'user'),
+              ('t', 'a2', 'turn-2', 'assistant', 't2a', 't2a', NULL);
+             INSERT INTO projection_thread_activities VALUES
+              ('t', 'turn-1', 'tool.completed', '{}'),
+              ('t', 'turn-2', 'approval.requested', '{\"requestId\":\"approval-1\"}'),
+              ('t', NULL, 'checkpoint.revert.succeeded', '{}');
+             INSERT INTO projection_thread_proposed_plans VALUES
+              ('t', 'turn-1', NULL, 'plan-t1', 'plan-1'),
+              ('t', 'turn-2', NULL, 'plan-t2', 'plan-2');
+             INSERT INTO projection_pending_interactions VALUES
+              ('t', 'turn-2', 'approval', 'approval-1', 'pending'),
+              ('t', NULL, 'approval', 'approval-1', 'pending');",
+        )
+        .unwrap();
+
+        apply_checkpoint_revert_projection(&conn, "t", 1, "revert-at").unwrap();
+
+        let remaining_messages: Vec<String> = conn
+            .prepare(
+                "SELECT message_id FROM projection_thread_messages                  WHERE thread_id = 't' ORDER BY created_at, message_id",
+            )
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(remaining_messages, vec!["sys", "u1", "a1"]);
+        let remaining_turns: Vec<String> = conn
+            .prepare("SELECT turn_id FROM projection_turns WHERE thread_id = 't'")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(remaining_turns, vec!["turn-1"]);
+        let scoped_counts: (i64, i64, i64) = conn
+            .query_row(
+                "SELECT                    (SELECT COUNT(*) FROM projection_thread_activities WHERE thread_id = 't' AND turn_id = 'turn-2'),                    (SELECT COUNT(*) FROM projection_thread_proposed_plans WHERE thread_id = 't' AND turn_id = 'turn-2'),                    (SELECT COUNT(*) FROM projection_pending_interactions WHERE thread_id = 't' AND turn_id = 'turn-2')",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(scoped_counts, (0, 0, 0));
+        let summary: (Option<String>, Option<String>, Option<String>, i64, i64, String) = conn
+            .query_row(
+                "SELECT latest_turn_id, latest_user_message_at, latest_human_message_at,                  has_actionable_proposed_plan, pending_approval_count, updated_at                  FROM projection_threads WHERE thread_id = 't'",
+                [],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                        row.get(5)?,
+                    ))
+                },
+            )
+            .unwrap();
+        assert_eq!(summary.0, None);
+        assert_eq!(summary.1.as_deref(), Some("t1"));
+        assert_eq!(summary.2.as_deref(), Some("t1"));
+        assert_eq!(summary.3, 1);
+        assert_eq!(summary.4, 0);
+        assert_eq!(summary.5, "revert-at");
+    }
+
+    #[test]
+    fn checkpoint_revert_backfills_unlinked_legacy_messages() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE projection_threads (
+              thread_id TEXT PRIMARY KEY,
+              latest_turn_id TEXT,
+              latest_user_message_at TEXT,
+              latest_human_message_at TEXT,
+              has_actionable_proposed_plan INTEGER,
+              pending_approval_count INTEGER,
+              pending_user_input_count INTEGER,
+              updated_at TEXT
+            );
+            CREATE TABLE projection_turns (
+              thread_id TEXT, turn_id TEXT, pending_message_id TEXT,
+              assistant_message_id TEXT, state TEXT, requested_at TEXT,
+              checkpoint_turn_count INTEGER
+            );
+            CREATE TABLE projection_thread_messages (
+              thread_id TEXT, message_id TEXT, turn_id TEXT, role TEXT,
+              created_at TEXT, updated_at TEXT, dispatch_origin TEXT
+            );
+            CREATE TABLE message_text_chunks (thread_id TEXT, message_id TEXT);
+            CREATE TABLE message_text_segments (thread_id TEXT, message_id TEXT);
+            CREATE TABLE projection_thread_activities (
+              thread_id TEXT, turn_id TEXT, kind TEXT, payload_json TEXT
+            );
+            CREATE TABLE projection_thread_proposed_plans (
+              thread_id TEXT, turn_id TEXT, implemented_at TEXT,
+              updated_at TEXT, plan_id TEXT
+            );
+            CREATE TABLE projection_pending_interactions (
+              thread_id TEXT, turn_id TEXT, interaction_kind TEXT,
+              request_id TEXT, status TEXT
+            );",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO projection_threads VALUES              ('t', NULL, NULL, NULL, 0, 0, 0, 'old')",
+            [],
+        )
+        .unwrap();
+        conn.execute_batch(
+            "INSERT INTO projection_turns VALUES
+              ('t', 'turn-1', NULL, NULL, 'completed', 't1', 1),
+              ('t', 'turn-2', 'u2', 'a2', 'completed', 't2', 2);
+             INSERT INTO projection_thread_messages VALUES
+              ('t', 'u-legacy', NULL, 'user', 't0u', 't0u', 'user'),
+              ('t', 'a-legacy', NULL, 'assistant', 't0a', 't0a', NULL),
+              ('t', 'u2', 'turn-2', 'user', 't2u', 't2u', 'user'),
+              ('t', 'a2', 'turn-2', 'assistant', 't2a', 't2a', NULL);",
+        )
+        .unwrap();
+
+        apply_checkpoint_revert_projection(&conn, "t", 1, "revert-at").unwrap();
+        let remaining_messages: Vec<String> = conn
+            .prepare(
+                "SELECT message_id FROM projection_thread_messages                  WHERE thread_id = 't' ORDER BY created_at, message_id",
+            )
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(remaining_messages, vec!["a-legacy", "u-legacy"]);
     }
 }
 
