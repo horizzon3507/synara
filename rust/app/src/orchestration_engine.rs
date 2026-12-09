@@ -4045,22 +4045,24 @@ fn start_hidden_resume_provider_turn(
         .filter(|message_id| !message_id.trim().is_empty())
         .map(str::to_string)
         .unwrap_or_else(|| format!("resume-{command_id}"));
+    let mut turn_payload = Map::new();
+    turn_payload.insert("threadId".into(), json!(thread_id));
+    turn_payload.insert("messageId".into(), json!(message_id));
+    turn_payload.insert("dispatchMode".into(), json!("queue"));
+    turn_payload.insert("dispatchOrigin".into(), json!("automation"));
+    turn_payload.insert("runtimeMode".into(), json!(runtime_mode));
+    for key in ["resumePrecondition", "usageLimitRecovery", "turnKind"] {
+        if let Some(value) = command.get(key) {
+            turn_payload.insert(key.into(), value.clone());
+        }
+    }
+    turn_payload.insert("hiddenContinuation".into(), json!(true));
+    turn_payload.insert("createdAt".into(), json!(created_at));
     let mut turn_ev = out_event(
         "thread.turn-start-requested",
         thread_id,
         created_at,
-        json!({
-            "threadId": thread_id,
-            "messageId": message_id,
-            "dispatchMode": "queue",
-            "dispatchOrigin": "automation",
-            "runtimeMode": runtime_mode,
-            "resumePrecondition": command.get("resumePrecondition").cloned().unwrap_or(Value::Null),
-            "usageLimitRecovery": command.get("usageLimitRecovery").cloned().unwrap_or(Value::Null),
-            "turnKind": command.get("turnKind").cloned().unwrap_or(Value::Null),
-            "hiddenContinuation": true,
-            "createdAt": created_at,
-        }),
+        Value::Object(turn_payload),
     );
     turn_ev.causation_event_id = Some(starting_ev.event_id.clone());
     let events = vec![starting_ev, turn_ev];
@@ -9629,6 +9631,7 @@ fn usage_limit_dispatch(command: &Map<String, Value>) -> Result<Value, WsErr> {
                     }
                     let mut next_recovery = recovery.clone();
                     next_recovery["state"] = json!("resuming");
+                    next_recovery["autoResume"] = json!(true);
                     patch.insert("usageLimitRecovery".into(), next_recovery.clone());
                     patch.insert(
                         "usageLimitRecoveryLastResetAt".into(),

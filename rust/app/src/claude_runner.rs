@@ -1977,6 +1977,7 @@ fn run_turn(thread_id: &str, message_id: &str, text: &str, cwd: &str) -> Result<
                     };
                     let binding = json!({
                         "turnId": turn_id,
+                        "autoResume": true,
                         "bindingKey": "detection",
                         "policyEpoch": epoch,
                     });

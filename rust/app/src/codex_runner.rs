@@ -1751,6 +1751,7 @@ fn run_turn(thread_id: &str, message_id: &str, text: &str, cwd: &str) -> Result<
                     sched.insert("recovery".into(), json!({
                         "id": format!("ul-{turn_id}"),
                         "turnId": turn_id,
+                        "autoResume": true,
                         "bindingKey": "detection",
                         "policyEpoch": epoch,
                         "resetAt": reset_at,
