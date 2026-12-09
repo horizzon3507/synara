@@ -76,6 +76,20 @@ pub(crate) fn ref_for_turn_live(thread_id: &str, turn_id: &str, revision: &str) 
     )
 }
 
+/// Rescue refs are only ever deleted for the thread they were captured for.
+/// The internal revert-complete command is reachable through the authenticated
+/// dispatch channel, so the ref must be tied to the command's thread instead
+/// of trusting caller input.
+pub(crate) fn is_thread_scoped_rescue_ref(reference: &str, thread_id: &str) -> bool {
+    let prefix = format!("{REFS_PREFIX}/{}/revert-rescue/", thread_token(thread_id));
+    reference.strip_prefix(&prefix).is_some_and(|suffix| {
+        !suffix.is_empty()
+            && suffix
+                .chars()
+                .all(|ch| ch.is_ascii_alphanumeric() || ch == '-')
+    })
+}
+
 pub(crate) fn delete_checkpoint_ref(cwd: &Path, reference: &str) {
     let _ = Command::new("git")
         .arg("-C")
@@ -1460,10 +1474,6 @@ pub(crate) fn spawn_revert(
             Ok(rescue_ref) => {
                 if let Some(rescue_ref) = rescue_ref {
                     command.insert("rescueRef".into(), json!(rescue_ref));
-                    command.insert(
-                        "workspaceRoot".into(),
-                        json!(root.to_string_lossy().to_string()),
-                    );
                 }
                 let _ = crate::orchestration_engine::handle(
                     "orchestration.dispatchCommand",

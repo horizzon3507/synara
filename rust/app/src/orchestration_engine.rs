@@ -9417,12 +9417,16 @@ fn revert_complete(command: &Map<String, Value>) -> Result<Value, WsErr> {
     })?;
     // Domain state is authoritative, so the pre-revert rescue ref is dropped
     // only once the completion has committed. If the process crashed before
-    // this point the hidden ref remains recoverable.
-    if let (Some(rescue_ref), Some(root)) = (
-        command.get("rescueRef").and_then(Value::as_str),
-        command.get("workspaceRoot").and_then(Value::as_str),
-    ) {
-        crate::checkpointing::delete_checkpoint_ref(std::path::Path::new(root), rescue_ref);
+    // this point the hidden ref remains recoverable. The command channel is
+    // authenticated but not internal-only, so neither the ref nor the root is
+    // trusted from caller input: the ref must carry this thread's rescue
+    // prefix and the root is re-resolved from the thread itself.
+    if let Some(rescue_ref) = command.get("rescueRef").and_then(Value::as_str) {
+        if crate::checkpointing::is_thread_scoped_rescue_ref(rescue_ref, &thread_id) {
+            if let Some(root) = resolve_thread_provider_cwd(&conn, &thread_id) {
+                crate::checkpointing::delete_checkpoint_ref(std::path::Path::new(&root), rescue_ref);
+            }
+        }
     }
     Ok(json!({ "sequence": seq }))
 }
