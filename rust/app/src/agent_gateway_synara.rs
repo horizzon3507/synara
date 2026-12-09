@@ -723,13 +723,15 @@ pub(crate) fn synara_tool_definitions() -> Vec<Value> {
         ),
         def(
             "synara_set_thread_goal",
-            "Set or clear the persistent goal on a thread.",
+            "Set a persistent goal for a thread. Only set a goal when the user has explicitly asked for one (for example, 'keep working until X' or 'the goal of this thread is Y') or when dispatching a thread explicitly created to pursue a stated objective. Do NOT infer or invent goals from ordinary tasks or set one as a side effect of normal work. Clearing requires the same explicit user intent. When the active goal's objective has been accomplished, pass achieved: true instead of clearing: Synara records the achievement (with the time it took) and clears the goal. If the same external blocker prevents meaningful progress for three consecutive goal turns, pass blocked: true to pause the goal. Do not mark a goal blocked merely because the work is difficult, incomplete, or would benefit from clarification.",
             schema(
                 json!({
                     "threadId": {"type": "string"},
                     "goal": {"type": ["string", "null"], "maxLength": 4000},
+                    "achieved": {"type": "boolean"},
+                    "blocked": {"type": "boolean"},
                 }),
-                &["threadId", "goal"],
+                &[],
             ),
         ),
         def(
@@ -3638,26 +3640,61 @@ fn unlink_thread_pull_request(args: &Value, caller_thread: Option<&str>) -> Resu
     Ok(json!({"threadId": thread_id, "unlinked": true}))
 }
 
-fn set_thread_goal_impl(args: &Value) -> Result<Value, String> {
-    let thread_id = arg_str(args, "threadId").ok_or("Missing required argument: threadId")?;
-    let goal = match args.get("goal") {
-        Some(Value::String(g)) if !g.trim().is_empty() => {
-            Some(g.trim().chars().take(4000).collect::<String>())
+fn set_thread_goal_impl(args: &Value, caller_thread: Option<&str>) -> Result<Value, String> {
+    let thread_id = arg_str(args, "threadId")
+        .or_else(|| caller_thread.map(str::to_string))
+        .ok_or("Missing required argument: threadId")?;
+    if let Some(value) = args.get("achieved") {
+        if !value.is_boolean() {
+            return Err("Argument \"achieved\" must be a boolean.".into());
         }
-        _ => None,
+    }
+    if let Some(value) = args.get("blocked") {
+        if !value.is_boolean() {
+            return Err("Argument \"blocked\" must be a boolean.".into());
+        }
+    }
+    let achieved = args.get("achieved").and_then(Value::as_bool) == Some(true);
+    let blocked = args.get("blocked").and_then(Value::as_bool) == Some(true);
+    if achieved && blocked {
+        return Err("Arguments \"achieved\" and \"blocked\" are mutually exclusive.".into());
+    }
+    let goal = if achieved || blocked {
+        String::new()
+    } else {
+        if !args.as_object().is_some_and(|object| object.contains_key("goal")) {
+            return Err("Missing required argument \"goal\".".into());
+        }
+        match args.get("goal") {
+            Some(Value::Null) => String::new(),
+            Some(Value::String(value)) => {
+                let goal = value.trim();
+                if goal.chars().count() > 4000 {
+                    return Err("Argument \"goal\" must be at most 4000 characters.".into());
+                }
+                goal.to_string()
+            }
+            _ => return Err("Argument \"goal\" must be a string or null.".into()),
+        }
     };
     let conn = state_conn()?;
     conn.execute_batch("PRAGMA busy_timeout = 5000;")
         .map_err(|e| e.to_string())?;
-    let archived: bool = conn
+    let (archived, current_goal): (bool, Option<String>) = conn
         .query_row(
-            "SELECT archived_at IS NOT NULL FROM projection_threads WHERE thread_id = ?1 AND deleted_at IS NULL",
+            "SELECT archived_at IS NOT NULL, goal FROM projection_threads WHERE thread_id = ?1 AND deleted_at IS NULL",
             [&thread_id],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .map_err(|_| format!("Thread \"{thread_id}\" was not found."))?;
     if archived {
         return Err("Archived threads cannot take a new goal.".into());
+    }
+    if (achieved || blocked) && current_goal.as_deref().map_or(true, |goal| goal.trim().is_empty()) {
+        return Err(format!(
+            "Thread has no active goal to mark {}.",
+            if achieved { "achieved" } else { "blocked" }
+        ));
     }
     let mut command = json!({
         "type": "thread.meta.update",
@@ -3665,22 +3702,38 @@ fn set_thread_goal_impl(args: &Value) -> Result<Value, String> {
         "threadId": thread_id,
         "createdAt": crate::todo::iso_now_ms(),
     });
-    match &goal {
-        Some(g) => {
-            command
-                .as_object_mut()
-                .unwrap()
-                .insert("goal".into(), json!(g));
-        }
-        None => {
-            command
-                .as_object_mut()
-                .unwrap()
-                .insert("goal".into(), json!(""));
-        }
+    if achieved {
+        command
+            .as_object_mut()
+            .unwrap()
+            .insert("goalAchieved".into(), json!(true));
+    } else if blocked {
+        command
+            .as_object_mut()
+            .unwrap()
+            .insert("goalPaused".into(), json!(true));
+    } else {
+        command
+            .as_object_mut()
+            .unwrap()
+            .insert("goal".into(), json!(goal));
     }
     dispatch_command(command)?;
-    Ok(json!({"threadId": thread_id, "goal": goal}))
+    if achieved {
+        Ok(json!({"threadId": thread_id, "goal": null, "achieved": true}))
+    } else if blocked {
+        Ok(json!({
+            "threadId": thread_id,
+            "goal": current_goal,
+            "blocked": true,
+            "paused": true,
+        }))
+    } else {
+        Ok(json!({
+            "threadId": thread_id,
+            "goal": if goal.is_empty() { Value::Null } else { json!(goal) },
+        }))
+    }
 }
 
 fn link_repository(args: &Value) -> Result<Value, String> {
@@ -4959,7 +5012,9 @@ pub(crate) fn call_synara_tool(
         "synara_report_automation_result" => report_automation_result(args, caller_thread),
         "synara_set_thread_pull_request" => set_thread_pull_request(args, caller_thread),
         "synara_unlink_thread_pull_request" => unlink_thread_pull_request(args, caller_thread),
-        "synara_set_thread_goal" | "synara_set_kanban_goal" => set_thread_goal_impl(args),
+        "synara_set_thread_goal" | "synara_set_kanban_goal" => {
+            set_thread_goal_impl(args, caller_thread)
+        }
         "synara_project_link_repository" => link_repository(args),
         "synara_diagnose_thread" => diagnose_thread(args),
         "synara_list_mcp_connectors" => list_mcp_connectors_tool(),
@@ -4989,6 +5044,30 @@ pub(crate) fn call_synara_tool(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn set_thread_goal_tool_accepts_goal_completion_flags() {
+        let tool = synara_tool_definitions()
+            .into_iter()
+            .find(|tool| tool.get("name").and_then(Value::as_str) == Some("synara_set_thread_goal"))
+            .expect("set_thread_goal tool is exposed");
+        let schema = tool.get("inputSchema").expect("tool has a schema");
+        assert_eq!(
+            schema.get("required").and_then(Value::as_array).map(Vec::len),
+            Some(0),
+            "threadId defaults to the caller and completion flags need no goal argument"
+        );
+        let properties = schema.get("properties").expect("schema has properties");
+        for key in ["threadId", "goal", "achieved", "blocked"] {
+            assert!(properties.get(key).is_some(), "missing schema property {key}");
+        }
+        let description = tool
+            .get("description")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        assert!(description.contains("achieved: true"));
+        assert!(description.contains("blocked: true"));
+    }
 
     #[test]
     fn copy_tree_skips_symlinks_and_git() {

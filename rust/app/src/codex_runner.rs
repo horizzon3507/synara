@@ -1223,6 +1223,7 @@ fn run_turn(thread_id: &str, message_id: &str, text: &str, cwd: &str) -> Result<
                 Ok(c) => c,
                 Err(e) => {
                     let _ = set_turn_state(&conn, thread_id, &turn_id, "error", true);
+                    crate::orchestration_engine::pause_goal_for_terminal_state(thread_id, "error");
                     let msg = format!("could not launch `codex app-server`: {e}");
                     let _ = set_session(&conn, thread_id, "error", Some(""), Some(&msg), None);
                     let _ = session_set_event(
@@ -1662,6 +1663,7 @@ fn run_turn(thread_id: &str, message_id: &str, text: &str, cwd: &str) -> Result<
                 None,
             );
             set_turn_state(&conn, thread_id, &turn_id, state, true)?;
+            crate::orchestration_engine::pause_goal_for_terminal_state(thread_id, state);
             set_session(&conn, thread_id, status, Some(""), None, None)?;
             session_set_event(
                 &conn,
@@ -1753,6 +1755,7 @@ fn run_turn(thread_id: &str, message_id: &str, text: &str, cwd: &str) -> Result<
                     );
                 }
             }
+            crate::orchestration_engine::pause_goal_for_terminal_state(thread_id, state);
             set_session(&conn, thread_id, status, Some(""), Some(&e.0), None)?;
             session_set_event(
                 &conn,
@@ -1988,6 +1991,253 @@ exec python3 '{}' \"$@\"
                 "child content leaked into root transcript: {root_text:?}"
             );
         }
+        unsafe {
+            std::env::remove_var("SYNARA_CODEX_CLI");
+        }
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// End-to-end goal-loop proof with a fake Codex app-server: a paused goal
+    /// stays out of the first prompt, resuming it starts continuation input,
+    /// and a successful continuation asks for exactly one following iteration.
+    #[test]
+    fn goal_loop_restarts_after_successful_completion() {
+        if std::process::Command::new("python3")
+            .arg("--version")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_err()
+        {
+            eprintln!("skipping: python3 unavailable");
+            return;
+        }
+        let _env_guard = crate::subagent_threads::INTEGRATION_ENV_LOCK
+            .lock()
+            .unwrap();
+        let unique = format!(
+            "synara-codex-goal-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_millis()
+        );
+        let home = std::env::temp_dir().join(&unique);
+        std::fs::create_dir_all(home.join("userdata")).unwrap();
+        let count_path = home.join("turn-count");
+        let log_path = home.join("turn-starts.jsonl");
+        let fake = home.join("fake-codex.py");
+        std::fs::write(
+            &fake,
+            format!(
+                r#"#!/usr/bin/env python3
+import json, sys
+
+COUNT = {count:?}
+LOG = {log:?}
+
+def emit(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    try:
+        msg = json.loads(line)
+    except json.JSONDecodeError:
+        continue
+    method = msg.get("method")
+    rid = msg.get("id")
+    if method == "initialize" and rid is not None:
+        emit({{"jsonrpc": "2.0", "id": rid, "result": {{"userAgent": "fake"}}}})
+    elif method == "model/list" and rid is not None:
+        emit({{"jsonrpc": "2.0", "id": rid, "result": {{"data": []}}}})
+    elif method in ("thread/start", "thread/resume") and rid is not None:
+        emit({{"jsonrpc": "2.0", "id": rid, "result": {{"thread": {{"id": "codex-thread-goal"}}}}}})
+    elif method == "turn/start" and rid is not None:
+        try:
+            count = int(open(COUNT).read().strip() or "0")
+        except FileNotFoundError:
+            count = 0
+        count += 1
+        open(COUNT, "w").write(str(count))
+        with open(LOG, "a") as log:
+            log.write(json.dumps(msg) + "\n")
+        emit({{"jsonrpc": "2.0", "id": rid, "result": {{"turn": {{"id": "turn-" + str(count)}}}}}})
+        if count <= 2:
+            emit({{"jsonrpc": "2.0", "method": "turn/completed", "params": {{}}}})
+    elif rid is not None:
+        emit({{"jsonrpc": "2.0", "id": rid, "result": {{}}}})
+"#,
+                count = count_path.display().to_string(),
+                log = log_path.display().to_string(),
+            ),
+        )
+        .unwrap();
+        let wrapper = home.join("codex");
+        std::fs::write(
+            &wrapper,
+            format!(
+                "#!/bin/sh
+exec python3 '{}' \"$@\"
+",
+                fake.display()
+            ),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        unsafe {
+            std::env::set_var("SYNARA_HOME", &home);
+            std::env::set_var("SYNARA_CODEX_CLI", &wrapper);
+        }
+
+        let workspace = home.join("goal-workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let conn = crate::orchestration_engine::open_state_rw().unwrap();
+        crate::migrations::run_pending(&conn).unwrap();
+        conn.execute(
+            "INSERT INTO projection_projects \
+             (project_id, kind, title, workspace_root, scripts_json, created_at, updated_at) \
+             VALUES ('proj-goal', 'project', 'Goal Project', ?1, '[]', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')",
+            [workspace.display().to_string()],
+        )
+        .unwrap();
+        drop(conn);
+        let mut cmd = serde_json::Map::new();
+        cmd.insert("type".into(), serde_json::json!("thread.create"));
+        cmd.insert(
+            "commandId".into(),
+            serde_json::json!(crate::orchestration_engine::uuid_v4()),
+        );
+        cmd.insert("threadId".into(), serde_json::json!("goal-thread-1"));
+        cmd.insert("projectId".into(), serde_json::json!("proj-goal"));
+        cmd.insert("title".into(), serde_json::json!("Goal thread"));
+        cmd.insert(
+            "createdAt".into(),
+            serde_json::json!("2026-01-01T00:00:01.000Z"),
+        );
+        crate::orchestration_engine::thread_create(&cmd).unwrap();
+        let conn = crate::orchestration_engine::open_state_rw().unwrap();
+        conn.execute(
+            "UPDATE projection_threads SET goal = 'finish integration goal', \
+             goal_started_at = '2026-01-01T00:00:02.000Z', \
+             goal_paused_at = '2026-01-01T00:00:03.000Z' \
+             WHERE thread_id = 'goal-thread-1'",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+
+        let turn_command = serde_json::json!({
+            "type": "thread.turn.start",
+            "commandId": crate::orchestration_engine::uuid_v4(),
+            "threadId": "goal-thread-1",
+            "createdAt": crate::orchestration_engine::iso_now_ms_pub(),
+            "dispatchMode": "queue",
+            "dispatchOrigin": "user",
+            "message": {
+                "messageId": "ordinary-1",
+                "text": "ordinary user work",
+                "source": "native",
+            },
+        });
+        crate::orchestration_engine::handle(
+            "orchestration.dispatchCommand",
+            &turn_command,
+        )
+        .unwrap();
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while std::time::Instant::now() < deadline {
+            if std::fs::read_to_string(&count_path)
+                .ok()
+                .and_then(|raw| raw.trim().parse::<usize>().ok())
+                .unwrap_or(0)
+                >= 1
+            {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        assert_eq!(
+            std::fs::read_to_string(&count_path)
+                .ok()
+                .and_then(|raw| raw.trim().parse::<usize>().ok())
+                .unwrap_or(0),
+            1,
+            "the ordinary turn never reached the fake provider"
+        );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let settled = crate::orchestration_engine::open_state_rw()
+                .ok()
+                .and_then(|conn| {
+                    conn.query_row(
+                        "SELECT COUNT(1) FROM projection_thread_sessions                          WHERE thread_id = 'goal-thread-1' AND active_turn_id IS NULL                            AND status NOT IN ('starting', 'running')",
+                        [],
+                        |row| row.get::<_, i64>(0),
+                    )
+                    .ok()
+                })
+                .unwrap_or(0)
+                > 0;
+            if settled || std::time::Instant::now() >= deadline {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+
+        let resume_goal = serde_json::json!({
+            "type": "thread.meta.update",
+            "commandId": crate::orchestration_engine::uuid_v4(),
+            "threadId": "goal-thread-1",
+            "goalPaused": false,
+            "createdAt": crate::orchestration_engine::iso_now_ms_pub(),
+        });
+        crate::orchestration_engine::handle(
+            "orchestration.dispatchCommand",
+            &resume_goal,
+        )
+        .unwrap();
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while std::time::Instant::now() < deadline {
+            if std::fs::read_to_string(&count_path)
+                .ok()
+                .and_then(|raw| raw.trim().parse::<usize>().ok())
+                .unwrap_or(0)
+                >= 3
+            {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(150));
+        }
+        let count = std::fs::read_to_string(&count_path)
+            .ok()
+            .and_then(|raw| raw.trim().parse::<usize>().ok())
+            .unwrap_or(0);
+        assert_eq!(count, 3, "goal continuation did not chain exactly once");
+        let log = std::fs::read_to_string(&log_path).unwrap_or_default();
+        let lines = log.lines().collect::<Vec<_>>();
+        assert_eq!(lines.len(), 3, "unexpected turn/start log: {log}");
+        assert!(lines[0].contains("ordinary user work"));
+        assert!(!lines[0].contains("<synara_goal>"));
+        for line in &lines[1..] {
+            assert!(line.contains("<synara_goal>"), "missing goal prompt: {line}");
+            assert!(line.contains("finish integration goal"), "missing objective: {line}");
+            assert!(
+                line.contains("Continue working toward the active thread goal."),
+                "missing continuation input: {line}"
+            );
+        }
+
         unsafe {
             std::env::remove_var("SYNARA_CODEX_CLI");
         }

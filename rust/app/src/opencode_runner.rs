@@ -2194,6 +2194,7 @@ fn run_turn(thread_id: &str, message_id: &str, text: &str, cwd: &str) -> Result<
                 Ok(c) => c,
                 Err(e) => {
                     let _ = set_turn_state(&conn, thread_id, &turn_id, "error", true);
+                    crate::orchestration_engine::pause_goal_for_terminal_state(thread_id, "error");
                     let msg = format!("could not launch `opencode serve`: {e}");
                     let _ = set_session(&conn, thread_id, "error", Some(""), Some(&msg), None);
                     return Err(err(msg));
@@ -2823,6 +2824,7 @@ fn run_turn(thread_id: &str, message_id: &str, text: &str, cwd: &str) -> Result<
                 &conn, thread_id, &turn_id, state, "opencode", None, None,
             );
             set_turn_state(&conn, thread_id, &turn_id, state, true)?;
+            crate::orchestration_engine::pause_goal_for_terminal_state(thread_id, state);
             set_session(&conn, thread_id, status, Some(""), None, None)?;
             session_set_event(
                 &conn,
@@ -2850,6 +2852,7 @@ fn run_turn(thread_id: &str, message_id: &str, text: &str, cwd: &str) -> Result<
                 &conn, thread_id, &turn_id, state, "opencode", None, None,
             );
             set_turn_state(&conn, thread_id, &turn_id, state, true)?;
+            crate::orchestration_engine::pause_goal_for_terminal_state(thread_id, state);
             set_session(&conn, thread_id, status, Some(""), Some(&e.0), None)?;
             session_set_event(
                 &conn,

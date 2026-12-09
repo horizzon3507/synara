@@ -1310,12 +1310,183 @@ fn restore_composer_draft(handle: &AppHandle<ShellState>, text: &str, attachment
     });
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum GoalSlashAction {
+    Show,
+    TooLong,
+    Clear,
+    Pause,
+    Resume,
+    Edit,
+    Set(String),
+}
+
+/// Upstream composerSlashCommands.ts `parseGoalSlashCommandArgs`: control
+/// words are reserved unless the objective is escaped with `--`.
+fn parse_goal_slash_command(text: &str) -> Option<GoalSlashAction> {
+    let rest = text.strip_prefix("/goal")?;
+    if !rest.is_empty() && !rest.chars().next().is_some_and(char::is_whitespace) {
+        return None;
+    }
+    let trimmed = rest.trim();
+    let literal = trimmed == "--" || trimmed.strip_prefix("--").is_some_and(|tail| tail.chars().next().is_some_and(char::is_whitespace));
+    let goal = if literal {
+        trimmed.strip_prefix("--").unwrap_or_default().trim()
+    } else {
+        trimmed
+    };
+    if goal.is_empty() {
+        return Some(GoalSlashAction::Show);
+    }
+    if !literal {
+        match goal.to_lowercase().as_str() {
+            "clear" => return Some(GoalSlashAction::Clear),
+            "pause" => return Some(GoalSlashAction::Pause),
+            "resume" => return Some(GoalSlashAction::Resume),
+            "edit" => return Some(GoalSlashAction::Edit),
+            _ => {}
+        }
+    }
+    if goal.chars().count() > 4000 {
+        return Some(GoalSlashAction::TooLong);
+    }
+    Some(GoalSlashAction::Set(goal.to_string()))
+}
+
+fn push_goal_feedback(s: &mut ShellState, title: &str, body: &str) {
+    s.status = if body.is_empty() { title.to_string() } else { format!("{title}: {body}") };
+    let id = s.toasts.iter().map(|toast| toast.id).max().unwrap_or(0) + 1;
+    s.toasts.insert(0, crate::state::ToastRow {
+        id,
+        title: title.into(),
+        body: body.into(),
+        provider_actions: false,
+    });
+}
+
+fn current_thread_goal(client: &Arc<Client>, thread_id: &str) -> Option<String> {
+    client
+        .call(
+            "orchestration.getThreadDetailSnapshot",
+            json!({"threadId": thread_id}),
+        )?
+        .get("thread")
+        .and_then(|thread| thread.get("goal"))
+        .and_then(Value::as_str)
+        .map(str::to_string)
+}
+
+fn dispatch_goal_meta(client: &Arc<Client>, command: Value) -> Result<(), String> {
+    match client.call_result("orchestration.dispatchCommand", command) {
+        Ok(Some(_)) => Ok(()),
+        Ok(None) => Err("empty reply".into()),
+        Err(error) => Err(error),
+    }
+}
+
+/// Consume `/goal` in the shell instead of leaking it to the provider. The
+/// backend owns admission for start-with-message, so passing that behavior for
+/// every new objective is safe: busy or ineligible threads fall back to the
+/// same deferred continuation path as upstream.
+fn handle_goal_slash_message(
+    client: &Arc<Client>,
+    handle: &AppHandle<ShellState>,
+    text: &str,
+    attachment_names: &[String],
+    action: GoalSlashAction,
+) {
+    let existing_thread = handle_thread_target(handle);
+    if existing_thread.is_none() && !matches!(action, GoalSlashAction::Set(_)) {
+        handle.update(|s, _tx| {
+            push_goal_feedback(s, "Thread goal unavailable", "Open a thread before updating its goal");
+        });
+        return;
+    }
+    let tid = match existing_thread {
+        Some(t) => t,
+        None => {
+            let title = match &action {
+                GoalSlashAction::Set(goal) => goal.as_str(),
+                _ => text,
+            };
+            match create_thread(client, handle, title) {
+                Ok(t) => t,
+                Err(error) => {
+                    restore_composer_draft(handle, text, attachment_names, format!("goal update failed: {error}"));
+                    return;
+                }
+            }
+        }
+    };
+    match action {
+        GoalSlashAction::Show => {
+            let goal = current_thread_goal(client, &tid).unwrap_or_default();
+            handle.update(move |s, _tx| {
+                if goal.trim().is_empty() {
+                    push_goal_feedback(s, "No thread goal is set", "");
+                } else {
+                    push_goal_feedback(s, "Thread goal", goal.trim());
+                }
+            });
+        }
+        GoalSlashAction::TooLong => {
+            handle.update(|s, _tx| {
+                push_goal_feedback(s, "Thread goal is too long", "Keep the goal within 4,000 characters");
+            });
+        }
+        GoalSlashAction::Edit => {
+            let goal = current_thread_goal(client, &tid).unwrap_or_default();
+            handle.update(move |s, _tx| {
+                s.prompt = rune::TextEdit::new(format!("/goal -- {}", goal.trim()));
+            });
+        }
+        GoalSlashAction::Clear | GoalSlashAction::Pause | GoalSlashAction::Resume | GoalSlashAction::Set(_) => {
+            let (patch, success_title) = match &action {
+                GoalSlashAction::Clear => (json!({"goal": ""}), "Thread goal cleared"),
+                GoalSlashAction::Pause => (json!({"goalPaused": true}), "Thread goal paused"),
+                GoalSlashAction::Resume => (json!({"goalPaused": false}), "Thread goal resumed"),
+                GoalSlashAction::Set(goal) => (
+                    json!({"goal": goal, "goalStartBehavior": "start-with-message"}),
+                    "Thread goal updated",
+                ),
+                _ => unreachable!(),
+            };
+            let mut command = json!({
+                "type": "thread.meta.update",
+                "commandId": uuid(),
+                "threadId": tid,
+                "createdAt": now_iso(),
+            });
+            if let (Some(target), Some(patch)) = (command.as_object_mut(), patch.as_object()) {
+                for (key, value) in patch {
+                    target.insert(key.clone(), value.clone());
+                }
+            }
+            match dispatch_goal_meta(client, command) {
+                Ok(()) => {
+                    handle.update(move |s, _tx| {
+                        s.prompt = rune::TextEdit::new("");
+                        push_goal_feedback(s, success_title, "");
+                    });
+                }
+                Err(error) => {
+                    restore_composer_draft(handle, text, attachment_names, format!("goal update failed: {error}"));
+                }
+            }
+        }
+    }
+}
+
 fn send_message(
     client: &Arc<Client>,
     handle: &AppHandle<ShellState>,
     text: String,
     attachment_names: Vec<String>,
 ) {
+    if let Some(action) = parse_goal_slash_command(&text) {
+        handle_goal_slash_message(client, handle, &text, &attachment_names, action);
+        return;
+    }
     let tid = handle_thread_target(handle);
     let tid = match tid {
         Some(t) => t,
@@ -1953,9 +2124,32 @@ pub(crate) fn relative_time_pub(iso: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        attachment_upload_type, composer_attachment_source_in, paste_cache_attachment_path_in,
-        restored_failed_draft, validate_attachment_size,
+        GoalSlashAction, attachment_upload_type, composer_attachment_source_in,
+        parse_goal_slash_command, paste_cache_attachment_path_in, restored_failed_draft,
+        validate_attachment_size,
     };
+
+    #[test]
+    fn goal_slash_parser_matches_upstream_controls() {
+        assert_eq!(parse_goal_slash_command("/goal"), Some(GoalSlashAction::Show));
+        assert_eq!(parse_goal_slash_command("/goal clear"), Some(GoalSlashAction::Clear));
+        assert_eq!(parse_goal_slash_command("/goal pause"), Some(GoalSlashAction::Pause));
+        assert_eq!(parse_goal_slash_command("/goal resume"), Some(GoalSlashAction::Resume));
+        assert_eq!(parse_goal_slash_command("/goal edit"), Some(GoalSlashAction::Edit));
+        assert_eq!(
+            parse_goal_slash_command("/goal ship the release"),
+            Some(GoalSlashAction::Set("ship the release".into()))
+        );
+        assert_eq!(
+            parse_goal_slash_command("/goal -- clear"),
+            Some(GoalSlashAction::Set("clear".into()))
+        );
+        assert_eq!(parse_goal_slash_command("/goalkeeper"), None);
+        assert_eq!(
+            parse_goal_slash_command(&format!("/goal {}", "x".repeat(4001))),
+            Some(GoalSlashAction::TooLong)
+        );
+    }
 
     #[test]
     fn failed_upload_restores_draft_without_clobbering_newer_text() {

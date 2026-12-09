@@ -1919,6 +1919,7 @@ fn run_turn(thread_id: &str, message_id: &str, text: &str, cwd: &str) -> Result<
                 None,
             );
             set_turn_state(&conn, thread_id, &turn_id, state, true)?;
+            crate::orchestration_engine::pause_goal_for_terminal_state(thread_id, state);
             set_session(
                 &conn,
                 thread_id,
@@ -2009,6 +2010,7 @@ fn run_turn(thread_id: &str, message_id: &str, text: &str, cwd: &str) -> Result<
                     );
                 }
             }
+            crate::orchestration_engine::pause_goal_for_terminal_state(thread_id, state);
             set_session(
                 &conn,
                 thread_id,

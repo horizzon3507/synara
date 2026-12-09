@@ -945,6 +945,7 @@ fn run_turn(thread_id: &str, message_id: &str, text: &str, cwd: &str) -> Result<
                 None,
             );
             set_turn_state(&conn, thread_id, &turn_id, state, true)?;
+            crate::orchestration_engine::pause_goal_for_terminal_state(thread_id, state);
             if let Some(session) = provider_session_id(thread_id) {
                 set_session(&conn, thread_id, status, Some(""), None, Some(&session))?;
             } else {
@@ -974,6 +975,7 @@ fn run_turn(thread_id: &str, message_id: &str, text: &str, cwd: &str) -> Result<
                 None,
             );
             set_turn_state(&conn, thread_id, &turn_id, state, true)?;
+            crate::orchestration_engine::pause_goal_for_terminal_state(thread_id, state);
             set_session(&conn, thread_id, status, Some(""), Some(&e.0), None)?;
             session_set_event(
                 &conn,

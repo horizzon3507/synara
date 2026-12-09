@@ -4601,6 +4601,7 @@ fn run_turn(
                 Ok(c) => c,
                 Err(e) => {
                     let _ = set_turn_state(&conn, thread_id, &turn_id, "error", true);
+                    crate::orchestration_engine::pause_goal_for_terminal_state(thread_id, "error");
                     let msg = format!(
                         "could not launch `{}` for {} ACP: {e}",
                         launch.binary, launch.display_name
@@ -4858,6 +4859,7 @@ fn run_turn(
                 Ok(None) => {}
                 Err(issue) => {
                     let _ = set_turn_state(&conn, thread_id, &turn_id, "error", true);
+                    crate::orchestration_engine::pause_goal_for_terminal_state(thread_id, "error");
                     let _ = set_session(&conn, thread_id, "error", Some(""), Some(&issue), None);
                     return Err(err(issue));
                 }
@@ -5355,6 +5357,7 @@ fn run_turn(
                 None,
             );
             set_turn_state(&conn, thread_id, &turn_id, state, true)?;
+            crate::orchestration_engine::pause_goal_for_terminal_state(thread_id, state);
             set_session(&conn, thread_id, status, Some(""), None, None)?;
             session_set_event(
                 &conn,
@@ -5388,6 +5391,7 @@ fn run_turn(
                 None,
             );
             set_turn_state(&conn, thread_id, &turn_id, state, true)?;
+            crate::orchestration_engine::pause_goal_for_terminal_state(thread_id, state);
             set_session(&conn, thread_id, status, Some(""), Some(&e.0), None)?;
             session_set_event(
                 &conn,
