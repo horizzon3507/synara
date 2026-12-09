@@ -161,52 +161,61 @@ fn new_worktree_instance_id() -> String {
     )
 }
 
+fn valid_worktree_instance_id(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    bytes.len() == 36
+        && bytes
+            .iter()
+            .enumerate()
+            .all(|(index, byte)| match index {
+                8 | 13 | 18 | 23 => *byte == b'-',
+                _ => byte.is_ascii_hexdigit(),
+            })
+}
+
 fn read_worktree_instance_id(marker: &Path) -> Option<String> {
     std::fs::read_to_string(marker)
         .ok()
         .map(|existing| existing.trim().to_string())
-        .filter(|existing| !existing.is_empty())
-}
-
-fn write_marker_temp_file(path: &Path, id: &str) -> std::io::Result<()> {
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(path)?;
-    file.write_all(format!("{id}\n").as_bytes())?;
-    file.sync_data()
+        .filter(|existing| valid_worktree_instance_id(existing))
 }
 
 fn worktree_instance_id(cwd: &Path) -> Option<String> {
     let marker = git_dir_path(cwd)?.join(WORKTREE_INSTANCE_FILE);
-    // Publish the marker atomically with the hard-link create-if-absent
-    // pattern. Writing the content into a temporary file first means another
-    // backend can never observe a half-written empty marker and overwrite it.
-    for _ in 0..3 {
+    // `create_new` is the portable atomic primitive (unlike hard links, it
+    // also works on exFAT). Exactly one backend can win creation; losers never
+    // overwrite an empty/partial file because it may be the winner's write in
+    // progress. They briefly wait for the complete UUID instead.
+    for _ in 0..100 {
         if let Some(existing) = read_worktree_instance_id(&marker) {
             return Some(existing);
         }
+        if std::fs::symlink_metadata(&marker).is_ok() {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            continue;
+        }
         let id = new_worktree_instance_id();
-        let temp = marker.with_file_name(format!("{WORKTREE_INSTANCE_FILE}.{id}.tmp"));
-        if write_marker_temp_file(&temp, &id).is_err() {
-            let _ = std::fs::remove_file(&temp);
+        let mut file = match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&marker)
+        {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(_) => return None,
+        };
+        if file
+            .write_all(format!("{id}\n").as_bytes())
+            .and_then(|_| file.sync_data())
+            .is_err()
+        {
+            drop(file);
+            // This backend won creation, so an incomplete file cannot belong
+            // to a checkpoint yet. Remove it rather than strand the checkout.
+            let _ = std::fs::remove_file(&marker);
             return None;
         }
-        let link = std::fs::hard_link(&temp, &marker);
-        let _ = std::fs::remove_file(&temp);
-        match link {
-            Ok(()) => return Some(id),
-            Err(_) if marker.exists() => {
-                if let Some(existing) = read_worktree_instance_id(&marker) {
-                    return Some(existing);
-                }
-                // A pre-atomic marker could only be left empty by a crash or
-                // the first atomicity fix. It cannot authenticate a valid
-                // checkpoint, so remove it and retry publication.
-                let _ = std::fs::remove_file(&marker);
-            }
-            Err(_) => return None,
-        }
+        return Some(id);
     }
     None
 }
