@@ -5033,6 +5033,9 @@ pub(crate) fn continue_queued_turn(thread_id: &str) {
         return;
     };
     let _ = conn.execute_batch("PRAGMA busy_timeout = 5000;");
+    if thread_has_in_flight(&conn, thread_id).unwrap_or(true) || provider_turn_live(thread_id) {
+        return;
+    }
     let next: Option<(String, String, String)> = conn
         .query_row(
             "SELECT message_id, text, dispatch_mode FROM projection_thread_messages              WHERE thread_id = ?1 AND role = 'user' AND dispatch_mode IN ('queue', 'steer') AND starts_new_turn = 1              AND message_id NOT IN (                SELECT COALESCE(pending_message_id, '') FROM projection_turns WHERE thread_id = ?1              )              ORDER BY created_at ASC LIMIT 1",
