@@ -133,6 +133,89 @@ fn ref_commit(cwd: &Path, reference: &str) -> Option<String> {
     .filter(|v| !v.is_empty())
 }
 
+/// Canonical checkout root used as the checkpoint provenance identity. Nested
+/// monorepo package cwds share one identity, while linked git worktrees do not.
+fn checkout_identity(cwd: &Path) -> Option<String> {
+    let top = git_stdout(cwd, &["rev-parse", "--show-toplevel"])?;
+    let path = PathBuf::from(top);
+    let canonical = std::fs::canonicalize(&path).unwrap_or(path);
+    Some(canonical.to_string_lossy().into_owned())
+}
+
+fn checkout_identity_hash(cwd: &Path) -> Option<String> {
+    checkout_identity(cwd).map(|identity| format!("{:x}", Sha256::digest(identity.as_bytes())))
+}
+
+fn canonical_path(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+fn path_hash(path: &Path) -> String {
+    let canonical = canonical_path(path);
+    format!(
+        "{:x}",
+        Sha256::digest(canonical.to_string_lossy().as_bytes())
+    )
+}
+
+fn checkpoint_message(cwd: &Path, subject: &str, head: &str) -> String {
+    let mut message = format!("{subject}\n\nSynara-Head: {head}");
+    if let Some(identity_hash) = checkout_identity_hash(cwd) {
+        message.push_str(&format!("\nSynara-Workspace-Sha256: {identity_hash}"));
+    }
+    message.push_str(&format!("\nSynara-Cwd-Sha256: {}", path_hash(cwd)));
+    message
+}
+
+fn worktree_count(cwd: &Path) -> Option<usize> {
+    git_stdout(cwd, &["worktree", "list", "--porcelain"]).map(|listing| {
+        listing
+            .lines()
+            .filter(|line| line.starts_with("worktree "))
+            .count()
+    })
+}
+
+/// Git shares hidden refs across every linked worktree, so ref existence is
+/// not enough to prove a snapshot belongs to this checkout. New checkpoints
+/// carry a hash of their canonical checkout root. Legacy refs have no such
+/// metadata; when multiple worktrees exist, restoring them is ambiguous and
+/// must fail closed rather than overwrite the wrong checkout.
+fn validate_checkpoint_workspace(cwd: &Path, reference: &str) -> Result<(), WsErr> {
+    let Some(message) = git_stdout(cwd, &["show", "-s", "--format=%B", reference]) else {
+        return Err(err("checkpoint workspace provenance could not be verified"));
+    };
+    let recorded = message
+        .lines()
+        .find_map(|line| line.strip_prefix("Synara-Workspace-Sha256: "));
+    if let Some(recorded) = recorded {
+        if Some(recorded.to_string()) != checkout_identity_hash(cwd) {
+            return Err(err(
+                "checkpoint belongs to a different git worktree; refusing to restore it here",
+            ));
+        }
+        let recorded_cwd = message
+            .lines()
+            .find_map(|line| line.strip_prefix("Synara-Cwd-Sha256: "));
+        let cwd_hash = path_hash(cwd);
+        if recorded_cwd != Some(cwd_hash.as_str()) {
+            return Err(err(
+                "checkpoint belongs to a different working directory; refusing to restore it here",
+            ));
+        }
+        return Ok(());
+    }
+    let Some(worktree_count) = worktree_count(cwd) else {
+        return Err(err("checkpoint workspace provenance could not be verified"));
+    };
+    if worktree_count > 1 {
+        return Err(err(
+            "checkpoint predates workspace provenance metadata and this repository has multiple worktrees; refusing ambiguous restore",
+        ));
+    }
+    Ok(())
+}
+
 /// Write the full worktree state (tracked + untracked, honoring ignore rules)
 /// into a throwaway index and return its tree id. Nothing touches the user's
 /// index, worktree, or refs.
@@ -192,14 +275,12 @@ fn commit_worktree_tree(cwd: &Path, tree_id: &str, reference: &str) -> Result<Op
         return Ok(Some(existing));
     }
     let mut commit_args: Vec<String> = vec![tree_id.to_string()];
-    if let Some(head) = head_commit(cwd) {
+    let head = head_commit(cwd);
+    if let Some(head) = &head {
         commit_args.push("-p".into());
-        commit_args.push(head);
+        commit_args.push(head.clone());
     }
-    let message = format!(
-        "synara checkpoint\n\nSynara-Head: {}",
-        head_commit(cwd).unwrap_or_default()
-    );
+    let message = checkpoint_message(cwd, "synara checkpoint", head.as_deref().unwrap_or_default());
     let commit = Command::new("git")
         .arg("-C")
         .arg(cwd)
@@ -1072,7 +1153,7 @@ fn capture_tree_at_head(cwd: &Path, reference: &str) -> Result<Option<String>, W
     let Some(tree_id) = tree else {
         return Ok(None);
     };
-    let message = format!("synara checkpoint base\n\nSynara-Head: {head}");
+    let message = checkpoint_message(cwd, "synara checkpoint base", &head);
     let commit = Command::new("git")
         .arg("-C")
         .arg(cwd)
@@ -1153,6 +1234,7 @@ fn revert_inner(thread_id: &str, turn_count: i64, root: &Path) -> Result<(), WsE
     if ref_commit(root, &reference).is_none() {
         return Err(err(format!("checkpoint ref {reference} not found")));
     }
+    validate_checkpoint_workspace(root, &reference)?;
     // Rescue snapshot of the pre-revert worktree, mirroring upstream
     // revert-rescue refs: if the restore itself fails midway, the user's
     // pre-revert state is recoverable from the hidden ref.
@@ -1278,6 +1360,135 @@ mod tests {
         run(&["add", "."]);
         run(&["commit", "-q", "-m", "init"]);
         dir
+    }
+
+    fn add_linked_worktree(dir: &Path, linked: &Path) {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(["worktree", "add", "-q"])
+            .arg(linked)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git worktree add: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    #[test]
+    fn revert_refuses_checkpoint_captured_in_another_worktree() {
+        let dir = temp_repo();
+        let linked = PathBuf::from(format!("{}-linked", dir.display()));
+        let _ = std::fs::remove_dir_all(&linked);
+        add_linked_worktree(&dir, &linked);
+        std::fs::write(dir.join("a.txt"), "main capture").unwrap();
+        let reference = ref_for_turn("t", 1);
+        capture(&dir, &reference).unwrap();
+        std::fs::write(linked.join("a.txt"), "linked live").unwrap();
+
+        let error = revert_inner("t", 1, &linked).expect_err("cross-worktree revert refused");
+
+        assert!(error.0.contains("different git worktree"), "{}", error.0);
+        assert_eq!(
+            std::fs::read_to_string(linked.join("a.txt")).unwrap(),
+            "linked live"
+        );
+        let _ = std::fs::remove_dir_all(&linked);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn revert_allows_checkpoint_captured_in_same_linked_worktree() {
+        let dir = temp_repo();
+        let linked = PathBuf::from(format!("{}-linked", dir.display()));
+        let _ = std::fs::remove_dir_all(&linked);
+        add_linked_worktree(&dir, &linked);
+        std::fs::write(linked.join("a.txt"), "linked capture").unwrap();
+        let reference = ref_for_turn("t", 1);
+        capture(&linked, &reference).unwrap();
+        std::fs::write(linked.join("a.txt"), "after capture").unwrap();
+
+        revert_inner("t", 1, &linked).unwrap();
+
+        assert_eq!(
+            std::fs::read_to_string(linked.join("a.txt")).unwrap(),
+            "linked capture"
+        );
+        let _ = std::fs::remove_dir_all(&linked);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn revert_refuses_checkpoint_captured_in_another_scoped_cwd() {
+        let dir = temp_repo();
+        std::fs::create_dir_all(dir.join("pkg/a")).unwrap();
+        std::fs::create_dir_all(dir.join("pkg/b")).unwrap();
+        std::fs::write(dir.join("pkg/a/file.txt"), "base").unwrap();
+        std::fs::write(dir.join("pkg/b/file.txt"), "sibling base").unwrap();
+        for args in [
+            vec!["add", "pkg/a/file.txt", "pkg/b/file.txt"],
+            vec!["commit", "-q", "-m", "packages"],
+        ] {
+            let out = Command::new("git")
+                .arg("-C")
+                .arg(&dir)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        }
+        let package_a = dir.join("pkg/a");
+        let package_b = dir.join("pkg/b");
+        std::fs::write(package_a.join("file.txt"), "captured").unwrap();
+        let reference = ref_for_turn("t", 1);
+        capture(&package_a, &reference).unwrap();
+        std::fs::write(package_b.join("file.txt"), "sibling dirty").unwrap();
+
+        let error = revert_inner("t", 1, &package_b).expect_err("cross-cwd revert refused");
+
+        assert!(error.0.contains("different working directory"), "{}", error.0);
+        assert_eq!(
+            std::fs::read_to_string(package_b.join("file.txt")).unwrap(),
+            "sibling dirty"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_checkpoint_is_ambiguous_when_multiple_worktrees_exist() {
+        let dir = temp_repo();
+        let linked = PathBuf::from(format!("{}-linked", dir.display()));
+        let _ = std::fs::remove_dir_all(&linked);
+        let tree = git_stdout(&dir, &["rev-parse", "--verify", "HEAD^{tree}"]).unwrap();
+        let commit = Command::new("git")
+            .arg("-C")
+            .arg(&dir)
+            .args(["commit-tree", &tree, "-m", "legacy checkpoint"])
+            .env("GIT_AUTHOR_NAME", "Synara")
+            .env("GIT_AUTHOR_EMAIL", "synara@users.noreply.github.com")
+            .env("GIT_COMMITTER_NAME", "Synara")
+            .env("GIT_COMMITTER_EMAIL", "synara@users.noreply.github.com")
+            .output()
+            .unwrap();
+        assert!(commit.status.success());
+        let commit = String::from_utf8_lossy(&commit.stdout).trim().to_string();
+        let reference = ref_for_turn("t", 1);
+        let update = Command::new("git")
+            .arg("-C")
+            .arg(&dir)
+            .args(["update-ref", &reference, &commit])
+            .output()
+            .unwrap();
+        assert!(update.status.success());
+        add_linked_worktree(&dir, &linked);
+
+        let error = revert_inner("t", 1, &dir).expect_err("ambiguous legacy revert refused");
+
+        assert!(error.0.contains("multiple worktrees"), "{}", error.0);
+        let _ = std::fs::remove_dir_all(&linked);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
