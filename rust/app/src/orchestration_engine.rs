@@ -4295,6 +4295,9 @@ pub fn fire_due_usage_limit_recoveries() -> usize {
         let epoch_matches = epoch == settings.get("usageLimitRecoveryEpoch").cloned().unwrap_or(Value::Null);
         let now = iso_now_ms();
         if !auto_enabled || !epoch_matches {
+            if recovery.get("state").and_then(Value::as_str) == Some("resuming") {
+                continue;
+            }
             let Some(recovery_id) = recovery.get("id").and_then(Value::as_str) else {
                 continue;
             };
@@ -10942,6 +10945,7 @@ pub fn recover_orphaned_turns() -> (Vec<String>, Vec<String>) {
             "UPDATE projection_thread_messages SET is_streaming = 0, updated_at = ?3              WHERE thread_id = ?1 AND turn_id = ?2 AND is_streaming = 1",
             params![thread_id, turn_id, now],
         );
+        finish_usage_limit_recovery(&conn, thread_id, turn_id);
         affected_threads.insert(thread_id.clone());
     }
 
