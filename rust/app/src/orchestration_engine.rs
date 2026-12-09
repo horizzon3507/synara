@@ -5202,6 +5202,169 @@ pub fn consume_quit_resume_record() -> usize {
     resumed
 }
 
+#[derive(Clone)]
+struct RestartOrphanedTask {
+    task_id: String,
+    tool_use_id: Option<String>,
+    workflow_task_id: Option<String>,
+    turn_id: Option<String>,
+}
+
+#[derive(Clone)]
+struct OpenRestartTask {
+    started_at: String,
+    tool_use_id: Option<String>,
+    workflow_task_id: Option<String>,
+    turn_id: Option<String>,
+}
+
+fn task_payload_string<'a>(payload: &'a Value, key: &str) -> Option<&'a str> {
+    payload
+        .get(key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+}
+
+fn upsert_open_restart_task(
+    open: &mut Vec<(String, OpenRestartTask)>,
+    task_id: &str,
+    started_at: &str,
+    turn_id: Option<&str>,
+    tool_use_id: Option<&str>,
+    workflow_task_id: Option<&str>,
+    replace: bool,
+) {
+    if let Some((_, existing)) = open.iter_mut().find(|(id, _)| id == task_id) {
+        if replace {
+            *existing = OpenRestartTask {
+                started_at: started_at.to_string(),
+                tool_use_id: tool_use_id.map(str::to_string),
+                workflow_task_id: workflow_task_id.map(str::to_string),
+                turn_id: turn_id.map(str::to_string),
+            };
+        }
+        return;
+    }
+    open.push((
+        task_id.to_string(),
+        OpenRestartTask {
+            started_at: started_at.to_string(),
+            tool_use_id: tool_use_id.map(str::to_string),
+            workflow_task_id: workflow_task_id.map(str::to_string),
+            turn_id: turn_id.map(str::to_string),
+        },
+    ));
+}
+
+fn find_restart_orphaned_tasks(
+    conn: &rusqlite::Connection,
+    thread_id: &str,
+    started_before: &str,
+) -> Vec<RestartOrphanedTask> {
+    let activities: Vec<(String, String, Option<String>, String)> = conn
+        .prepare(
+            "SELECT kind, payload_json, turn_id, created_at FROM projection_thread_activities \
+             WHERE thread_id = ?1 \
+             ORDER BY COALESCE(sequence, 9223372036854775807), created_at, activity_id",
+        )
+        .and_then(|mut stmt| {
+            let rows = stmt
+                .query_map(params![thread_id], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, Option<String>>(2)?,
+                        row.get::<_, String>(3)?,
+                    ))
+                })?
+                .filter_map(|row| row.ok())
+                .collect::<Vec<_>>();
+            Ok(rows)
+        })
+        .unwrap_or_default();
+    let mut open: Vec<(String, OpenRestartTask)> = Vec::new();
+    for (kind, payload_raw, turn_id, created_at) in activities {
+        let Ok(payload) = serde_json::from_str::<Value>(&payload_raw) else {
+            continue;
+        };
+        if kind == "runtime.warning" {
+            if payload.get("nativeEventType").and_then(Value::as_str)
+                != Some("background_tasks_changed")
+            {
+                continue;
+            }
+            let Some(tasks) = payload
+                .get("data")
+                .and_then(|data| data.get("tasks"))
+                .and_then(Value::as_array)
+            else {
+                continue;
+            };
+            for task in tasks {
+                if let Some(task_id) = task_payload_string(task, "task_id") {
+                    upsert_open_restart_task(
+                        &mut open,
+                        task_id,
+                        &created_at,
+                        turn_id.as_deref(),
+                        None,
+                        None,
+                        false,
+                    );
+                }
+            }
+            continue;
+        }
+        let Some(task_id) = task_payload_string(&payload, "taskId") else {
+            continue;
+        };
+        match kind.as_str() {
+            "task.started" => upsert_open_restart_task(
+                &mut open,
+                task_id,
+                &created_at,
+                turn_id.as_deref(),
+                task_payload_string(&payload, "toolUseId"),
+                task_payload_string(&payload, "workflowTaskId"),
+                true,
+            ),
+            "task.completed" => {
+                open.retain(|(id, _)| id != task_id);
+            }
+            "task.updated" => {
+                let status = task_payload_string(&payload, "status");
+                if matches!(
+                    status,
+                    Some("completed" | "failed" | "killed" | "paused")
+                ) {
+                    open.retain(|(id, _)| id != task_id);
+                } else if payload.get("isBackgrounded").and_then(Value::as_bool) == Some(true) {
+                    upsert_open_restart_task(
+                        &mut open,
+                        task_id,
+                        &created_at,
+                        turn_id.as_deref(),
+                        None,
+                        None,
+                        false,
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+    open.into_iter()
+        .filter(|(_, task)| task.started_at.as_str() < started_before)
+        .map(|(task_id, task)| RestartOrphanedTask {
+            task_id,
+            tool_use_id: task.tool_use_id,
+            workflow_task_id: task.workflow_task_id,
+            turn_id: task.turn_id,
+        })
+        .collect()
+}
+
 fn cancel_any_provider_turn(thread_id: &str) {
     crate::acp_runner::cancel_turn(thread_id);
     crate::codex_runner::cancel_turn(thread_id);
@@ -11366,6 +11529,69 @@ pub fn recover_orphaned_turns() -> (Vec<String>, Vec<String>) {
     }
 
     for thread_id in &affected_threads {
+        let orphaned_tasks = find_restart_orphaned_tasks(&conn, thread_id, &now);
+        if orphaned_tasks.is_empty() {
+            continue;
+        }
+        let max_sequence: Option<i64> = conn
+            .query_row(
+                "SELECT MAX(sequence) FROM projection_thread_activities WHERE thread_id = ?1",
+                params![thread_id],
+                |row| row.get(0),
+            )
+            .unwrap_or(None);
+        let provider_name: Option<String> = conn
+            .query_row(
+                "SELECT provider_name FROM projection_thread_sessions WHERE thread_id = ?1",
+                params![thread_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .ok()
+            .flatten()
+            .flatten();
+        for (index, task) in orphaned_tasks.iter().enumerate() {
+            let command_id =
+                format!("restart-reconcile-task:{thread_id}:{}:{now}", task.task_id);
+            let mut payload = Map::new();
+            payload.insert("taskId".into(), json!(task.task_id));
+            payload.insert("status".into(), json!("stopped"));
+            if provider_name.as_deref() == Some("devin") {
+                payload.insert("awaitingProviderConfirmation".into(), json!(true));
+            }
+            if let Some(tool_use_id) = &task.tool_use_id {
+                payload.insert("toolUseId".into(), json!(tool_use_id));
+            }
+            if let Some(workflow_task_id) = &task.workflow_task_id {
+                payload.insert("workflowTaskId".into(), json!(workflow_task_id));
+            }
+            let mut activity = Map::new();
+            activity.insert("id".into(), json!(command_id.clone()));
+            activity.insert("tone".into(), json!("info"));
+            activity.insert("kind".into(), json!("task.completed"));
+            activity.insert("summary".into(), json!("Task stopped"));
+            activity.insert("payload".into(), Value::Object(payload));
+            activity.insert(
+                "turnId".into(),
+                task.turn_id.as_ref().map_or(Value::Null, |turn_id| json!(turn_id)),
+            );
+            if let Some(sequence) = max_sequence {
+                activity.insert(
+                    "sequence".into(),
+                    json!(sequence + 1 + i64::try_from(index).unwrap_or(0)),
+                );
+            }
+            activity.insert("createdAt".into(), json!(now));
+            let mut command = Map::new();
+            command.insert("commandId".into(), json!(command_id));
+            command.insert("threadId".into(), json!(thread_id));
+            command.insert("activity".into(), Value::Object(activity));
+            command.insert("createdAt".into(), json!(now));
+            let _ = thread_activity_append(&command);
+        }
+    }
+
+    for thread_id in &affected_threads {
         let streaming_messages: Vec<(String, Option<String>)> = conn
             .prepare(
                 "SELECT message_id, turn_id FROM projection_thread_messages \
@@ -12718,8 +12944,9 @@ mod workspace_resolution_tests {
 mod resume_recovery_tests {
     use super::{
         CrashResumeMessage, ResumeLatestTurn, continued_provider_session_for_start,
-        crash_resume_candidate_allowed, crash_resume_turn_id, resume_precondition_violation_parts,
+        crash_resume_candidate_allowed, crash_resume_turn_id, find_restart_orphaned_tasks,
         finish_usage_limit_recovery, mark_usage_limit_recovery_started,
+        resume_precondition_violation_parts,
         stale_pending_interaction_activity_command, timeline_pending_request_ids,
         upsert_session_projection,
     };
@@ -13009,6 +13236,80 @@ mod resume_recovery_tests {
             crash_resume_turn_id(&conn, "t").unwrap().as_deref(),
             Some("turn-live")
         );
+    }
+
+    #[test]
+    fn restart_orphaned_tasks_follow_upstream_lifecycle_rules() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE projection_thread_activities (
+              activity_id TEXT,
+              thread_id TEXT,
+              turn_id TEXT,
+              kind TEXT,
+              payload_json TEXT,
+              created_at TEXT,
+              sequence INTEGER
+            );",
+        )
+        .unwrap();
+        let add = |id: &str, kind: &str, payload: Value, created_at: &str, sequence: i64| {
+            conn.execute(
+                "INSERT INTO projection_thread_activities \
+                 (activity_id, thread_id, turn_id, kind, payload_json, created_at, sequence) \
+                 VALUES (?1, 't', 'turn-1', ?2, ?3, ?4, ?5)",
+                rusqlite::params![id, kind, payload.to_string(), created_at, sequence],
+            )
+            .unwrap();
+        };
+        add(
+            "start-open",
+            "task.started",
+            serde_json::json!({"taskId":"open","toolUseId":"tool-1","workflowTaskId":"workflow-1"}),
+            "2026-01-01T00:00:01.000Z",
+            1,
+        );
+        add(
+            "start-closed",
+            "task.started",
+            serde_json::json!({"taskId":"closed"}),
+            "2026-01-01T00:00:02.000Z",
+            2,
+        );
+        add(
+            "complete-closed",
+            "task.completed",
+            serde_json::json!({"taskId":"closed"}),
+            "2026-01-01T00:00:03.000Z",
+            3,
+        );
+        add(
+            "background-open",
+            "task.updated",
+            serde_json::json!({"taskId":"backgrounded","isBackgrounded":true}),
+            "2026-01-01T00:00:04.000Z",
+            4,
+        );
+        add(
+            "warning-open",
+            "runtime.warning",
+            serde_json::json!({"nativeEventType":"background_tasks_changed","data":{"tasks":[{"task_id":"native-task"}]}}),
+            "2026-01-01T00:00:05.000Z",
+            5,
+        );
+        add(
+            "start-late",
+            "task.started",
+            serde_json::json!({"taskId":"late"}),
+            "2026-01-01T00:00:11.000Z",
+            6,
+        );
+        let tasks = find_restart_orphaned_tasks(&conn, "t", "2026-01-01T00:00:10.000Z");
+        let ids: Vec<&str> = tasks.iter().map(|task| task.task_id.as_str()).collect();
+        assert_eq!(ids, vec!["open", "backgrounded", "native-task"]);
+        assert_eq!(tasks[0].tool_use_id.as_deref(), Some("tool-1"));
+        assert_eq!(tasks[0].workflow_task_id.as_deref(), Some("workflow-1"));
+        assert_eq!(tasks[0].turn_id.as_deref(), Some("turn-1"));
     }
 
     #[test]
