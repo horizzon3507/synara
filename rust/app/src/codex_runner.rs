@@ -1411,7 +1411,9 @@ fn run_turn(thread_id: &str, message_id: &str, text: &str, cwd: &str) -> Result<
             let child: Child = match command.spawn() {
                 Ok(c) => c,
                 Err(e) => {
-                    let _ = set_turn_state(&conn, thread_id, &turn_id, "error", true);
+                    let _ = crate::acp_runner::set_turn_state_without_checkpoint(
+                        &conn, thread_id, &turn_id, "error", true,
+                    );
                     crate::orchestration_engine::pause_goal_for_terminal_state(thread_id, "error");
                     let msg = format!("could not launch `codex app-server`: {e}");
                     let _ = set_session(&conn, thread_id, "error", Some(""), Some(&msg), None);
@@ -1449,6 +1451,7 @@ fn run_turn(thread_id: &str, message_id: &str, text: &str, cwd: &str) -> Result<
     let mut usage_windows = json!({});
     let mut final_usage: Option<Value> = None;
     let mut usage_limit_error = false;
+    let mut provider_turn_accepted = false;
     let result = (|| -> Result<String, WsErr> {
         let provider_thread_id = if let Some(reused) = reused_thread.clone() {
             reused
@@ -1573,6 +1576,7 @@ fn run_turn(thread_id: &str, message_id: &str, text: &str, cwd: &str) -> Result<
             },
         });
         let turn_res = rpc.call("turn/start", turn_params)?;
+        provider_turn_accepted = true;
         let provider_turn_id = turn_res
             .pointer("/turn/id")
             .and_then(Value::as_str)
@@ -1888,7 +1892,13 @@ fn run_turn(thread_id: &str, message_id: &str, text: &str, cwd: &str) -> Result<
                 final_usage.as_ref(),
                 Some(&format!("{:?}", e)),
             );
-            set_turn_state(&conn, thread_id, &turn_id, state, true)?;
+            if provider_turn_accepted {
+                set_turn_state(&conn, thread_id, &turn_id, state, true)?;
+            } else {
+                crate::acp_runner::set_turn_state_without_checkpoint(
+                    &conn, thread_id, &turn_id, state, true,
+                )?;
+            }
             if !cancelled_flag && usage_limit_error {
                 let now_ms = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)

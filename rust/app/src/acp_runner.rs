@@ -443,6 +443,29 @@ pub(crate) fn set_turn_state(
     state: &str,
     completed: bool,
 ) -> Result<(), WsErr> {
+    set_turn_state_inner(conn, thread_id, turn_id, state, completed, true)
+}
+
+/// Terminal local rejection before the provider accepted a turn has no
+/// provider-native turn or workspace mutation to checkpoint.
+pub(crate) fn set_turn_state_without_checkpoint(
+    conn: &Connection,
+    thread_id: &str,
+    turn_id: &str,
+    state: &str,
+    completed: bool,
+) -> Result<(), WsErr> {
+    set_turn_state_inner(conn, thread_id, turn_id, state, completed, false)
+}
+
+fn set_turn_state_inner(
+    conn: &Connection,
+    thread_id: &str,
+    turn_id: &str,
+    state: &str,
+    completed: bool,
+    capture_checkpoint: bool,
+) -> Result<(), WsErr> {
     let now = iso_now_ms();
     let format_context = if completed {
         let workspace = crate::orchestration_engine::resolve_thread_workspace_cwd(conn, thread_id);
@@ -484,12 +507,14 @@ pub(crate) fn set_turn_state(
         // provider state. Upstream can wait through its workspace lease; this
         // port has no lease yet, and queued turns must not start (and mutate
         // the tree) before the terminal snapshot and turn count are durable.
-        crate::checkpointing::capture_turn_checkpoint_with_status(
-            thread_id,
-            turn_id,
-            root,
-            crate::checkpointing::status_for_terminal_turn_state(state),
-        );
+        if capture_checkpoint {
+            crate::checkpointing::capture_turn_checkpoint_with_status(
+                thread_id,
+                turn_id,
+                root,
+                crate::checkpointing::status_for_terminal_turn_state(state),
+            );
+        }
         if state == "completed" {
             crate::thread_git_metadata::spawn_capture(thread_id.to_string());
             crate::hub_outputs::capture_outputs(thread_id, turn_id);
