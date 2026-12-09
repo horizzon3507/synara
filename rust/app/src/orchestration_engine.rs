@@ -13182,6 +13182,19 @@ fn replay_projection_event(
     Ok(())
 }
 
+
+/// Destructive history edits are not idempotent against non-reset thread
+/// projections. Repair intentionally preserves existing thread rows (upstream
+/// does the same to avoid losing history unavailable in the event log), so an
+/// already-applied revert/rollback must not be interpreted a second time and
+/// delete interactions that were created after it.
+fn repair_replays_projection_event(event_type: &str) -> bool {
+    !matches!(
+        event_type,
+        "thread.reverted" | "thread.conversation-rolled-back"
+    )
+}
+
 fn repair_state() -> Result<Value, WsErr> {
     let conn = open_state_rw()?;
     conn.execute_batch("PRAGMA busy_timeout = 5000;")
@@ -13256,14 +13269,16 @@ fn repair_state() -> Result<Value, WsErr> {
             let metadata_json: String = row.get(5).map_err(|e| err(e.to_string()))?;
             let parsed: Value = serde_json::from_str(&payload_json).unwrap_or(Value::Null);
             let payload = payload_after_persisted_upcast(&event_type, &parsed, &metadata_json);
-            replay_projection_event(
-                &conn,
-                &event_type,
-                &stream_id,
-                &payload,
-                sequence,
-                &occurred_at,
-            )?;
+            if repair_replays_projection_event(&event_type) {
+                replay_projection_event(
+                    &conn,
+                    &event_type,
+                    &stream_id,
+                    &payload,
+                    sequence,
+                    &occurred_at,
+                )?;
+            }
         }
         Ok(())
     })();
@@ -15187,6 +15202,15 @@ mod checkpoint_revert_projection_tests {
             remaining_messages,
             vec!["a-import", "u-import", "a-legacy", "u-legacy"]
         );
+    }
+
+    #[test]
+    fn repair_skips_non_idempotent_history_rewrites() {
+        assert!(!super::repair_replays_projection_event("thread.reverted"));
+        assert!(!super::repair_replays_projection_event(
+            "thread.conversation-rolled-back"
+        ));
+        assert!(super::repair_replays_projection_event("thread.message-sent"));
     }
 }
 
