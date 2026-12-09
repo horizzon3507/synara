@@ -9415,6 +9415,15 @@ fn revert_complete(command: &Map<String, Value>) -> Result<Value, WsErr> {
         append_activity_projection(conn, &thread_id, &activity, sequence)?;
         apply_checkpoint_revert_projection(conn, &thread_id, turn_count, &created_at)
     })?;
+    // Domain state is authoritative, so the pre-revert rescue ref is dropped
+    // only once the completion has committed. If the process crashed before
+    // this point the hidden ref remains recoverable.
+    if let (Some(rescue_ref), Some(root)) = (
+        command.get("rescueRef").and_then(Value::as_str),
+        command.get("workspaceRoot").and_then(Value::as_str),
+    ) {
+        crate::checkpointing::delete_checkpoint_ref(std::path::Path::new(root), rescue_ref);
+    }
     Ok(json!({ "sequence": seq }))
 }
 

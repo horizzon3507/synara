@@ -76,7 +76,7 @@ pub(crate) fn ref_for_turn_live(thread_id: &str, turn_id: &str, revision: &str) 
     )
 }
 
-fn delete_checkpoint_ref(cwd: &Path, reference: &str) {
+pub(crate) fn delete_checkpoint_ref(cwd: &Path, reference: &str) {
     let _ = Command::new("git")
         .arg("-C")
         .arg(cwd)
@@ -1457,7 +1457,14 @@ pub(crate) fn spawn_revert(
         command.insert("createdAt".into(), json!(now));
         command.insert("turnCount".into(), json!(turn_count));
         match outcome {
-            Ok(()) => {
+            Ok(rescue_ref) => {
+                if let Some(rescue_ref) = rescue_ref {
+                    command.insert("rescueRef".into(), json!(rescue_ref));
+                    command.insert(
+                        "workspaceRoot".into(),
+                        json!(root.to_string_lossy().to_string()),
+                    );
+                }
                 let _ = crate::orchestration_engine::handle(
                     "orchestration.dispatchCommand",
                     &serde_json::Value::Object(command),
@@ -1604,7 +1611,7 @@ fn rollback_provider_conversation_after_revert(
     crate::codex_runner::rollback_thread(thread_id, num_turns)
 }
 
-fn revert_inner(thread_id: &str, turn_count: i64, root: &Path) -> Result<(), WsErr> {
+fn revert_inner(thread_id: &str, turn_count: i64, root: &Path) -> Result<Option<String>, WsErr> {
     let reference = ref_for_turn(thread_id, turn_count);
     if ref_commit(root, &reference).is_none() {
         return Err(err(format!("checkpoint ref {reference} not found")));
@@ -1667,13 +1674,15 @@ fn revert_inner(thread_id: &str, turn_count: i64, root: &Path) -> Result<(), WsE
         };
     }
 
-    // Once a native Codex rollback has committed (or no rollback was needed),
-    // the rescue has no upstream lifecycle reason to remain. Providers without
-    // rollback coverage in the Rust port keep the hidden rescue as a safety copy.
+    // Domain state is authoritative, so the rescue ref is dropped only once
+    // the completion command has committed (see `thread.revert.complete`).
+    // Providers without rollback coverage in the Rust port keep the hidden
+    // rescue as a safety copy.
     if rolled_back_turns == 0 || provider.as_deref() == Some("codex") {
-        delete_checkpoint_ref(root, &rescue);
+        Ok(Some(rescue))
+    } else {
+        Ok(None)
     }
-    Ok(())
 }
 
 #[cfg(test)]
