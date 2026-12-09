@@ -280,7 +280,7 @@ fn sqlite_lock_contention(error: &rusqlite::Error) -> bool {
     }
 }
 
-fn execute_batch_with_lock_retry(conn: &Connection, sql: &str) -> Result<(), rusqlite::Error> {
+pub(crate) fn execute_batch_with_lock_retry(conn: &Connection, sql: &str) -> Result<(), rusqlite::Error> {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     loop {
         match conn.execute_batch(sql) {

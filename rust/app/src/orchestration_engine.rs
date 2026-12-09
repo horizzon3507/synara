@@ -139,6 +139,88 @@ mod persisted_metadata_tests {
     }
 
     #[test]
+    fn concurrent_commit_events_allocate_unique_stream_versions() {
+        let root = std::env::temp_dir().join(format!("synara-commit-events-test-{}", uuid_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let db = root.join("state.sqlite");
+        {
+            let conn = Connection::open(&db).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE orchestration_events (
+                  sequence INTEGER PRIMARY KEY AUTOINCREMENT,
+                  event_id TEXT NOT NULL UNIQUE,
+                  aggregate_kind TEXT NOT NULL,
+                  stream_id TEXT NOT NULL,
+                  stream_version INTEGER NOT NULL,
+                  event_type TEXT NOT NULL,
+                  occurred_at TEXT NOT NULL,
+                  command_id TEXT,
+                  causation_event_id TEXT,
+                  correlation_id TEXT,
+                  actor_kind TEXT NOT NULL,
+                  payload_json TEXT NOT NULL,
+                  metadata_json TEXT NOT NULL
+                );
+                CREATE UNIQUE INDEX idx_orch_events_stream_version
+                  ON orchestration_events(aggregate_kind, stream_id, stream_version);
+                CREATE TABLE orchestration_command_receipts (
+                  command_id TEXT PRIMARY KEY,
+                  aggregate_kind TEXT NOT NULL,
+                  aggregate_id TEXT NOT NULL,
+                  accepted_at TEXT NOT NULL,
+                  result_sequence INTEGER,
+                  status TEXT NOT NULL,
+                  error TEXT,
+                  fingerprint_version TEXT,
+                  command_fingerprint TEXT
+                );
+                CREATE TABLE projection_state (
+                  projector TEXT PRIMARY KEY,
+                  last_applied_sequence INTEGER NOT NULL,
+                  updated_at TEXT NOT NULL
+                );",
+            )
+            .unwrap();
+        }
+
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let db = db.clone();
+            handles.push(std::thread::spawn(move || {
+                let conn = Connection::open(db).unwrap();
+                for _ in 0..5 {
+                    let event = out_event(
+                        "thread.session-set",
+                        "thread",
+                        "2026-01-01T00:00:00.000Z",
+                        json!({"threadId": "thread"}),
+                    );
+                    commit_events(&conn, &[event], &uuid_v4()).unwrap();
+                }
+            }));
+        }
+        for handle in handles {
+            handle.join().unwrap();
+        }
+
+        let conn = Connection::open(&db).unwrap();
+        let count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM orchestration_events", [], |row| row.get(0))
+            .unwrap();
+        let distinct: i64 = conn
+            .query_row(
+                "SELECT COUNT(DISTINCT stream_version) FROM orchestration_events                  WHERE aggregate_kind = 'thread' AND stream_id = 'thread'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 40);
+        assert_eq!(distinct, 40);
+        drop(conn);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn devin_default_is_swe_21_max() {
         assert_eq!(
             default_model_selection_for_provider("devin"),
@@ -1560,69 +1642,86 @@ fn require_thread(conn: &Connection, thread_id: &str) -> Result<ThreadRow, WsErr
 /// Appends every event (incrementing stream_version per stream), writes the
 /// command receipt against the final event's sequence, returns that sequence.
 fn commit_events(conn: &Connection, events: &[OutEvent], command_id: &str) -> Result<i64, WsErr> {
-    let tx = conn
-        .unchecked_transaction()
-        .map_err(|e| err(e.to_string()))?;
-    let mut sequence = 0i64;
-    for ev in events {
-        let stream_version: i64 = tx
-            .query_row(
-                "SELECT COALESCE(MAX(stream_version), 0) + 1 \
-                 FROM orchestration_events WHERE aggregate_kind = ?2 AND stream_id = ?1",
-                params![ev.thread_id, ev.agg_kind],
-                |r| r.get(0),
+    // Stream versions are read before insertion. Deferred SQLite transactions
+    // let two same-thread command writers read the same version before either
+    // takes the write lock, so one event then dies on the stream unique index.
+    // BEGIN IMMEDIATE serializes the read+insert critical section instead.
+    crate::acp_runner::execute_batch_with_lock_retry(conn, "BEGIN IMMEDIATE")
+        .map_err(|e| err(format!("begin command events: {e}")))?;
+    let result = (|| -> Result<i64, WsErr> {
+        let mut sequence = 0i64;
+        for ev in events {
+            let stream_version: i64 = conn
+                .query_row(
+                    "SELECT COALESCE(MAX(stream_version), 0) + 1 \
+                     FROM orchestration_events WHERE aggregate_kind = ?2 AND stream_id = ?1",
+                    params![ev.thread_id, ev.agg_kind],
+                    |r| r.get(0),
+                )
+                .map_err(|e| err(e.to_string()))?;
+            conn.execute(
+                "INSERT INTO orchestration_events \
+                 (event_id, aggregate_kind, stream_id, stream_version, event_type, occurred_at, \
+                  command_id, causation_event_id, correlation_id, actor_kind, payload_json, metadata_json) \
+                 VALUES (?1, ?10, ?2, ?3, ?4, ?5, ?6, ?7, ?6, 'client', ?8, ?9)",
+                params![
+                    ev.event_id,
+                    ev.thread_id,
+                    stream_version,
+                    ev.event_type,
+                    ev.occurred_at,
+                    command_id,
+                    ev.causation_event_id,
+                    ev.payload.to_string(),
+                    persisted_metadata_json(ev.metadata.as_ref()),
+                    ev.agg_kind,
+                ],
             )
-            .map_err(|e| err(e.to_string()))?;
-        tx.execute(
-            "INSERT INTO orchestration_events \
-             (event_id, aggregate_kind, stream_id, stream_version, event_type, occurred_at, \
-              command_id, causation_event_id, correlation_id, actor_kind, payload_json, metadata_json) \
-             VALUES (?1, ?10, ?2, ?3, ?4, ?5, ?6, ?7, ?6, 'client', ?8, ?9)",
+            .map_err(|e| err(format!("append {} event: {e}", ev.event_type)))?;
+            sequence = conn.last_insert_rowid();
+        }
+        let last = events
+            .last()
+            .ok_or_else(|| err("dispatch produced no events"))?;
+        // Advance the shared projection cursor so shell subscribers rebuild:
+        // snapshot_sequence() is MAX(projection_state.last_applied_sequence) and
+        // without this stamp it never moved outside the repair path, leaving
+        // subscribeShell permanently silent for every live mutation.
+        conn.execute(
+            "INSERT OR REPLACE INTO projection_state \
+             (projector, last_applied_sequence, updated_at) VALUES ('projection.hot', ?1, ?2)",
+            params![sequence, iso_now_ms()],
+        )
+        .map_err(|e| err(format!("stamp projection cursor: {e}")))?;
+        conn.execute(
+            "INSERT INTO orchestration_command_receipts \
+             (command_id, aggregate_kind, aggregate_id, accepted_at, result_sequence, status, error, \
+              fingerprint_version, command_fingerprint) \
+             VALUES (?1, ?5, ?2, ?3, ?4, 'accepted', NULL, NULL, NULL)",
             params![
-                ev.event_id,
-                ev.thread_id,
-                stream_version,
-                ev.event_type,
-                ev.occurred_at,
                 command_id,
-                ev.causation_event_id,
-                ev.payload.to_string(),
-                persisted_metadata_json(ev.metadata.as_ref()),
-                ev.agg_kind,
+                last.thread_id,
+                iso_now_ms(),
+                sequence,
+                last.agg_kind
             ],
         )
-        .map_err(|e| err(format!("append {} event: {e}", ev.event_type)))?;
-        sequence = tx.last_insert_rowid();
+        .map_err(|e| err(format!("write command receipt: {e}")))?;
+        Ok(sequence)
+    })();
+    match result {
+        Ok(sequence) => match crate::acp_runner::execute_batch_with_lock_retry(conn, "COMMIT") {
+            Ok(()) => Ok(sequence),
+            Err(error) => {
+                let _ = conn.execute_batch("ROLLBACK");
+                Err(err(format!("commit command events: {error}")))
+            }
+        },
+        Err(error) => {
+            let _ = conn.execute_batch("ROLLBACK");
+            Err(error)
+        }
     }
-    let last = events
-        .last()
-        .ok_or_else(|| err("dispatch produced no events"))?;
-    // Advance the shared projection cursor so shell subscribers rebuild:
-    // snapshot_sequence() is MAX(projection_state.last_applied_sequence) and
-    // without this stamp it never moved outside the repair path, leaving
-    // subscribeShell permanently silent for every live mutation.
-    tx.execute(
-        "INSERT OR REPLACE INTO projection_state \
-         (projector, last_applied_sequence, updated_at) VALUES ('projection.hot', ?1, ?2)",
-        params![sequence, iso_now_ms()],
-    )
-    .map_err(|e| err(format!("stamp projection cursor: {e}")))?;
-    tx.execute(
-        "INSERT INTO orchestration_command_receipts \
-         (command_id, aggregate_kind, aggregate_id, accepted_at, result_sequence, status, error, \
-          fingerprint_version, command_fingerprint) \
-         VALUES (?1, ?5, ?2, ?3, ?4, 'accepted', NULL, NULL, NULL)",
-        params![
-            command_id,
-            last.thread_id,
-            iso_now_ms(),
-            sequence,
-            last.agg_kind
-        ],
-    )
-    .map_err(|e| err(format!("write command receipt: {e}")))?;
-    tx.commit().map_err(|e| err(e.to_string()))?;
-    Ok(sequence)
 }
 
 /// UPDATE projection_threads SET col=?, ... WHERE thread_id=?
