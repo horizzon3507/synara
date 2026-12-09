@@ -11589,20 +11589,6 @@ pub fn recover_orphaned_turns() -> (Vec<String>, Vec<String>) {
         }
     }
 
-    for thread_id in &affected_threads {
-        let _ = crate::acp_runner::append_event(
-            &conn,
-            thread_id,
-            "thread.turn-interrupted",
-            &now,
-            json!({
-                "threadId": thread_id,
-                "reason": "server-restart",
-                "detail": "Synara restarted while this turn was running.",
-            }),
-        );
-    }
-
     for thread_id in &cleanup_threads {
         let latest_revert_lifecycle: Option<String> = conn
             .query_row(
@@ -13111,7 +13097,7 @@ mod resume_recovery_tests {
         CrashResumeMessage, ResumeLatestTurn, continued_provider_session_for_start,
         crash_resume_candidate_allowed, crash_resume_turn_id, find_restart_orphaned_tasks,
         finish_usage_limit_recovery, mark_usage_limit_recovery_started,
-        resume_precondition_violation_parts,
+        resume_precondition_violation_parts, settle_turn_state_from_session,
         stale_pending_interaction_activity_command, timeline_pending_request_ids,
         upsert_session_projection,
     };
@@ -13401,6 +13387,78 @@ mod resume_recovery_tests {
             crash_resume_turn_id(&conn, "t").unwrap().as_deref(),
             Some("turn-live")
         );
+    }
+
+    #[test]
+    fn terminal_sessions_settle_open_turns_like_upstream() {
+        assert_eq!(
+            settle_turn_state_from_session("error", Some("turn-1"), "running"),
+            Some("error")
+        );
+        assert_eq!(
+            settle_turn_state_from_session("ready", None, "interrupted"),
+            Some("interrupted")
+        );
+        assert_eq!(
+            settle_turn_state_from_session("ready", None, "running"),
+            Some("completed")
+        );
+        assert_eq!(settle_turn_state_from_session("idle", None, "running"), None);
+
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE projection_thread_sessions (
+              thread_id TEXT PRIMARY KEY,
+              status TEXT,
+              provider_name TEXT,
+              provider_session_id TEXT,
+              provider_thread_id TEXT,
+              active_turn_id TEXT,
+              last_error TEXT,
+              updated_at TEXT,
+              runtime_mode TEXT,
+              provider_instance_id TEXT
+            );
+            CREATE TABLE projection_turns (
+              thread_id TEXT,
+              turn_id TEXT,
+              state TEXT,
+              requested_at TEXT,
+              started_at TEXT,
+              completed_at TEXT
+            );",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO projection_turns VALUES \
+             ('t', 'turn-open', 'running', '2026-01-01T00:00:01.000Z', \
+              '2026-01-01T00:00:01.000Z', NULL)",
+            [],
+        )
+        .unwrap();
+        upsert_session_projection(
+            &conn,
+            "t",
+            &serde_json::json!({
+                "status": "interrupted",
+                "providerName": "codex",
+                "activeTurnId": null,
+                "lastError": null,
+                "updatedAt": "2026-01-01T00:00:02.000Z",
+                "runtimeMode": "full-access",
+            }),
+        )
+        .unwrap();
+        let (state, completed_at): (String, Option<String>) = conn
+            .query_row(
+                "SELECT state, completed_at FROM projection_turns \
+                 WHERE thread_id = 't' AND turn_id = 'turn-open'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(state, "interrupted");
+        assert_eq!(completed_at.as_deref(), Some("2026-01-01T00:00:02.000Z"));
     }
 
     #[test]
