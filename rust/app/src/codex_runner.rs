@@ -1588,15 +1588,11 @@ fn run_turn(thread_id: &str, message_id: &str, text: &str, cwd: &str) -> Result<
         } else {
             text.to_string()
         };
-        let prompt_text = if fresh_native_session {
-            format!(
-                "{}{}",
-                crate::harness_policy::first_prompt_prefix(),
-                prompt_text
-            )
-        } else {
-            prompt_text
-        };
+        // Upstream delivers the harness policy through the collaboration
+        // mode's native developer_instructions on every turn, so user prompts
+        // never carry it; prefixing here double-injected the policy and could
+        // break slash-led command text on fresh sessions.
+        let prompt_text = prompt_text;
         let attachments = crate::provider_attachments::message_attachments(thread_id, message_id)?;
         let prompt_text = crate::provider_attachments::append_file_attachments_prompt_block(
             &prompt_text,
