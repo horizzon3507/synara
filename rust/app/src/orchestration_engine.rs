@@ -5047,15 +5047,29 @@ pub fn resume_orphaned_turns(thread_ids: &[String], pending_decision_thread_ids:
 
 pub fn consume_quit_resume_record() -> usize {
     let path = PathBuf::from(state_dir()).join("quit-resume.json");
-    let Ok(raw) = std::fs::read_to_string(&path) else {
+    if !path.exists() {
         return 0;
-    };
-    let Ok(record) = serde_json::from_str::<Value>(raw.trim()) else {
-        let _ = std::fs::remove_file(&path);
+    }
+    let claimed_path = PathBuf::from(format!(
+        "{}.{}.{}.claimed",
+        path.display(),
+        std::process::id(),
+        uuid_v4()
+    ));
+    if std::fs::rename(&path, &claimed_path).is_err() {
+        return 0;
+    }
+    let raw = std::fs::read_to_string(&claimed_path);
+    let record = raw
+        .as_deref()
+        .ok()
+        .map(str::trim)
+        .and_then(|raw| serde_json::from_str::<Value>(raw).ok());
+    let _ = std::fs::remove_file(&claimed_path);
+    let Some(record) = record else {
         return 0;
     };
     let Some(record_id) = record.get("recordId").and_then(Value::as_str) else {
-        let _ = std::fs::remove_file(&path);
         return 0;
     };
     let continuation = record
@@ -5098,7 +5112,6 @@ pub fn consume_quit_resume_record() -> usize {
             resumed += 1;
         }
     }
-    let _ = std::fs::remove_file(&path);
     resumed
 }
 
