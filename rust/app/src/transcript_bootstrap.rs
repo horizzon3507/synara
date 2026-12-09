@@ -388,49 +388,23 @@ fn sidechat_boundary_instruction(conn: &Connection, thread_id: &str) -> Option<S
 fn native_assistant_before_boundary(
     conn: &Connection,
     thread_id: &str,
-    current_message_id: Option<&str>,
+    _current_message_id: Option<&str>,
 ) -> bool {
-    // Provider input is assembled before the dispatching message commits, so
-    // the boundary row usually does not exist yet; every stored row precedes
-    // it in that case, matching upstream's array-position comparison.
-    let boundary_exists = current_message_id.is_some_and(|boundary| {
-        conn.query_row(
-            "SELECT COUNT(*) FROM projection_thread_messages WHERE thread_id = ?1 AND message_id = ?2",
-            params![thread_id, boundary],
-            |row| row.get::<_, i64>(0),
-        )
-        .unwrap_or(0)
-            > 0
-    });
-    let count: i64 = if boundary_exists {
-        let boundary = current_message_id.unwrap();
-        conn.query_row(
-            "SELECT COUNT(*) FROM projection_thread_messages AS outer_messages \
-             WHERE outer_messages.thread_id = ?1 AND outer_messages.role = 'assistant' \
-               AND outer_messages.is_streaming = 0 \
-               AND outer_messages.source IN ('native', 'async-user-input') \
-               AND EXISTS (
-                 SELECT 1 FROM projection_thread_messages AS boundary_row
-                 WHERE boundary_row.thread_id = ?1 AND boundary_row.message_id = ?2
-                   AND (outer_messages.created_at < boundary_row.created_at
-                     OR (outer_messages.created_at = boundary_row.created_at
-                       AND outer_messages.message_id < boundary_row.message_id))
-               )",
-            params![thread_id, boundary],
-            |row| row.get(0),
-        )
-        .unwrap_or(0)
-    } else {
-        conn.query_row(
-            "SELECT COUNT(*) FROM projection_thread_messages \
-             WHERE thread_id = ?1 AND role = 'assistant' AND is_streaming = 0 \
-               AND source IN ('native', 'async-user-input')",
-            params![thread_id],
-            |row| row.get(0),
-        )
-        .unwrap_or(0)
-    };
-    count > 0
+    // Any native assistant reply means the provider session already holds
+    // native state, so imported context must not replay again. Upstream
+    // compares transcript positions, but a follow-up queued before the first
+    // reply is recorded commits earlier than that reply while still being
+    // dispatched after it — position comparisons then miss the suppression
+    // and resend the whole transcript.
+    conn.query_row(
+        "SELECT COUNT(*) FROM projection_thread_messages \
+         WHERE thread_id = ?1 AND role = 'assistant' AND is_streaming = 0 \
+           AND source IN ('native', 'async-user-input')",
+        params![thread_id],
+        |row| row.get::<_, i64>(0),
+    )
+    .unwrap_or(0)
+        > 0
 }
 
 /// Sidechat provider input assembly, ported from the upstream reactor: the
@@ -704,6 +678,19 @@ mod tests {
                             ALTER TABLE projection_threads ADD COLUMN sidechat_context_json TEXT;")
             .unwrap();
         assert!(sidechat_bootstrap_input(&conn, "t", None, "hello").is_none());
+    }
+
+    #[test]
+    fn queued_followup_after_first_reply_does_not_replay_context() {
+        // The follow-up commits while queued (before the first reply exists),
+        // then drains after the reply: suppression must still hold.
+        let conn = conn_with_sidechat_thread(true);
+        insert_sourced(&conn, "f1", "user", "parent question", "t1", "fork-import");
+        insert_sourced(&conn, "new-1", "user", "first followup", "t2", "native");
+        insert_sourced(&conn, "n1", "assistant", "native answer", "t3", "native");
+        let wrapped = sidechat_bootstrap_input(&conn, "t", Some("new-1"), "first followup").unwrap();
+        assert!(!wrapped.contains("<sidechat_context>"));
+        assert!(wrapped.contains("<sidechat_boundary>"));
     }
 
     #[test]
