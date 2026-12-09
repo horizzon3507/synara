@@ -133,13 +133,23 @@ fn ref_commit(cwd: &Path, reference: &str) -> Option<String> {
     .filter(|v| !v.is_empty())
 }
 
-/// Canonical checkout root used as the checkpoint provenance identity. Nested
-/// monorepo package cwds share one identity, while linked git worktrees do not.
+/// Location-independent checkout identity. Git stores linked-worktree admin
+/// data below the shared common git dir (`worktrees/<name>`), while the main
+/// checkout's git dir is the common dir itself. That relative identity moves
+/// with a relocated checkout but still differs across linked worktrees.
 fn checkout_identity(cwd: &Path) -> Option<String> {
-    let top = git_stdout(cwd, &["rev-parse", "--show-toplevel"])?;
-    let path = PathBuf::from(top);
-    let canonical = std::fs::canonicalize(&path).unwrap_or(path);
-    Some(canonical.to_string_lossy().into_owned())
+    let git_dir = git_stdout(cwd, &["rev-parse", "--absolute-git-dir"])?;
+    let common = git_stdout(
+        cwd,
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+    )?;
+    let git_dir = canonical_path(&PathBuf::from(git_dir));
+    let common = canonical_path(&PathBuf::from(common));
+    if git_dir == common {
+        return Some(".".to_string());
+    }
+    let relative = git_dir.strip_prefix(&common).ok()?;
+    Some(relative.to_string_lossy().replace('\\', "/"))
 }
 
 fn checkout_identity_hash(cwd: &Path) -> Option<String> {
@@ -150,12 +160,22 @@ fn canonical_path(path: &Path) -> PathBuf {
     std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
-fn path_hash(path: &Path) -> String {
-    let canonical = canonical_path(path);
-    format!(
-        "{:x}",
-        Sha256::digest(canonical.to_string_lossy().as_bytes())
-    )
+/// Scoped cwd relative to its checkout root. This is the part checkpoint
+/// capture/restore pathspecs depend on, and unlike an absolute path it stays
+/// stable when the whole project checkout is moved.
+fn scoped_cwd_identity(cwd: &Path) -> Option<String> {
+    let top = git_stdout(cwd, &["rev-parse", "--show-toplevel"])?;
+    let top = canonical_path(&PathBuf::from(top));
+    let cwd = canonical_path(cwd);
+    let relative = cwd.strip_prefix(&top).ok()?;
+    if relative.as_os_str().is_empty() {
+        return Some(".".to_string());
+    }
+    Some(relative.to_string_lossy().replace('\\', "/"))
+}
+
+fn scoped_cwd_hash(cwd: &Path) -> Option<String> {
+    scoped_cwd_identity(cwd).map(|identity| format!("{:x}", Sha256::digest(identity.as_bytes())))
 }
 
 fn checkpoint_message(cwd: &Path, subject: &str, head: &str) -> String {
@@ -163,7 +183,9 @@ fn checkpoint_message(cwd: &Path, subject: &str, head: &str) -> String {
     if let Some(identity_hash) = checkout_identity_hash(cwd) {
         message.push_str(&format!("\nSynara-Workspace-Sha256: {identity_hash}"));
     }
-    message.push_str(&format!("\nSynara-Cwd-Sha256: {}", path_hash(cwd)));
+    if let Some(cwd_hash) = scoped_cwd_hash(cwd) {
+        message.push_str(&format!("\nSynara-Cwd-Sha256: {cwd_hash}"));
+    }
     message
 }
 
@@ -178,9 +200,10 @@ fn worktree_count(cwd: &Path) -> Option<usize> {
 
 /// Git shares hidden refs across every linked worktree, so ref existence is
 /// not enough to prove a snapshot belongs to this checkout. New checkpoints
-/// carry a hash of their canonical checkout root. Legacy refs have no such
-/// metadata; when multiple worktrees exist, restoring them is ambiguous and
-/// must fail closed rather than overwrite the wrong checkout.
+/// carry hashes of their location-independent worktree identity and scoped
+/// cwd. Legacy refs have no such metadata; when multiple worktrees exist,
+/// restoring them is ambiguous and must fail closed rather than overwrite the
+/// wrong checkout.
 fn validate_checkpoint_workspace(cwd: &Path, reference: &str) -> Result<(), WsErr> {
     let Some(message) = git_stdout(cwd, &["show", "-s", "--format=%B", reference]) else {
         return Err(err("checkpoint workspace provenance could not be verified"));
@@ -197,7 +220,9 @@ fn validate_checkpoint_workspace(cwd: &Path, reference: &str) -> Result<(), WsEr
         let recorded_cwd = message
             .lines()
             .find_map(|line| line.strip_prefix("Synara-Cwd-Sha256: "));
-        let cwd_hash = path_hash(cwd);
+        let Some(cwd_hash) = scoped_cwd_hash(cwd) else {
+            return Err(err("checkpoint workspace provenance could not be verified"));
+        };
         if recorded_cwd != Some(cwd_hash.as_str()) {
             return Err(err(
                 "checkpoint belongs to a different working directory; refusing to restore it here",
@@ -1418,6 +1443,26 @@ mod tests {
         );
         let _ = std::fs::remove_dir_all(&linked);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn checkpoint_restore_survives_project_relocation() {
+        let dir = temp_repo();
+        let moved = PathBuf::from(format!("{}-moved", dir.display()));
+        let _ = std::fs::remove_dir_all(&moved);
+        std::fs::write(dir.join("a.txt"), "captured").unwrap();
+        let reference = ref_for_turn("t", 1);
+        capture(&dir, &reference).unwrap();
+        std::fs::write(dir.join("a.txt"), "after capture").unwrap();
+        std::fs::rename(&dir, &moved).unwrap();
+
+        revert_inner("t", 1, &moved).unwrap();
+
+        assert_eq!(
+            std::fs::read_to_string(moved.join("a.txt")).unwrap(),
+            "captured"
+        );
+        let _ = std::fs::remove_dir_all(&moved);
     }
 
     #[test]
