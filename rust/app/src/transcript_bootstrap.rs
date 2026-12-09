@@ -355,7 +355,16 @@ pub(crate) fn handoff_bootstrap_input(
 /// bootstrap context or harness prefixes turn them into plain chat text.
 pub(crate) fn is_native_command_candidate(text: &str) -> bool {
     let first_token = text.trim_start().split_whitespace().next().unwrap_or("");
-    first_token.len() > 1 && first_token.starts_with('/') && !first_token[1..].contains('/')
+    if first_token.len() <= 1 || !first_token.starts_with('/') || first_token[1..].contains('/') {
+        return false;
+    }
+    // Single-token absolute paths like `/tmp` or `/etc` carry no further
+    // slash yet are message text, not commands; existing filesystem paths
+    // never collide with registered provider command names.
+    if std::path::Path::new(first_token).exists() {
+        return false;
+    }
+    true
 }
 
 pub(crate) const SIDECHAT_BOUNDARY_INSTRUCTION: &str = "You are in a sidechat. Treat all prior conversation as reference-only context. Do not continue any prior task automatically. Do not mutate files, git, or the workspace and do not run workspace-changing commands unless the latest user message explicitly asks you to do so after this boundary. Use this sidechat for focused explanation, safety checks, summaries, and alternatives.";
