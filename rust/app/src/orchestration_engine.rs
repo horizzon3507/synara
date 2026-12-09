@@ -3085,6 +3085,36 @@ fn fail_queued_turn_start_before_dispatch(
     }
 }
 
+fn checkpoint_baseline_skipped_activity(
+    thread_id: &str,
+    message_id: &str,
+    failure: &str,
+    created_at: &str,
+) -> Value {
+    let checkpoint_ref = crate::checkpointing::ref_for_message_start(thread_id, message_id);
+    json!({
+        "id": format!("checkpoint-baseline-skipped:{checkpoint_ref}"),
+        "tone": "info",
+        "kind": "checkpoint.baseline.skipped",
+        "summary": "Turn continued without checkpoint baseline",
+        "payload": {
+            "detail": format!(
+                concat!(
+                    "The pre-turn checkpoint baseline could not be prepared. The turn continued. ",
+                    "Checkpoint diff and file undo may be unavailable. ",
+                    "Hub preparation is not applicable to this workspace. {}"
+                ),
+                failure
+            ),
+            "messageId": message_id,
+            "checkpointBaseline": "unavailable",
+            "studioPreparation": "not-applicable",
+        },
+        "turnId": null,
+        "createdAt": created_at,
+    })
+}
+
 fn capture_pre_turn_checkpoint(
     conn: &rusqlite::Connection,
     thread_id: &str,
@@ -3098,6 +3128,26 @@ fn capture_pre_turn_checkpoint(
     }
     if let Err(error) = crate::checkpointing::capture_message_start(root, thread_id, message_id) {
         eprintln!("checkpoint baseline capture failed for {thread_id}/{message_id}: {}", error.0);
+        let created_at = iso_now_ms();
+        let activity = checkpoint_baseline_skipped_activity(
+            thread_id,
+            message_id,
+            &error.0,
+            &created_at,
+        );
+        let command = json!({
+            "type": "thread.activity.append",
+            "commandId": format!("server:checkpoint-baseline-skipped:{}", uuid_v4()),
+            "threadId": thread_id,
+            "activity": activity,
+            "createdAt": created_at,
+        });
+        if let Err(append_error) = thread_activity_append(command.as_object().unwrap()) {
+            eprintln!(
+                "checkpoint baseline skip activity failed for {thread_id}/{message_id}: {}",
+                append_error.0
+            );
+        }
     }
 }
 
@@ -13115,6 +13165,42 @@ mod workspace_resolution_tests {
                 "thread.activity-appended".to_string()
             ]
         );
+    }
+}
+
+#[cfg(test)]
+mod checkpoint_baseline_tests {
+    use super::*;
+
+    #[test]
+    fn skipped_baseline_activity_matches_upstream_shape() {
+        let activity = checkpoint_baseline_skipped_activity(
+            "thread-1",
+            "message-1",
+            "git failed",
+            "2026-01-01T00:00:00.000Z",
+        );
+        assert_eq!(activity["kind"], json!("checkpoint.baseline.skipped"));
+        assert_eq!(
+            activity["summary"],
+            json!("Turn continued without checkpoint baseline")
+        );
+        assert_eq!(
+            activity["id"].as_str().unwrap_or_default(),
+            format!(
+                "checkpoint-baseline-skipped:{}",
+                crate::checkpointing::ref_for_message_start("thread-1", "message-1")
+            )
+        );
+        assert_eq!(activity["payload"]["messageId"], json!("message-1"));
+        assert_eq!(activity["payload"]["checkpointBaseline"], json!("unavailable"));
+        assert_eq!(activity["payload"]["studioPreparation"], json!("not-applicable"));
+        let detail = activity["payload"]["detail"].as_str().unwrap_or_default();
+        assert!(detail.starts_with(
+            "The pre-turn checkpoint baseline could not be prepared. The turn continued. "
+        ));
+        assert!(detail.contains("Checkpoint diff and file undo may be unavailable."));
+        assert!(detail.ends_with(" git failed"));
     }
 }
 

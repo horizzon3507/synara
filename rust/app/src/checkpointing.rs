@@ -51,7 +51,7 @@ fn ref_for_turn(thread_id: &str, turn_count: i64) -> String {
     )
 }
 
-fn ref_for_message_start(thread_id: &str, message_id: &str) -> String {
+pub(crate) fn ref_for_message_start(thread_id: &str, message_id: &str) -> String {
     format!(
         "{REFS_PREFIX}/{}/message-start/{}",
         thread_token(thread_id),
