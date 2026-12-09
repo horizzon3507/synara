@@ -140,8 +140,8 @@ fn ref_commit(cwd: &Path, reference: &str) -> Option<String> {
 /// removed worktree's checkpoint authority. Moving the checkout preserves it.
 const WORKTREE_INSTANCE_FILE: &str = "synara-worktree-instance-id";
 const WORKTREE_INSTANCE_CREATING_FILE: &str = "synara-worktree-instance-id.creating";
-const WORKTREE_INSTANCE_CREATING_STALE_AFTER: std::time::Duration =
-    std::time::Duration::from_secs(1);
+const WORKTREE_INSTANCE_LOCK_FILE: &str = "synara-worktree-instance-id.lock";
+static WORKTREE_INSTANCE_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 fn git_dir_path(cwd: &Path) -> Option<PathBuf> {
     let git_dir = git_stdout(cwd, &["rev-parse", "--absolute-git-dir"])?;
@@ -183,68 +183,57 @@ fn read_worktree_instance_id(marker: &Path) -> Option<String> {
         .filter(|existing| valid_worktree_instance_id(existing))
 }
 
-fn creating_marker_is_stale(path: &Path) -> bool {
-    std::fs::metadata(path)
-        .and_then(|metadata| metadata.modified())
-        .ok()
-        .and_then(|modified| modified.elapsed().ok())
-        .is_some_and(|age| age >= WORKTREE_INSTANCE_CREATING_STALE_AFTER)
-}
-
 fn worktree_instance_id(cwd: &Path) -> Option<String> {
     let git_dir = git_dir_path(cwd)?;
     let marker = git_dir.join(WORKTREE_INSTANCE_FILE);
     let creating = git_dir.join(WORKTREE_INSTANCE_CREATING_FILE);
-    // Publish through a fixed staging file plus rename. `create_new` chooses
-    // one writer even on filesystems without hard links (for example exFAT);
-    // the final marker only becomes visible after the complete UUID write. A
-    // crash before the rename leaves only the staging file, which never
-    // authenticates a checkpoint and can safely be replaced after a short
-    // stale window. Incomplete final files are foreign/corrupt and are never
-    // deleted or overwritten.
-    for _ in 0..200 {
-        if let Some(existing) = read_worktree_instance_id(&marker) {
-            return Some(existing);
-        }
-        if std::fs::symlink_metadata(&marker).is_ok() {
-            return None;
-        }
-        let id = new_worktree_instance_id();
-        let mut file = match std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&creating)
-        {
-            Ok(file) => file,
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                if creating_marker_is_stale(&creating) {
-                    let _ = std::fs::remove_file(&creating);
-                } else {
-                    std::thread::sleep(std::time::Duration::from_millis(10));
-                }
-                continue;
-            }
-            Err(_) => return None,
-        };
-        if file.write_all(format!("{id}\n").as_bytes()).is_err() {
-            drop(file);
-            let _ = std::fs::remove_file(&creating);
-            return None;
-        }
-        // Durability is best-effort; the rename is what publishes the already
-        // complete contents. Never delete the final marker after publication.
-        let _ = file.sync_data();
+    let lock_path = git_dir.join(WORKTREE_INSTANCE_LOCK_FILE);
+    // OS file locks are released by the kernel when a backend dies, so a
+    // crash cannot strand creation behind a stale lock. The final marker is
+    // still published by rename only after the complete UUID is staged. A
+    // crash before that rename leaves behind neither a visible partial
+    // identity nor a held lock; the next backend simply creates the identity.
+    // Incomplete final files are foreign/corrupt and are never deleted or
+    // overwritten. `fs2` maps the lock to the native Unix/Windows primitive.
+    let lock_file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .open(&lock_path)
+        .ok()?;
+    let _in_process = WORKTREE_INSTANCE_MUTEX
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    fs2::FileExt::lock_exclusive(&lock_file).ok()?;
+
+    if let Some(existing) = read_worktree_instance_id(&marker) {
+        return Some(existing);
+    }
+    if std::fs::symlink_metadata(&marker).is_ok() {
+        return None;
+    }
+
+    let id = new_worktree_instance_id();
+    let mut file = std::fs::File::create(&creating).ok()?;
+    if file.write_all(format!("{id}\n").as_bytes()).is_err() {
         drop(file);
-        if std::fs::rename(&creating, &marker).is_ok() {
-            return Some(id);
-        }
+        let _ = std::fs::remove_file(&creating);
+        return None;
+    }
+    // Durability is best-effort; the rename is what publishes the already
+    // complete contents. Never delete the final marker after publication.
+    let _ = file.sync_data();
+    drop(file);
+    if std::fs::rename(&creating, &marker).is_err() {
         if let Some(existing) = read_worktree_instance_id(&marker) {
             return Some(existing);
         }
         let _ = std::fs::remove_file(&creating);
         return None;
     }
-    None
+    // Read the published value instead of trusting the local copy so the
+    // authoritative marker is the identity this backend reports.
+    read_worktree_instance_id(&marker)
 }
 
 fn checkout_instance_hash(cwd: &Path) -> Option<String> {
@@ -1651,10 +1640,6 @@ mod tests {
             .join(".git")
             .join(WORKTREE_INSTANCE_CREATING_FILE);
         std::fs::write(&creating, "partial").unwrap();
-        std::thread::sleep(
-            WORKTREE_INSTANCE_CREATING_STALE_AFTER + std::time::Duration::from_millis(100),
-        );
-
         let id = worktree_instance_id(&dir).expect("replacement instance id");
 
         assert!(valid_worktree_instance_id(&id), "{id}");
