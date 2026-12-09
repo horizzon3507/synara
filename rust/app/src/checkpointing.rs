@@ -663,16 +663,52 @@ fn capture_turn_checkpoint_inner(
 }
 
 
-fn stamp_projection_hot(conn: &Connection) -> Result<(), WsErr> {
+fn stamp_projection_hot(conn: &Connection, sequence: i64) -> Result<(), WsErr> {
     conn.execute(
         "INSERT OR REPLACE INTO projection_state \
          (projector, last_applied_sequence, updated_at) \
-         SELECT 'projection.hot', COALESCE(MAX(last_applied_sequence), 0) + 1, ?1 \
-         FROM projection_state",
-        params![crate::todo::iso_now_ms()],
+         VALUES ('projection.hot', ?1, ?2)",
+        params![sequence, crate::todo::iso_now_ms()],
     )
     .map_err(|e| err(format!("stamp live checkpoint projection cursor: {e}")))?;
     Ok(())
+}
+
+/// Persist the live diff as a real event before advancing the hot projection
+/// cursor. Thread subscriptions use that cursor as an event-log offset, so a
+/// cursor ahead of `orchestration_events` would make later subscribers skip
+/// ordinary events whose sequence is lower than the fabricated cursor.
+fn append_live_turn_diff_event(
+    conn: &Connection,
+    thread_id: &str,
+    turn_id: &str,
+    turn_count: i64,
+    revision: &str,
+    files: &Value,
+) -> Result<i64, WsErr> {
+    let occurred_at = crate::todo::iso_now_ms();
+    crate::acp_runner::append_event(
+        conn,
+        thread_id,
+        "thread.turn-diff-completed",
+        &occurred_at,
+        json!({
+            "threadId": thread_id,
+            "turnId": turn_id,
+            "checkpointTurnCount": turn_count,
+            "checkpointRef": format!("provider-diff:{revision}"),
+            "status": "missing",
+            "files": files,
+            "assistantMessageId": null,
+            "completedAt": occurred_at,
+        }),
+    )?;
+    conn.query_row(
+        "SELECT COALESCE(MAX(sequence), 0) FROM orchestration_events",
+        [],
+        |row| row.get::<_, i64>(0),
+    )
+    .map_err(|e| err(format!("read live checkpoint event sequence: {e}")))
 }
 
 /// Publish one immutable live snapshot for a running turn. The projection ref
@@ -763,7 +799,8 @@ fn publish_live_turn_snapshot(
     }
 
     let turn_count = existing_count.unwrap_or_else(|| latest_turn_count(conn, thread_id) + 1);
-    let files_json = json!(files).to_string();
+    let files_value = json!(files);
+    let files_json = files_value.to_string();
     let updated = match conn.execute(
         "UPDATE projection_turns SET checkpoint_turn_count = ?3, checkpoint_ref = ?4, \
          checkpoint_status = 'missing', checkpoint_files_json = ?5 \
@@ -787,11 +824,15 @@ fn publish_live_turn_snapshot(
         delete_checkpoint_ref(root, &live_ref);
         return Ok(false);
     }
-    if let Err(error) = stamp_projection_hot(conn) {
-        // The snapshot itself is durable and readable; losing only the hot
-        // cursor stamp must not strand the row on a deleted ref.
-        eprintln!("live checkpoint projection cursor stamp failed: {}", error.0);
-    }
+    let event_sequence = append_live_turn_diff_event(
+        conn,
+        thread_id,
+        turn_id,
+        turn_count,
+        revision,
+        &files_value,
+    )?;
+    stamp_projection_hot(conn, event_sequence)?;
     if let Some(previous) = previous_revision {
         if previous != revision {
             delete_checkpoint_ref(root, &ref_for_turn_live(thread_id, turn_id, previous));
@@ -1260,6 +1301,21 @@ exit 0
               projector TEXT PRIMARY KEY,
               last_applied_sequence INTEGER NOT NULL,
               updated_at TEXT NOT NULL
+            );
+            CREATE TABLE orchestration_events (
+              sequence INTEGER PRIMARY KEY AUTOINCREMENT,
+              event_id TEXT NOT NULL UNIQUE,
+              aggregate_kind TEXT NOT NULL,
+              stream_id TEXT NOT NULL,
+              stream_version INTEGER NOT NULL,
+              event_type TEXT NOT NULL,
+              occurred_at TEXT NOT NULL,
+              command_id TEXT,
+              causation_event_id TEXT,
+              correlation_id TEXT,
+              actor_kind TEXT NOT NULL,
+              payload_json TEXT NOT NULL,
+              metadata_json TEXT NOT NULL
             )",
         )
         .unwrap();
@@ -1296,6 +1352,26 @@ exit 0
         assert_eq!(reference, "provider-diff:rev-1");
         assert_eq!(status, "missing");
         assert!(files.contains("created.txt"));
+        let (event_count, event_type): (i64, String) = conn
+            .query_row(
+                "SELECT COUNT(*), COALESCE(MAX(event_type), '') FROM orchestration_events",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(event_count, 1);
+        assert_eq!(event_type, "thread.turn-diff-completed");
+        let cursor: i64 = conn
+            .query_row(
+                "SELECT last_applied_sequence FROM projection_state WHERE projector = 'projection.hot'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let event_sequence: i64 = conn
+            .query_row("SELECT MAX(sequence) FROM orchestration_events", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(cursor, event_sequence);
         assert!(checkpoint_ref_exists(
             &dir,
             &ref_for_turn_live("t", "turn", "rev-1")
