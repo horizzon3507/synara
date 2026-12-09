@@ -928,7 +928,16 @@ pub fn prewarm_thread(thread_id: &str) -> Result<bool, WsErr> {
 
     let mut command = Command::new(codex_binary());
     crate::provider_env::sanitize_provider_child(&mut command);
-    crate::provider_instances::apply_instance_environment(&mut command, "codex");
+    // Cold resumes/rollbacks must use the same provider instance (and Codex
+    // home) as live turns, otherwise they read a different rollout store.
+    crate::provider_instances::apply_instance_environment_for(
+        &mut command,
+        "codex",
+        model_selection_parsed
+            .as_ref()
+            .and_then(|v| v.get("instanceId"))
+            .and_then(Value::as_str),
+    );
     command
         .arg("app-server")
         .current_dir(&cwd)
