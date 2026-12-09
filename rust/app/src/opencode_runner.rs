@@ -2416,10 +2416,9 @@ fn run_turn(thread_id: &str, message_id: &str, text: &str, cwd: &str) -> Result<
                 }
             }
         }
+        let command_candidate = crate::transcript_bootstrap::is_native_command_candidate(text);
         let bootstrapped_text;
-        let text = if native_resume_failed
-            && !crate::transcript_bootstrap::is_native_command_candidate(text)
-        {
+        let text = if native_resume_failed && !command_candidate {
             bootstrapped_text = crate::transcript_bootstrap::with_prior_transcript_bootstrap(
                 &conn,
                 thread_id,
@@ -2430,7 +2429,10 @@ fn run_turn(thread_id: &str, message_id: &str, text: &str, cwd: &str) -> Result<
         } else {
             text
         };
+        // Inline instruction fallback must not prefix slash commands either:
+        // the leading slash is how V2 detects registered commands.
         let prompt_text = if fresh_native_session
+            && !command_candidate
             && (protocol != OpenCodeProtocol::V2 || use_instruction_fallback)
         {
             format!("{}{}", crate::harness_policy::first_prompt_prefix(), text)
