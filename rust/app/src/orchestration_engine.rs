@@ -4056,6 +4056,8 @@ fn start_hidden_resume_provider_turn(
             "dispatchOrigin": "automation",
             "runtimeMode": runtime_mode,
             "resumePrecondition": command.get("resumePrecondition").cloned().unwrap_or(Value::Null),
+            "usageLimitRecovery": command.get("usageLimitRecovery").cloned().unwrap_or(Value::Null),
+            "turnKind": command.get("turnKind").cloned().unwrap_or(Value::Null),
             "hiddenContinuation": true,
             "createdAt": created_at,
         }),
@@ -4263,6 +4265,14 @@ fn thread_turn_resume(command: &Map<String, Value>) -> Result<Value, WsErr> {
 /// continuation restart goes through `thread.turn.resume` so the provider
 /// turn actually starts again.
 pub fn fire_due_usage_limit_recoveries() -> usize {
+    let settings = crate::server_settings::current();
+    if !settings
+        .get("autoResumeAfterUsageLimits")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
+        return 0;
+    }
     let Ok(conn) = open_state_rw() else { return 0 };
     let rows: Vec<(String, String)> = conn
         .prepare("SELECT thread_id, usage_limit_recovery_json FROM projection_threads                   WHERE usage_limit_recovery_json IS NOT NULL AND usage_limit_recovery_json != 'null'")
@@ -4297,11 +4307,10 @@ pub fn fire_due_usage_limit_recoveries() -> usize {
         let Some(recovery_id) = recovery.get("id").and_then(Value::as_str) else {
             continue;
         };
-        let epoch = recovery
-            .get("policyEpoch")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string();
+        let epoch = recovery.get("policyEpoch").cloned().unwrap_or(Value::Null);
+        if epoch != settings.get("usageLimitRecoveryEpoch").cloned().unwrap_or(Value::Null) {
+            continue;
+        }
         let now = iso_now_ms();
         let mut resume_cmd = Map::new();
         resume_cmd.insert("type".into(), json!("thread.usage-limit.resume"));
@@ -4313,19 +4322,7 @@ pub fn fire_due_usage_limit_recoveries() -> usize {
         resume_cmd.insert("recoveryId".into(), json!(recovery_id));
         resume_cmd.insert("policyEpoch".into(), json!(epoch));
         resume_cmd.insert("createdAt".into(), json!(now));
-        if usage_limit_dispatch(&resume_cmd).is_err() {
-            continue;
-        }
-        let mut turn_cmd = Map::new();
-        turn_cmd.insert("type".into(), json!("thread.turn.resume"));
-        turn_cmd.insert("commandId".into(), json!(format!("ul-turn:{recovery_id}")));
-        turn_cmd.insert("threadId".into(), json!(thread_id));
-        turn_cmd.insert(
-            "continuationPrompt".into(),
-            json!("The usage limit reset. Continue where you left off."),
-        );
-        turn_cmd.insert("createdAt".into(), json!(now));
-        if thread_turn_resume(&turn_cmd).is_ok() {
+        if usage_limit_dispatch(&resume_cmd).is_ok() {
             fired += 1;
         }
     }
@@ -5230,6 +5227,19 @@ pub(crate) fn pause_goal_for_terminal_state(thread_id: &str, state: &str) {
     }
 }
 
+fn queued_user_turn_count(conn: &Connection, thread_id: &str) -> i64 {
+    conn.query_row(
+        "SELECT COUNT(1) FROM projection_thread_messages \
+         WHERE thread_id = ?1 AND role = 'user' AND dispatch_mode IN ('queue', 'steer') \
+           AND starts_new_turn = 1 AND message_id NOT IN (\
+             SELECT COALESCE(pending_message_id, '') FROM projection_turns WHERE thread_id = ?1\
+           )",
+        params![thread_id],
+        |row| row.get(0),
+    )
+    .unwrap_or(0)
+}
+
 fn goal_continuation_state(
     conn: &rusqlite::Connection,
     thread_id: &str,
@@ -5300,13 +5310,7 @@ fn goal_continuation_state(
     if pending_interactions > 0 {
         return None;
     }
-    let queued_user_turns: i64 = conn
-        .query_row(
-            "SELECT COUNT(1) FROM projection_thread_messages              WHERE thread_id = ?1 AND role = 'user' AND dispatch_mode IN ('queue', 'steer') AND starts_new_turn = 1              AND message_id NOT IN (                SELECT COALESCE(pending_message_id, '') FROM projection_turns WHERE thread_id = ?1              )",
-            params![thread_id],
-            |row| row.get(0),
-        )
-        .unwrap_or(0);
+    let queued_user_turns = queued_user_turn_count(conn, thread_id);
     if queued_user_turns > 0 {
         return None;
     }
@@ -7680,12 +7684,6 @@ fn message_edit_resend(command: &Map<String, Value>) -> Result<Value, WsErr> {
     let seq = commit_events(&conn, &events, &command_id)?;
     // Session projection when we wrote the starting event.
     if events.len() == 2 {
-        let provider = events[0]
-            .payload
-            .get("session")
-            .and_then(|s| s.get("providerName"))
-            .cloned()
-            .unwrap_or(Value::Null);
         if let Some(session) = events[0].payload.get("session") {
             upsert_session_projection(&conn, &thread_id, session)?;
         }
@@ -9184,6 +9182,106 @@ fn latest_turn(conn: &Connection, thread_id: &str) -> Option<(String, String, St
     .ok()
 }
 
+fn usage_limit_recovery_state(conn: &Connection, thread_id: &str) -> Option<Value> {
+    let raw: Option<String> = conn
+        .query_row(
+            "SELECT usage_limit_recovery_json FROM projection_threads WHERE thread_id = ?1",
+            params![thread_id],
+            |row| row.get(0),
+        )
+        .ok()
+        .flatten();
+    raw.and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+        .filter(|recovery| recovery.is_object())
+}
+
+fn write_usage_limit_recovery_patch(conn: &Connection, thread_id: &str, patch: Value) {
+    let now = iso_now_ms();
+    let sql_value = patch
+        .get("usageLimitRecovery")
+        .map(|recovery| {
+            if recovery.is_null() {
+                None
+            } else {
+                Some(recovery.to_string())
+            }
+        })
+        .unwrap_or(None);
+    let _ = conn.execute(
+        "UPDATE projection_threads SET usage_limit_recovery_json = ?2, updated_at = ?3 \
+         WHERE thread_id = ?1",
+        params![thread_id, sql_value, now],
+    );
+    let _ = crate::acp_runner::append_event(
+        conn,
+        thread_id,
+        "thread.meta-updated",
+        &now,
+        json!({
+            "threadId": thread_id,
+            "updatedAt": now,
+            "usageLimitRecovery": patch.get("usageLimitRecovery").cloned().unwrap_or(Value::Null),
+        }),
+    );
+}
+
+/// Provider runners call this when the hidden recovery continuation receives
+/// its provider-owned turn id. Upstream records that id before considering the
+/// recovery turn finishable; without it a restart could otherwise confuse the
+/// original limited turn with the continuation.
+pub(crate) fn mark_usage_limit_recovery_started(
+    conn: &Connection,
+    thread_id: &str,
+    turn_id: &str,
+    message_id: &str,
+) {
+    let Some(mut recovery) = usage_limit_recovery_state(conn, thread_id) else {
+        return;
+    };
+    if recovery.get("state").and_then(Value::as_str) != Some("resuming")
+        || recovery.get("resumedTurnId").is_some()
+    {
+        return;
+    }
+    let expected_recovery_id: Option<String> = conn
+        .query_row(
+            "SELECT json_extract(payload_json, '$.usageLimitRecovery.id') \
+             FROM orchestration_events \
+             WHERE stream_id = ?1 AND event_type = 'thread.turn-start-requested' \
+               AND json_extract(payload_json, '$.messageId') = ?2 \
+             ORDER BY sequence DESC LIMIT 1",
+            params![thread_id, message_id],
+            |row| row.get(0),
+        )
+        .ok()
+        .flatten();
+    if expected_recovery_id.as_deref() != recovery.get("id").and_then(Value::as_str) {
+        return;
+    }
+    recovery["resumedTurnId"] = json!(turn_id);
+    write_usage_limit_recovery_patch(conn, thread_id, json!({"usageLimitRecovery": recovery}));
+}
+
+/// Terminal provider states clear the recovery only for the continuation turn
+/// that was actually admitted. Direct projection writes alone would be lost by
+/// repair/replay, so the patch is journaled as thread metadata.
+pub(crate) fn finish_usage_limit_recovery(conn: &Connection, thread_id: &str, turn_id: &str) {
+    let Some(recovery) = usage_limit_recovery_state(conn, thread_id) else {
+        return;
+    };
+    if recovery.get("state").and_then(Value::as_str) != Some("resuming") {
+        return;
+    }
+    if recovery
+        .get("resumedTurnId")
+        .and_then(Value::as_str)
+        .is_some_and(|resumed| resumed != turn_id)
+    {
+        return;
+    }
+    write_usage_limit_recovery_patch(conn, thread_id, json!({"usageLimitRecovery": Value::Null}));
+}
+
 fn usage_limit_meta_event(
     thread_id: &str,
     occurred_at: &str,
@@ -9244,6 +9342,7 @@ fn usage_limit_dispatch(command: &Map<String, Value>) -> Result<Value, WsErr> {
     let gs = |v: &Value, k: &str| v.get(k).and_then(Value::as_str).map(String::from);
     let mut patch = Map::new();
     let mut extra_events: Vec<OutEvent> = Vec::new();
+    let mut hidden_usage_resume: Option<(String, String, Value)> = None;
 
     match command_type.as_str() {
         "thread.usage-limit.admit" => {
@@ -9480,12 +9579,18 @@ fn usage_limit_dispatch(command: &Map<String, Value>) -> Result<Value, WsErr> {
                     patch.insert("usageLimitRecovery".into(), Value::Null);
                 } else {
                     let now_ms = iso_ms(&iso_now_ms()).unwrap_or(0);
+                    let recovery_provider = gs(&recovery, "provider").unwrap_or_default();
+                    let recovery_launchable = !recovery_provider.is_empty()
+                        && provider_supported_for_turn(&recovery_provider)
+                        && resolve_thread_provider_cwd(&conn, &thread_id).is_some();
                     let not_ready = recovery
                         .get("resetAt")
                         .and_then(Value::as_str)
                         .and_then(iso_ms)
                         .map_or(false, |r| r > now_ms)
                         || thread_has_in_flight(&conn, &thread_id)?
+                        || queued_user_turn_count(&conn, &thread_id) > 0
+                        || !recovery_launchable
                         || ctx.pending_approvals > 0
                         || ctx.pending_inputs > 0
                         || ctx.claude_cache_review.is_some()
@@ -9553,6 +9658,12 @@ fn usage_limit_dispatch(command: &Map<String, Value>) -> Result<Value, WsErr> {
                     );
                     cont.causation_event_id = None;
                     extra_events.push(cont);
+                    if let (Some(recovery_id), Some(provider)) =
+                        (gs(&recovery, "id"), gs(&recovery, "provider"))
+                    {
+                        hidden_usage_resume =
+                            Some((recovery_id, provider, next_recovery.clone()));
+                    }
                 }
             }
         }
@@ -9599,6 +9710,49 @@ fn usage_limit_dispatch(command: &Map<String, Value>) -> Result<Value, WsErr> {
             params![occurred_at, thread_id],
         )
         .ok();
+    }
+    if let Some((recovery_id, provider, usage_recovery)) = hidden_usage_resume {
+        drop(conn);
+        let mut resume = Map::new();
+        resume.insert("type".into(), json!("thread.turn.resume"));
+        resume.insert(
+            "commandId".into(),
+            json!(format!("usage-limit-resume:{recovery_id}:{}", uuid_v4())),
+        );
+        resume.insert("threadId".into(), json!(thread_id));
+        resume.insert("messageId".into(), json!(format!("usage-limit:{recovery_id}")));
+        resume.insert(
+            "continuationPrompt".into(),
+            json!(
+                "Continue the remaining task after the provider usage limit. Check the conversation and current workspace state, verify whether pending operations already completed before repeating them, and preserve pending approvals and user decisions."
+            ),
+        );
+        resume.insert("createdAt".into(), json!(iso_now_ms()));
+        resume.insert("visibleUserMessage".into(), json!(false));
+        resume.insert("providerOverride".into(), json!(provider));
+        resume.insert("turnKind".into(), json!("goal-continuation"));
+        resume.insert("usageLimitRecovery".into(), usage_recovery);
+        if let Err(error) = thread_turn_resume(&resume) {
+            eprintln!(
+                "usage-limit recovery continuation failed for {thread_id}: {}",
+                error.0
+            );
+            if let Ok(conn) = open_state_rw() {
+                if let Some(mut recovery) = usage_limit_recovery_state(&conn, &thread_id) {
+                    if recovery.get("id").and_then(Value::as_str) == Some(recovery_id.as_str())
+                        && recovery.get("state").and_then(Value::as_str) == Some("resuming")
+                        && recovery.get("resumedTurnId").is_none()
+                    {
+                        recovery["state"] = json!("waiting");
+                        write_usage_limit_recovery_patch(
+                            &conn,
+                            &thread_id,
+                            json!({"usageLimitRecovery": recovery}),
+                        );
+                    }
+                }
+            }
+        }
     }
     Ok(json!({ "sequence": seq }))
 }
@@ -12045,8 +12199,9 @@ mod resume_recovery_tests {
     use super::{
         CrashResumeMessage, ResumeLatestTurn, continued_provider_session_for_start,
         crash_resume_candidate_allowed, crash_resume_turn_id, resume_precondition_violation_parts,
-        upsert_session_projection,
+        finish_usage_limit_recovery, mark_usage_limit_recovery_started, upsert_session_projection,
     };
+    use serde_json::Value;
 
     const RECORDED_AT: &str = "2026-01-01T00:00:10.000Z";
     const BEFORE: &str = "2026-01-01T00:00:01.000Z";
@@ -12332,6 +12487,118 @@ mod resume_recovery_tests {
             crash_resume_turn_id(&conn, "t").unwrap().as_deref(),
             Some("turn-live")
         );
+    }
+
+    #[test]
+    fn usage_limit_recovery_marks_only_the_admitted_continuation_turn() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE projection_threads (
+              thread_id TEXT PRIMARY KEY,
+              usage_limit_recovery_json TEXT,
+              updated_at TEXT
+            );
+            CREATE TABLE orchestration_events (
+              sequence INTEGER PRIMARY KEY AUTOINCREMENT,
+              event_id TEXT NOT NULL UNIQUE,
+              aggregate_kind TEXT NOT NULL,
+              stream_id TEXT NOT NULL,
+              stream_version INTEGER NOT NULL,
+              event_type TEXT NOT NULL,
+              occurred_at TEXT NOT NULL,
+              command_id TEXT,
+              causation_event_id TEXT,
+              correlation_id TEXT,
+              actor_kind TEXT NOT NULL,
+              payload_json TEXT NOT NULL,
+              metadata_json TEXT NOT NULL
+            );",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO projection_threads (thread_id, usage_limit_recovery_json, updated_at) \
+             VALUES ('t', ?1, 'before')",
+            [serde_json::json!({
+                "id": "recovery-1",
+                "state": "resuming",
+                "turnId": "limited-turn"
+            })
+            .to_string()],
+        )
+        .unwrap();
+
+        mark_usage_limit_recovery_started(&conn, "t", "user-turn", "ordinary-user-message");
+        let unmarked: String = conn
+            .query_row(
+                "SELECT usage_limit_recovery_json FROM projection_threads WHERE thread_id = 't'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(
+            serde_json::from_str::<Value>(&unmarked)
+                .unwrap()
+                .get("resumedTurnId")
+                .is_none()
+        );
+
+        conn.execute(
+            "INSERT INTO orchestration_events \
+             (event_id, aggregate_kind, stream_id, stream_version, event_type, occurred_at, \
+              command_id, causation_event_id, correlation_id, actor_kind, payload_json, metadata_json) \
+             VALUES ('turn-event', 'thread', 't', 1, 'thread.turn-start-requested', 'now', \
+              NULL, NULL, NULL, 'provider', ?1, '{}')",
+            [serde_json::json!({
+                "threadId": "t",
+                "messageId": "usage-limit:recovery-1",
+                "usageLimitRecovery": {"id": "recovery-1"},
+            })
+            .to_string()],
+        )
+        .unwrap();
+
+        mark_usage_limit_recovery_started(&conn, "t", "continuation-turn", "usage-limit:recovery-1");
+        let marked: String = conn
+            .query_row(
+                "SELECT usage_limit_recovery_json FROM projection_threads WHERE thread_id = 't'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let marked: Value = serde_json::from_str(&marked).unwrap();
+        assert_eq!(
+            marked.get("resumedTurnId").and_then(Value::as_str),
+            Some("continuation-turn")
+        );
+
+        finish_usage_limit_recovery(&conn, "t", "limited-turn");
+        let still_marked: String = conn
+            .query_row(
+                "SELECT usage_limit_recovery_json FROM projection_threads WHERE thread_id = 't'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(serde_json::from_str::<Value>(&still_marked).unwrap().is_object());
+
+        finish_usage_limit_recovery(&conn, "t", "continuation-turn");
+        let cleared: Option<String> = conn
+            .query_row(
+                "SELECT usage_limit_recovery_json FROM projection_threads WHERE thread_id = 't'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(cleared, None);
+        let journaled: i64 = conn
+            .query_row(
+                "SELECT COUNT(1) FROM orchestration_events \
+                 WHERE stream_id = 't' AND event_type = 'thread.meta-updated'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(journaled, 2);
     }
 
     #[test]

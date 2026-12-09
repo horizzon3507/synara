@@ -73,6 +73,7 @@ pub(crate) fn adopt_or_insert_turn(
             turn_id,
         );
     }
+    crate::orchestration_engine::mark_usage_limit_recovery_started(conn, thread_id, turn_id, message_id);
     Ok(())
 }
 
@@ -468,6 +469,7 @@ pub(crate) fn set_turn_state(
             crate::thread_git_metadata::spawn_capture(thread_id.to_string());
             crate::hub_outputs::capture_outputs(thread_id, turn_id);
         }
+        crate::orchestration_engine::finish_usage_limit_recovery(conn, thread_id, turn_id);
     }
     Ok(())
 }

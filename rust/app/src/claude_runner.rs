@@ -1962,7 +1962,19 @@ fn run_turn(thread_id: &str, message_id: &str, text: &str, cwd: &str) -> Result<
                 if let Some(reset_at) =
                     crate::usage_limit::usage_limit_reset_at(&usage_windows, now_ms)
                 {
-                    let epoch = format!("claude-{turn_id}");
+                    let recovery_settings = crate::server_settings::current();
+                    let recovery_enabled = recovery_settings
+                        .get("autoResumeAfterUsageLimits")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    let epoch = if recovery_enabled {
+                        recovery_settings
+                            .get("usageLimitRecoveryEpoch")
+                            .cloned()
+                            .unwrap_or(Value::Null)
+                    } else {
+                        Value::Null
+                    };
                     let binding = json!({
                         "turnId": turn_id,
                         "bindingKey": "detection",
@@ -2000,14 +2012,16 @@ fn run_turn(thread_id: &str, message_id: &str, text: &str, cwd: &str) -> Result<
                         "providerInstanceId": model_sel.get("instanceId").or_else(|| model_sel.get("provider")).cloned().unwrap_or(json!("claudeAgent")),
                         "model": model_sel.get("model").cloned().unwrap_or(Value::Null),
                     }));
-                    let _ = crate::orchestration_engine::handle(
-                        "orchestration.dispatchCommand",
-                        &Value::Object(src),
-                    );
-                    let _ = crate::orchestration_engine::handle(
-                        "orchestration.dispatchCommand",
-                        &Value::Object(sched),
-                    );
+                    if recovery_enabled {
+                        let _ = crate::orchestration_engine::handle(
+                            "orchestration.dispatchCommand",
+                            &Value::Object(src),
+                        );
+                        let _ = crate::orchestration_engine::handle(
+                            "orchestration.dispatchCommand",
+                            &Value::Object(sched),
+                        );
+                    }
                 }
             }
             crate::orchestration_engine::pause_goal_for_terminal_state(thread_id, state);

@@ -337,6 +337,11 @@ pub fn update_settings(payload: &Value) -> Result<Value, WsErr> {
     }
     let settings = {
         let mut doc = STORE.doc.lock().unwrap_or_else(|e| e.into_inner());
+        let was_usage_auto = doc
+            .settings
+            .get("autoResumeAfterUsageLimits")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
         apply_patch(&mut doc.settings, &patch);
         // Legacy provider imports land as the authoritative provider config.
         if let Some(providers) = payload.get("legacyProviders") {
@@ -347,6 +352,19 @@ pub fn update_settings(payload: &Value) -> Result<Value, WsErr> {
                 &mut doc.settings,
                 &json!({ "providerInstances": instances }),
             );
+        }
+        let is_usage_auto = doc
+            .settings
+            .get("autoResumeAfterUsageLimits")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        if was_usage_auto && !is_usage_auto {
+            let epoch = doc
+                .settings
+                .get("usageLimitRecoveryEpoch")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            doc.settings["usageLimitRecoveryEpoch"] = json!(epoch + 1);
         }
         doc.revision += 1;
         persist(&doc);
