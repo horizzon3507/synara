@@ -503,10 +503,11 @@ fn run_turn(thread_id: &str, message_id: &str, text: &str, cwd: &str) -> Result<
         .unwrap_or_else(|_| "full-access".to_string());
     conn.execute(
         "INSERT OR REPLACE INTO projection_thread_sessions \
-         (thread_id, status, provider_name, provider_session_id, provider_thread_id, active_turn_id, last_error, updated_at, runtime_mode) \
-         VALUES (?1, 'running', 'pi', NULL, NULL, ?2, NULL, ?3, \
-          COALESCE((SELECT runtime_mode FROM projection_thread_sessions WHERE thread_id = ?1), 'full-access'))",
-        params![thread_id, turn_id, now],
+         (thread_id, status, provider_name, provider_session_id, provider_thread_id, active_turn_id, last_error, updated_at, runtime_mode, provider_instance_id) \
+         VALUES (?1, 'running', 'pi', ?4, ?4, ?2, NULL, ?3, \
+          COALESCE((SELECT runtime_mode FROM projection_thread_sessions WHERE thread_id = ?1), 'full-access'), \
+          (SELECT provider_instance_id FROM projection_thread_sessions WHERE thread_id = ?1))",
+        params![thread_id, turn_id, now, stored_session],
     )
     .map_err(|e| err(format!("session start: {e}")))?;
     session_set_event(

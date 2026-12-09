@@ -2099,9 +2099,10 @@ fn run_turn(thread_id: &str, message_id: &str, text: &str, cwd: &str) -> Result<
     conn.execute(
         "INSERT OR REPLACE INTO projection_thread_sessions \
          (thread_id, status, provider_name, provider_session_id, provider_thread_id, \
-          active_turn_id, last_error, updated_at, runtime_mode) \
+          active_turn_id, last_error, updated_at, runtime_mode, provider_instance_id) \
          VALUES (?1, 'running', 'opencode', NULL, ?2, ?3, NULL, ?4, \
-          COALESCE((SELECT runtime_mode FROM projection_thread_sessions WHERE thread_id = ?1), 'full-access'))",
+          COALESCE((SELECT runtime_mode FROM projection_thread_sessions WHERE thread_id = ?1), 'full-access'), \
+          (SELECT provider_instance_id FROM projection_thread_sessions WHERE thread_id = ?1))",
         params![thread_id, stored_session, turn_id, now],
     )
     .map_err(|e| err(format!("session start: {e}")))?;

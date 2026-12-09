@@ -309,12 +309,53 @@ pub(crate) fn session_set_event(
     thread_id: &str,
     session: &Value,
 ) -> Result<(), WsErr> {
+    // Session lifecycle events are the replay source for the provider-native
+    // continuation ids. Runner code updates the projection before emitting the
+    // event, so copy the durable binding into otherwise omitted payload fields;
+    // without this a projection repair would replay a ready/interrupted event
+    // and erase the very ids needed to resume the provider conversation.
+    let mut enriched = session.clone();
+    if let Some(object) = enriched.as_object_mut() {
+        let needs_binding = object.get("providerSessionId").is_none()
+            || object.get("providerThreadId").is_none()
+            || object.get("providerInstanceId").is_none();
+        if needs_binding {
+            let binding: Option<(Option<String>, Option<String>, Option<String>)> = conn
+                .query_row(
+                    "SELECT provider_session_id, provider_thread_id, provider_instance_id \
+                     FROM projection_thread_sessions WHERE thread_id = ?1",
+                    params![thread_id],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .ok();
+            if let Some((session_id, provider_thread_id, instance_id)) = binding {
+                if object.get("providerSessionId").is_none() {
+                    object.insert(
+                        "providerSessionId".into(),
+                        session_id.map_or(Value::Null, Value::String),
+                    );
+                }
+                if object.get("providerThreadId").is_none() {
+                    object.insert(
+                        "providerThreadId".into(),
+                        provider_thread_id.map_or(Value::Null, Value::String),
+                    );
+                }
+                if object.get("providerInstanceId").is_none() {
+                    object.insert(
+                        "providerInstanceId".into(),
+                        instance_id.map_or(Value::Null, Value::String),
+                    );
+                }
+            }
+        }
+    }
     append_event(
         conn,
         thread_id,
         "thread.session-set",
         &iso_now_ms(),
-        json!({"threadId": thread_id, "session": session}),
+        json!({"threadId": thread_id, "session": enriched}),
     )
 }
 
@@ -4420,9 +4461,10 @@ fn run_turn(
     conn.execute(
         "INSERT OR REPLACE INTO projection_thread_sessions \
          (thread_id, status, provider_name, provider_session_id, provider_thread_id, \
-          active_turn_id, last_error, updated_at, runtime_mode) \
+          active_turn_id, last_error, updated_at, runtime_mode, provider_instance_id) \
          VALUES (?1, 'running', ?5, NULL, ?2, ?3, NULL, ?4, \
-          COALESCE((SELECT runtime_mode FROM projection_thread_sessions WHERE thread_id = ?1), 'full-access'))",
+          COALESCE((SELECT runtime_mode FROM projection_thread_sessions WHERE thread_id = ?1), 'full-access'), \
+          (SELECT provider_instance_id FROM projection_thread_sessions WHERE thread_id = ?1))",
         params![thread_id, stored_session, turn_id, now, provider],
     )
     .map_err(|e| err(format!("session start: {e}")))?;
