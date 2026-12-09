@@ -1643,7 +1643,12 @@ fn require_thread(conn: &Connection, thread_id: &str) -> Result<ThreadRow, WsErr
 
 /// Appends every event (incrementing stream_version per stream), writes the
 /// command receipt against the final event's sequence, returns that sequence.
-fn commit_events(conn: &Connection, events: &[OutEvent], command_id: &str) -> Result<i64, WsErr> {
+fn commit_events_inner(
+    conn: &Connection,
+    events: &[OutEvent],
+    command_id: &str,
+    mut projection_hook: Option<&mut dyn FnMut(&Connection, i64) -> Result<(), WsErr>>,
+) -> Result<i64, WsErr> {
     // Stream versions are read before insertion. Deferred SQLite transactions
     // let two same-thread command writers read the same version before either
     // takes the write lock, so one event then dies on the stream unique index.
@@ -1681,6 +1686,9 @@ fn commit_events(conn: &Connection, events: &[OutEvent], command_id: &str) -> Re
             )
             .map_err(|e| err(format!("append {} event: {e}", ev.event_type)))?;
             sequence = conn.last_insert_rowid();
+        }
+        if let Some(hook) = projection_hook.as_deref_mut() {
+            hook(conn, sequence)?;
         }
         let last = events
             .last()
@@ -1724,6 +1732,22 @@ fn commit_events(conn: &Connection, events: &[OutEvent], command_id: &str) -> Re
             Err(error)
         }
     }
+}
+
+fn commit_events(conn: &Connection, events: &[OutEvent], command_id: &str) -> Result<i64, WsErr> {
+    commit_events_inner(conn, events, command_id, None)
+}
+
+fn commit_events_with_projection<F>(
+    conn: &Connection,
+    events: &[OutEvent],
+    command_id: &str,
+    mut apply_projection: F,
+) -> Result<i64, WsErr>
+where
+    F: FnMut(&Connection, i64) -> Result<(), WsErr>,
+{
+    commit_events_inner(conn, events, command_id, Some(&mut apply_projection))
 }
 
 /// UPDATE projection_threads SET col=?, ... WHERE thread_id=?
@@ -9377,14 +9401,15 @@ fn revert_complete(command: &Map<String, Value>) -> Result<Value, WsErr> {
         &reverted.event_id,
     );
     let events = vec![reverted, succ];
-    let seq = commit_events(&conn, &events, &command_id)?;
     let activity = events[1]
         .payload
         .get("activity")
         .cloned()
         .unwrap_or(Value::Null);
-    append_activity_projection(&conn, &thread_id, &activity, seq)?;
-    apply_checkpoint_revert_projection(&conn, &thread_id, turn_count, &created_at)?;
+    let seq = commit_events_with_projection(&conn, &events, &command_id, |conn, sequence| {
+        append_activity_projection(conn, &thread_id, &activity, sequence)?;
+        apply_checkpoint_revert_projection(conn, &thread_id, turn_count, &created_at)
+    })?;
     Ok(json!({ "sequence": seq }))
 }
 
@@ -15202,6 +15227,57 @@ mod checkpoint_revert_projection_tests {
             remaining_messages,
             vec!["a-import", "u-import", "a-legacy", "u-legacy"]
         );
+    }
+
+    #[test]
+    fn failed_revert_projection_rolls_back_completion_events() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE orchestration_events (
+              event_id TEXT, aggregate_kind TEXT, stream_id TEXT, stream_version INTEGER,
+              event_type TEXT, occurred_at TEXT, command_id TEXT, causation_event_id TEXT,
+              correlation_id TEXT, actor_kind TEXT, payload_json TEXT, metadata_json TEXT
+            );
+            CREATE TABLE projection_state (
+              projector TEXT PRIMARY KEY, last_applied_sequence INTEGER, updated_at TEXT
+            );
+            CREATE TABLE orchestration_command_receipts (
+              command_id TEXT PRIMARY KEY, aggregate_kind TEXT, aggregate_id TEXT,
+              accepted_at TEXT, result_sequence INTEGER, status TEXT, error TEXT,
+              fingerprint_version TEXT, command_fingerprint TEXT
+            );
+            CREATE TABLE hook_writes (value TEXT);",
+        )
+        .unwrap();
+        let event = super::out_event(
+            "thread.reverted",
+            "t",
+            "now",
+            serde_json::json!({"threadId":"t","turnCount":1}),
+        );
+        let result = super::commit_events_with_projection(
+            &conn,
+            &[event],
+            "cmd-revert",
+            |conn, _sequence| {
+                conn.execute("INSERT INTO hook_writes VALUES ('partial')", [])
+                    .unwrap();
+                Err(super::err("projection failed"))
+            },
+        );
+        assert!(result.is_err());
+        let counts: (i64, i64, i64, i64) = conn
+            .query_row(
+                "SELECT \
+                   (SELECT COUNT(*) FROM orchestration_events), \
+                   (SELECT COUNT(*) FROM orchestration_command_receipts), \
+                   (SELECT COUNT(*) FROM projection_state), \
+                   (SELECT COUNT(*) FROM hook_writes)",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!(counts, (0, 0, 0, 0));
     }
 
     #[test]
