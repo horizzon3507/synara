@@ -232,8 +232,43 @@ pub fn has_running_turn(thread_id: &str) -> bool {
         .unwrap_or(false)
 }
 
-/// Append one event row (actor `provider`, no command receipt) so the
-/// subscribeThread poller picks it up and clients refetch the snapshot.
+/// Append one event inside a caller-owned immediate transaction. Callers that
+/// project and journal in the same commit use this directly; the public wrapper
+/// below owns the transaction for ordinary single-event appends.
+pub(crate) fn append_event_in_transaction(
+    conn: &Connection,
+    thread_id: &str,
+    event_type: &str,
+    occurred_at: &str,
+    payload: Value,
+) -> Result<(), WsErr> {
+    let stream_version: i64 = conn
+        .query_row(
+            "SELECT COALESCE(MAX(stream_version), 0) + 1 \
+             FROM orchestration_events WHERE aggregate_kind = 'thread' AND stream_id = ?1",
+            params![thread_id],
+            |r| r.get(0),
+        )
+        .map_err(|e| err(e.to_string()))?;
+    conn.execute(
+        "INSERT INTO orchestration_events \
+         (event_id, aggregate_kind, stream_id, stream_version, event_type, occurred_at, \
+          command_id, causation_event_id, correlation_id, actor_kind, payload_json, metadata_json) \
+         VALUES (?1, 'thread', ?2, ?3, ?4, ?5, NULL, NULL, NULL, 'provider', ?6, ?7)",
+        params![
+            uuid_v4(),
+            thread_id,
+            stream_version,
+            event_type,
+            occurred_at,
+            payload.to_string(),
+            crate::orchestration_engine::persisted_metadata_json(None),
+        ],
+    )
+    .map_err(|e| err(format!("append {event_type}: {e}")))?;
+    Ok(())
+}
+
 pub(crate) fn append_event(
     conn: &Connection,
     thread_id: &str,
@@ -249,37 +284,19 @@ pub(crate) fn append_event(
     let _ = conn.execute_batch("PRAGMA busy_timeout = 5000;");
     conn.execute_batch("BEGIN IMMEDIATE")
         .map_err(|e| err(format!("begin append {event_type}: {e}")))?;
-    let result = (|| {
-        let stream_version: i64 = conn
-            .query_row(
-                "SELECT COALESCE(MAX(stream_version), 0) + 1 \
-                 FROM orchestration_events WHERE aggregate_kind = 'thread' AND stream_id = ?1",
-                params![thread_id],
-                |r| r.get(0),
-            )
-            .map_err(|e| err(e.to_string()))?;
-        conn.execute(
-            "INSERT INTO orchestration_events \
-             (event_id, aggregate_kind, stream_id, stream_version, event_type, occurred_at, \
-              command_id, causation_event_id, correlation_id, actor_kind, payload_json, metadata_json) \
-             VALUES (?1, 'thread', ?2, ?3, ?4, ?5, NULL, NULL, NULL, 'provider', ?6, ?7)",
-            params![
-                uuid_v4(),
-                thread_id,
-                stream_version,
-                event_type,
-                occurred_at,
-                payload.to_string(),
-                crate::orchestration_engine::persisted_metadata_json(None),
-            ],
-        )
-        .map_err(|e| err(format!("append {event_type}: {e}")))?;
-        Ok(())
-    })();
+    let result = append_event_in_transaction(conn, thread_id, event_type, occurred_at, payload);
     match result {
-        Ok(()) => conn
-            .execute_batch("COMMIT")
-            .map_err(|e| err(format!("commit append {event_type}: {e}"))),
+        Ok(()) => match conn.execute_batch("COMMIT") {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                // SQLite leaves the transaction open when COMMIT fails as
+                // BUSY. Without an explicit rollback, subsequent writes on
+                // this connection silently join that open transaction and are
+                // discarded when the connection closes.
+                let _ = conn.execute_batch("ROLLBACK");
+                Err(err(format!("commit append {event_type}: {error}")))
+            }
+        },
         Err(error) => {
             let _ = conn.execute_batch("ROLLBACK");
             Err(error)
