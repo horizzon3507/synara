@@ -4740,7 +4740,15 @@ fn provider_input_for_thread_turn(
     // detects commands on the assembled input). Upstream wraps them anyway;
     // this port deliberately diverges because the upstream behavior breaks
     // the command channel in sidechat and handoff threads.
-    let bootstraps_apply = !base.trim_start().starts_with('/');
+    // A native command name is a single slash-led token without further
+    // slashes (the runner validates it against the provider command list);
+    // absolute paths like `/home/user/file` are message text, not commands,
+    // and must keep their bootstrap context.
+    let first_token = base.trim_start().split_whitespace().next().unwrap_or("");
+    let looks_like_native_command = first_token.len() > 1
+        && first_token.starts_with('/')
+        && !first_token[1..].contains('/');
+    let bootstraps_apply = !looks_like_native_command;
     // Imported handoff transcripts replay into the first provider input while
     // the thread bootstrap is pending, before goal injection so the goal block
     // stays outside `<latest_user_message>` exactly like upstream.
