@@ -3313,6 +3313,201 @@ exec python3 '{}' \"$@\"
     }
 
     #[test]
+    fn recoverable_resume_failure_starts_fresh_thread_with_transcript_bootstrap() {
+        if std::process::Command::new("python3")
+            .arg("--version")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_err()
+        {
+            eprintln!("skipping: python3 unavailable");
+            return;
+        }
+        let _env_guard = crate::subagent_threads::INTEGRATION_ENV_LOCK
+            .lock()
+            .unwrap();
+        let unique = format!(
+            "synara-codex-resume-fallback-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_millis()
+        );
+        let home = std::env::temp_dir().join(&unique);
+        std::fs::create_dir_all(home.join("userdata")).unwrap();
+        let log_path = home.join("fallback-log");
+        let fake = home.join("fake-codex.py");
+        std::fs::write(
+            &fake,
+            format!(
+                r#"#!/usr/bin/env python3
+import json, sys
+
+LOG = {log:?}
+
+def emit(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    try:
+        msg = json.loads(line)
+    except json.JSONDecodeError:
+        continue
+    method = msg.get("method")
+    rid = msg.get("id")
+    if method == "initialize" and rid is not None:
+        emit({{"jsonrpc": "2.0", "id": rid, "result": {{"userAgent": "fake"}}}})
+    elif method == "thread/resume" and rid is not None:
+        with open(LOG, "a") as log:
+            log.write("thread/resume\n")
+        emit({{"jsonrpc": "2.0", "id": rid, "error": {{"code": -32603, "message": "thread/resume failed: no rollout found for thread"}}}})
+    elif method == "thread/start" and rid is not None:
+        with open(LOG, "a") as log:
+            log.write("thread/start\n")
+        emit({{"jsonrpc": "2.0", "id": rid, "result": {{"thread": {{"id": "codex-native-fresh"}}}}}})
+    elif method == "turn/start" and rid is not None:
+        text = ""
+        for item in msg.get("params", {{}}).get("input", []):
+            if item.get("type") == "text":
+                text += item.get("text", "")
+        with open(LOG, "a") as log:
+            log.write("turn/start " + text + "\n")
+        emit({{"jsonrpc": "2.0", "id": rid, "result": {{"turn": {{"id": "turn-fresh-1"}}}}}})
+        emit({{"jsonrpc": "2.0", "method": "item/agentMessage/delta", "params": {{"delta": "continued"}}}})
+        emit({{"jsonrpc": "2.0", "method": "turn/completed", "params": {{}}}})
+    elif rid is not None:
+        emit({{"jsonrpc": "2.0", "id": rid, "result": {{}}}})
+"#,
+                log = log_path.display().to_string(),
+            ),
+        )
+        .unwrap();
+        let wrapper = home.join("codex");
+        std::fs::write(
+            &wrapper,
+            format!(
+                "#!/bin/sh
+exec python3 '{}' \"$@\"
+",
+                fake.display()
+            ),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        unsafe {
+            std::env::set_var("SYNARA_HOME", &home);
+            std::env::set_var("SYNARA_CODEX_CLI", &wrapper);
+        }
+
+        let workspace = home.join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let conn = crate::orchestration_engine::open_state_rw().unwrap();
+        crate::migrations::run_pending(&conn).unwrap();
+        conn.execute(
+            "INSERT INTO projection_projects              (project_id, kind, title, workspace_root, scripts_json, created_at, updated_at)              VALUES ('proj-fallback', 'project', 'Fallback Project', ?1, '[]',               '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')",
+            [workspace.display().to_string()],
+        )
+        .unwrap();
+        drop(conn);
+        let mut create = serde_json::Map::new();
+        create.insert("type".into(), serde_json::json!("thread.create"));
+        create.insert(
+            "commandId".into(),
+            serde_json::json!(crate::orchestration_engine::uuid_v4()),
+        );
+        create.insert("threadId".into(), serde_json::json!("fallback-thread"));
+        create.insert("projectId".into(), serde_json::json!("proj-fallback"));
+        create.insert("title".into(), serde_json::json!("Fallback thread"));
+        create.insert(
+            "createdAt".into(),
+            serde_json::json!("2026-01-01T00:00:01.000Z"),
+        );
+        crate::orchestration_engine::thread_create(&create).unwrap();
+        let conn = crate::orchestration_engine::open_state_rw().unwrap();
+        conn.execute_batch(
+            "INSERT INTO projection_thread_messages              (message_id, thread_id, turn_id, role, text, is_streaming, created_at, updated_at, source)              VALUES               ('prior-user', 'fallback-thread', NULL, 'user', 'migrate the parser', 0,                '2026-01-01T00:00:02.000Z', '2026-01-01T00:00:02.000Z', 'native'),               ('prior-assistant', 'fallback-thread', NULL, 'assistant', 'parser migrated', 0,                '2026-01-01T00:00:03.000Z', '2026-01-01T00:00:03.000Z', 'native');
+             INSERT OR REPLACE INTO projection_thread_sessions              (thread_id, status, provider_name, provider_session_id, provider_thread_id,               active_turn_id, last_error, updated_at, runtime_mode, provider_instance_id)              VALUES ('fallback-thread', 'ready', 'codex', 'codex-native-dead', 'codex-native-dead',               NULL, NULL, '2026-01-01T00:00:04.000Z', 'full-access', 'codex');",
+        )
+        .unwrap();
+        drop(conn);
+
+        super::start_turn(
+            "fallback-thread".to_string(),
+            "latest-user".to_string(),
+            "keep going".to_string(),
+            workspace.display().to_string(),
+        );
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        let mut log = String::new();
+        while std::time::Instant::now() < deadline {
+            log = std::fs::read_to_string(&log_path).unwrap_or_default();
+            if log.contains("turn/start") {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        assert!(log.contains("thread/resume"), "missing resume attempt: {log}");
+        assert!(
+            log.contains("thread/start"),
+            "missing fresh-start fallback: {log}"
+        );
+        // The turn input is multi-line, so the log line only carries its first
+        // line; assertions run against the full log tail instead.
+        let turn_input = log.split("turn/start ").nth(1).unwrap_or("");
+        assert!(
+            turn_input.contains("<thread_context>"),
+            "missing transcript bootstrap wrapper: {turn_input}"
+        );
+        assert!(
+            turn_input.contains("migrate the parser") && turn_input.contains("parser migrated"),
+            "missing prior transcript content: {turn_input}"
+        );
+        assert!(
+            turn_input.contains("<latest_user_message>") && turn_input.contains("keep going"),
+            "missing wrapped latest user message: {turn_input}"
+        );
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let mut rebound = false;
+        while std::time::Instant::now() < deadline {
+            if let Ok(c) = crate::orchestration_engine::open_state_rw() {
+                rebound = c
+                    .query_row(
+                        "SELECT provider_thread_id FROM projection_thread_sessions                          WHERE thread_id = 'fallback-thread'",
+                        [],
+                        |row| row.get::<_, Option<String>>(0),
+                    )
+                    .ok()
+                    .flatten()
+                    .as_deref()
+                    == Some("codex-native-fresh");
+                if rebound {
+                    break;
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        assert!(rebound, "session never rebound to the fresh native thread");
+
+        super::drop_thread_resources("fallback-thread");
+        unsafe {
+            std::env::remove_var("SYNARA_CODEX_CLI");
+        }
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
     fn runtime_overrides_map_full_access() {
         let v = super::runtime_overrides("full-access");
         assert_eq!(v["approvalPolicy"], "never");
