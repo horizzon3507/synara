@@ -349,12 +349,19 @@ async fn main() {
         let quit_resume_record_pending = std::path::PathBuf::from(todo::state_dir())
             .join("quit-resume.json")
             .exists();
+        let crash_candidates = if quit_resume_record_pending {
+            Vec::new()
+        } else {
+            orchestration_engine::running_turn_thread_ids()
+        };
+        let crash_record_persisted = !quit_resume_record_pending
+            && orchestration_engine::persist_crash_resume_record(&crash_candidates);
         let (orphans, pending_decision_threads) = orchestration_engine::recover_orphaned_turns();
         if !orphans.is_empty() {
-            let crash_resumed = if quit_resume_record_pending {
+            let crash_resumed = if quit_resume_record_pending || crash_record_persisted {
                 0
             } else {
-                orchestration_engine::resume_orphaned_turns(&orphans, &pending_decision_threads)
+                orchestration_engine::resume_orphaned_turns(&crash_candidates, &pending_decision_threads)
             };
             eprintln!(
                 "startup recovery: settled {} orphaned thread(s), resumed {crash_resumed}",

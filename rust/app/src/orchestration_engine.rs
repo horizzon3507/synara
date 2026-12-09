@@ -4943,6 +4943,17 @@ fn crash_resume_turn_id(
     if project_deleted.is_some() {
         return Ok(None);
     }
+    let unsettled_interactions: i64 = conn
+        .query_row(
+            "SELECT COUNT(1) FROM projection_pending_interactions \
+             WHERE thread_id = ?1 AND status <> 'confirmed'",
+            params![thread_id],
+            |row| row.get(0),
+        )
+        .unwrap_or(0);
+    if unsettled_interactions > 0 {
+        return Ok(None);
+    }
     let latest_turn: Option<(Option<String>, Option<String>, Option<String>)> = conn
         .query_row(
             "SELECT turn_id, pending_message_id, started_at FROM projection_turns \
@@ -5043,6 +5054,62 @@ pub fn resume_orphaned_turns(thread_ids: &[String], pending_decision_thread_ids:
         }
     }
     resumed
+}
+
+fn write_quit_resume_record(path: &std::path::Path, record: &Value) -> Result<(), WsErr> {
+    let tmp_path = path.with_extension("json.tmp");
+    std::fs::write(&tmp_path, format!("{}\n", record.to_string()))
+        .and_then(|_| std::fs::rename(&tmp_path, path))
+        .map_err(|e| err(format!("persist quit-resume record: {e}")))
+}
+
+pub fn running_turn_thread_ids() -> Vec<String> {
+    let Ok(conn) = open_state_rw() else {
+        return Vec::new();
+    };
+    conn.prepare(
+        "SELECT DISTINCT t.thread_id FROM projection_turns t \
+         JOIN projection_thread_sessions s ON s.thread_id = t.thread_id \
+         WHERE t.state = 'running' AND s.status = 'running'",
+    )
+        .and_then(|mut stmt| {
+            let rows = stmt
+                .query_map([], |row| row.get::<_, String>(0))?
+                .filter_map(|row| row.ok())
+                .collect::<Vec<_>>();
+            Ok(rows)
+        })
+        .unwrap_or_default()
+}
+
+/// Persist crash-resume intent before startup reconciliation mutates the
+/// orphaned rows. If startup dies during reconciliation, the next boot claims
+/// this record through the same path as an explicit quit-resume record.
+pub fn persist_crash_resume_record(thread_ids: &[String]) -> bool {
+    let Ok(conn) = open_state_rw() else {
+        return false;
+    };
+    let mut entries = Vec::new();
+    for thread_id in thread_ids.iter().take(QUIT_RESUME_MAX_THREADS) {
+        if let Ok(Some(turn_id)) = crash_resume_turn_id(&conn, thread_id) {
+            entries.push(json!({"threadId": thread_id, "turnId": turn_id}));
+        }
+    }
+    if entries.is_empty() {
+        return false;
+    }
+    let record = json!({
+        "version": 1,
+        "recordId": format!("crash:{}", uuid_v4()),
+        "recordedAt": iso_now_ms(),
+        "continuationPrompt": "Synara stopped unexpectedly while this task was running. Check the conversation and current workspace state, verify whether pending operations already completed before repeating them, and continue the remaining work. Preserve pending approval and user decisions; ask again when needed.",
+        "threads": entries,
+    });
+    write_quit_resume_record(
+        &PathBuf::from(state_dir()).join("quit-resume.json"),
+        &record,
+    )
+    .is_ok()
 }
 
 const QUIT_RESUME_MAX_THREADS: usize = 256;
@@ -10928,10 +10995,7 @@ fn prepare_quit_resume(payload: &Value) -> Result<Value, WsErr> {
         "threads": recorded.iter().map(|(tid, turn)| json!({"threadId": tid, "turnId": turn})).collect::<Vec<_>>(),
     });
     let record_path = PathBuf::from(state_dir()).join("quit-resume.json");
-    let tmp_path = record_path.with_extension("json.tmp");
-    std::fs::write(&tmp_path, format!("{}\n", record.to_string()))
-        .and_then(|_| std::fs::rename(&tmp_path, &record_path))
-        .map_err(|e| err(format!("persist quit-resume record: {e}")))?;
+    write_quit_resume_record(&record_path, &record)?;
 
     // Best-effort interrupts (upstream: detached, errors only logged).
     for (thread_id, turn_id) in &recorded {
