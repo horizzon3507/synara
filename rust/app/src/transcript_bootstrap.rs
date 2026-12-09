@@ -436,9 +436,9 @@ pub(crate) fn sidechat_bootstrap_input(
     if messages.is_empty() {
         return Some(boundary_wrapped);
     }
-    let wrapped_empty_len = wrap_provider_context("sidechat_context", "", "").len();
+    let wrapped_empty_len = wrap_provider_context("sidechat_context", "", "").chars().count();
     let available = crate::orchestration_engine::PROVIDER_SEND_TURN_MAX_INPUT_CHARS
-        .saturating_sub(wrapped_empty_len + boundary_wrapped.len() + 1000);
+        .saturating_sub(wrapped_empty_len + boundary_wrapped.chars().count() + 1000);
     if available == 0 {
         return Some(boundary_wrapped);
     }

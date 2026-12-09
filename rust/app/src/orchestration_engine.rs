@@ -3607,7 +3607,7 @@ fn thread_turn_start(command: &Map<String, Value>) -> Result<Value, WsErr> {
         .ok_or_else(|| err("thread.turn.start missing message"))?;
     let message_id = s(message, "messageId").ok_or_else(|| err("missing message.messageId"))?;
     let text = s(message, "text").ok_or_else(|| err("missing message.text"))?;
-    if text.len() > PROVIDER_SEND_TURN_MAX_INPUT_CHARS {
+    if text.chars().count() > PROVIDER_SEND_TURN_MAX_INPUT_CHARS {
         return Err(err("the message exceeds the maximum message length"));
     }
     let created_at =
@@ -3727,7 +3727,7 @@ fn thread_turn_start(command: &Map<String, Value>) -> Result<Value, WsErr> {
     });
     let provider_text =
         provider_input_for_thread_turn(&conn, &thread_id, &text, initial_goal_started, Some(&message_id));
-    if provider_text.len() > PROVIDER_SEND_TURN_MAX_INPUT_CHARS {
+    if provider_text.chars().count() > PROVIDER_SEND_TURN_MAX_INPUT_CHARS {
         if active_thread_goal(&conn, &thread_id).is_some() {
             return Err(err(
                 "The latest message is too long to include the persistent thread goal. Shorten the message and retry.",
@@ -5931,7 +5931,7 @@ fn start_goal_provider_turn(
         return;
     };
     let provider_text = with_provider_goal_prompt(conn, thread_id, goal_continuation_input());
-    if provider_text.len() > PROVIDER_SEND_TURN_MAX_INPUT_CHARS {
+    if provider_text.chars().count() > PROVIDER_SEND_TURN_MAX_INPUT_CHARS {
         record_failure(
             Some(&provider),
             "The latest message is too long to include the persistent thread goal. Shorten the message and retry.",
@@ -6156,7 +6156,7 @@ pub(crate) fn continue_queued_turn(thread_id: &str) {
     let initial_goal_started = initial_goal_started_at.is_some();
     let provider_text =
         provider_input_for_thread_turn(&conn, thread_id, &text, initial_goal_started, Some(&message_id));
-    if provider_text.len() > PROVIDER_SEND_TURN_MAX_INPUT_CHARS {
+    if provider_text.chars().count() > PROVIDER_SEND_TURN_MAX_INPUT_CHARS {
         let detail = if active_thread_goal(&conn, thread_id).is_some() {
             "The latest message is too long to include the persistent thread goal. Shorten the message and retry."
         } else {
