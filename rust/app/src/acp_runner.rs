@@ -270,6 +270,28 @@ pub(crate) fn append_event_in_transaction(
     Ok(())
 }
 
+fn sqlite_lock_contention(error: &rusqlite::Error) -> bool {
+    match error {
+        rusqlite::Error::SqliteFailure(failure, _) => matches!(
+            failure.code,
+            rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
+        ),
+        _ => false,
+    }
+}
+
+fn execute_batch_with_lock_retry(conn: &Connection, sql: &str) -> Result<(), rusqlite::Error> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        match conn.execute_batch(sql) {
+            Err(error) if sqlite_lock_contention(&error) && std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            result => return result,
+        }
+    }
+}
+
 pub(crate) fn append_event(
     conn: &Connection,
     thread_id: &str,
@@ -281,13 +303,16 @@ pub(crate) fn append_event(
     // transaction. Provider writers and the live checkpoint scanner use
     // separate SQLite connections; a read-then-insert outside that write lock
     // can hand both writers the same stream version and lose one event to the
-    // unique stream index.
-    let _ = conn.execute_batch("PRAGMA busy_timeout = 5000;");
-    conn.execute_batch("BEGIN IMMEDIATE")
+    // unique stream index. SQLite can report BEGIN/COMMIT lock contention
+    // directly instead of applying busy_timeout, so retry those two narrow
+    // transaction boundaries for the same bounded window.
+    conn.execute_batch("PRAGMA busy_timeout = 5000;")
+        .map_err(|e| err(format!("configure append {event_type}: {e}")))?;
+    execute_batch_with_lock_retry(conn, "BEGIN IMMEDIATE")
         .map_err(|e| err(format!("begin append {event_type}: {e}")))?;
     let result = append_event_in_transaction(conn, thread_id, event_type, occurred_at, payload);
     match result {
-        Ok(()) => match conn.execute_batch("COMMIT") {
+        Ok(()) => match execute_batch_with_lock_retry(conn, "COMMIT") {
             Ok(()) => Ok(()),
             Err(error) => {
                 // SQLite leaves the transaction open when COMMIT fails as
