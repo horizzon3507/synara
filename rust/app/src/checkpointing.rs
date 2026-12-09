@@ -15,7 +15,7 @@ use base64::Engine;
 use rusqlite::{Connection, params};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{LazyLock, Mutex};
@@ -177,30 +177,70 @@ fn valid_worktree_instance_id(value: &str) -> bool {
 }
 
 fn read_worktree_instance_id(marker: &Path) -> Option<String> {
-    std::fs::read_to_string(marker)
-        .ok()
-        .map(|existing| existing.trim().to_string())
-        .filter(|existing| valid_worktree_instance_id(existing))
+    if std::fs::symlink_metadata(marker)
+        .map(|metadata| metadata.file_type().is_symlink())
+        .unwrap_or(false)
+    {
+        return None;
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW);
+    }
+    let mut contents = String::new();
+    options
+        .open(marker)
+        .ok()?
+        .read_to_string(&mut contents)
+        .ok()?;
+    let existing = contents.trim();
+    valid_worktree_instance_id(existing).then(|| existing.to_string())
+}
+
+fn open_worktree_instance_lock(path: &Path) -> Option<std::fs::File> {
+    let metadata = std::fs::symlink_metadata(path).ok();
+    if metadata
+        .as_ref()
+        .is_some_and(|metadata| metadata.file_type().is_symlink())
+    {
+        return None;
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    if metadata.is_none() {
+        // Existing locks are never written, so a read-only shared lock still
+        // coordinates creation. Only the initial creator needs write access.
+        options.write(true).create(true);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW);
+    }
+    options.open(path).ok()
 }
 
 fn worktree_instance_id(cwd: &Path) -> Option<String> {
     let git_dir = git_dir_path(cwd)?;
     let marker = git_dir.join(WORKTREE_INSTANCE_FILE);
-    let creating = git_dir.join(WORKTREE_INSTANCE_CREATING_FILE);
     let lock_path = git_dir.join(WORKTREE_INSTANCE_LOCK_FILE);
+    // An already published identity must remain readable even when this user
+    // cannot write the creation lock (for example in a shared checkout).
+    if let Some(existing) = read_worktree_instance_id(&marker) {
+        return Some(existing);
+    }
     // OS file locks are released by the kernel when a backend dies, so a
     // crash cannot strand creation behind a stale lock. The final marker is
-    // still published by rename only after the complete UUID is staged. A
-    // crash before that rename leaves behind neither a visible partial
-    // identity nor a held lock; the next backend simply creates the identity.
-    // Incomplete final files are foreign/corrupt and are never deleted or
-    // overwritten. `fs2` maps the lock to the native Unix/Windows primitive.
-    let lock_file = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .open(&lock_path)
-        .ok()?;
+    // still published by rename only after the complete UUID is staged to a
+    // fresh unpredictable path. A crash before that rename leaves behind
+    // neither a visible partial identity nor a held lock; the next backend
+    // simply creates the identity. Incomplete final files are foreign/corrupt
+    // and are never deleted or overwritten. `fs2` maps the lock to the native
+    // Unix/Windows primitive.
+    let lock_file = open_worktree_instance_lock(&lock_path)?;
     let _in_process = WORKTREE_INSTANCE_MUTEX
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -214,7 +254,12 @@ fn worktree_instance_id(cwd: &Path) -> Option<String> {
     }
 
     let id = new_worktree_instance_id();
-    let mut file = std::fs::File::create(&creating).ok()?;
+    let creating = git_dir.join(format!("{WORKTREE_INSTANCE_CREATING_FILE}-{id}"));
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&creating)
+        .ok()?;
     if file.write_all(format!("{id}\n").as_bytes()).is_err() {
         drop(file);
         let _ = std::fs::remove_file(&creating);
@@ -1634,7 +1679,7 @@ mod tests {
     }
 
     #[test]
-    fn interrupted_marker_creation_is_replaced() {
+    fn stale_marker_creation_does_not_block_identity() {
         let dir = temp_repo();
         let creating = dir
             .join(".git")
@@ -1647,7 +1692,101 @@ mod tests {
             read_worktree_instance_id(&dir.join(".git").join(WORKTREE_INSTANCE_FILE)),
             Some(id)
         );
-        assert!(!creating.exists());
+        assert_eq!(std::fs::read_to_string(&creating).unwrap(), "partial");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn creating_symlink_is_not_followed() {
+        use std::os::unix::fs::symlink;
+
+        let dir = temp_repo();
+        let victim = std::env::temp_dir().join(format!(
+            "synara-instance-victim-{}",
+            std::process::id()
+        ));
+        std::fs::write(&victim, "keep").unwrap();
+        symlink(
+            &victim,
+            dir.join(".git").join(WORKTREE_INSTANCE_CREATING_FILE),
+        )
+        .unwrap();
+
+        let id = worktree_instance_id(&dir).expect("instance id");
+
+        assert!(valid_worktree_instance_id(&id), "{id}");
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep");
+        assert!(
+            read_worktree_instance_id(&dir.join(".git").join(WORKTREE_INSTANCE_FILE)).is_some()
+        );
+        let _ = std::fs::remove_file(&victim);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn published_identity_is_readable_when_lock_is_not_writable() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = temp_repo();
+        let id = "01234567-89ab-cdef-0123-456789abcdef";
+        std::fs::write(
+            dir.join(".git").join(WORKTREE_INSTANCE_FILE),
+            format!("{id}\n"),
+        )
+        .unwrap();
+        let lock = dir.join(".git").join(WORKTREE_INSTANCE_LOCK_FILE);
+        std::fs::write(&lock, "").unwrap();
+        std::fs::set_permissions(&lock, std::fs::Permissions::from_mode(0o444)).unwrap();
+
+        assert_eq!(worktree_instance_id(&dir), Some(id.to_string()));
+
+        std::fs::set_permissions(&lock, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn identity_can_be_created_through_read_only_shared_lock() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = temp_repo();
+        let lock = dir.join(".git").join(WORKTREE_INSTANCE_LOCK_FILE);
+        std::fs::write(&lock, "").unwrap();
+        std::fs::set_permissions(&lock, std::fs::Permissions::from_mode(0o444)).unwrap();
+
+        let id = worktree_instance_id(&dir).expect("instance id");
+
+        assert!(valid_worktree_instance_id(&id), "{id}");
+        std::fs::set_permissions(&lock, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn final_marker_symlink_is_not_followed() {
+        use std::os::unix::fs::symlink;
+
+        let dir = temp_repo();
+        let victim = std::env::temp_dir().join(format!(
+            "synara-instance-marker-victim-{}",
+            std::process::id()
+        ));
+        std::fs::write(
+            &victim,
+            "01234567-89ab-cdef-0123-456789abcdef\n",
+        )
+        .unwrap();
+        symlink(
+            &victim,
+            dir.join(".git").join(WORKTREE_INSTANCE_FILE),
+        )
+        .unwrap();
+
+        assert!(worktree_instance_id(&dir).is_none());
+
+        let _ = std::fs::remove_file(&victim);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
