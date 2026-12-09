@@ -1485,35 +1485,7 @@ pub(crate) fn spawn_revert(thread_id: String, turn_count: i64, root: PathBuf) {
     });
 }
 
-fn revert_inner(thread_id: &str, turn_count: i64, root: &Path) -> Result<(), WsErr> {
-    let reference = ref_for_turn(thread_id, turn_count);
-    if ref_commit(root, &reference).is_none() {
-        return Err(err(format!("checkpoint ref {reference} not found")));
-    }
-    validate_checkpoint_workspace(root, &reference)?;
-    // Rescue snapshot of the pre-revert worktree, mirroring upstream
-    // revert-rescue refs: if the restore itself fails midway, the user's
-    // pre-revert state is recoverable from the hidden ref.
-    let rescue = format!(
-        "{REFS_PREFIX}/{}/revert-rescue/{}",
-        thread_token(thread_id),
-        uuid_v4()
-    );
-    match capture(root, &rescue) {
-        Ok(Some(_)) => {}
-        Ok(None) => {
-            return Err(err(
-                "The pre-revert workspace snapshot could not be captured, so the revert was refused",
-            ));
-        }
-        Err(e) => {
-            return Err(err(format!(
-                "The pre-revert workspace snapshot could not be captured, so the revert was refused: {}",
-                e.0
-            )));
-        }
-    }
-
+fn restore_scoped_worktree(root: &Path, reference: &str) -> Result<(), WsErr> {
     // Upstream `restoreCheckpoint` is intentionally pathspec-scoped to the
     // thread cwd. A monorepo package thread must not rewrite sibling packages
     // merely because its checkpoint tree does not track their live edits.
@@ -1523,7 +1495,7 @@ fn revert_inner(thread_id: &str, turn_count: i64, root: &Path) -> Result<(), WsE
         .args([
             "restore",
             "--source",
-            &reference,
+            reference,
             "--worktree",
             "--staged",
             "--",
@@ -1575,9 +1547,66 @@ fn revert_inner(thread_id: &str, turn_count: i64, root: &Path) -> Result<(), WsE
             )));
         }
     }
-    // The rescue ref stays in place — it is the user's only copy of the
-    // pre-revert state. Upstream deletes it after the conversation rollback
-    // commits; the Rust port keeps it since refs cost nothing and are hidden.
+    Ok(())
+}
+
+fn restore_with_rescue_compensation(
+    root: &Path,
+    reference: &str,
+    rescue: &str,
+) -> Result<(), WsErr> {
+    if let Err(restore_error) = restore_scoped_worktree(root, reference) {
+        return match restore_scoped_worktree(root, rescue) {
+            Ok(()) => {
+                delete_checkpoint_ref(root, rescue);
+                Err(err(format!(
+                    "Filesystem restore failed and the workspace was put back: {}",
+                    restore_error.0
+                )))
+            }
+            Err(compensation_error) => Err(err(format!(
+                "Filesystem restore failed and the workspace could not be put back ({}). The pre-revert snapshot is kept at {}. Restore error: {}",
+                compensation_error.0, rescue, restore_error.0
+            ))),
+        };
+    }
+    Ok(())
+}
+
+fn revert_inner(thread_id: &str, turn_count: i64, root: &Path) -> Result<(), WsErr> {
+    let reference = ref_for_turn(thread_id, turn_count);
+    if ref_commit(root, &reference).is_none() {
+        return Err(err(format!("checkpoint ref {reference} not found")));
+    }
+    validate_checkpoint_workspace(root, &reference)?;
+    // Rescue snapshot of the pre-revert worktree, mirroring upstream
+    // revert-rescue refs: if the restore itself fails midway, the user's
+    // pre-revert state is recoverable from the hidden ref.
+    let rescue = format!(
+        "{REFS_PREFIX}/{}/revert-rescue/{}",
+        thread_token(thread_id),
+        uuid_v4()
+    );
+    match capture(root, &rescue) {
+        Ok(Some(_)) => {}
+        Ok(None) => {
+            return Err(err(
+                "The pre-revert workspace snapshot could not be captured, so the revert was refused",
+            ));
+        }
+        Err(e) => {
+            return Err(err(format!(
+                "The pre-revert workspace snapshot could not be captured, so the revert was refused: {}",
+                e.0
+            )));
+        }
+    }
+
+    restore_with_rescue_compensation(root, &reference, &rescue)?;
+    // The rescue ref stays in place after a successful filesystem restore
+    // until provider conversation rollback commits. Refs are hidden and cheap,
+    // and keeping this copy is safer than deleting the only way back while the
+    // Rust port still lacks rollback coverage for every provider.
     Ok(())
 }
 
@@ -2133,6 +2162,28 @@ mod tests {
 
 
     #[cfg(unix)]
+    #[test]
+    fn restore_failure_compensates_from_rescue_ref() {
+        let dir = temp_repo();
+        std::fs::write(dir.join("a.txt"), "original").unwrap();
+        let rescue = "refs/synara/test/rescue-compensation";
+        capture(&dir, rescue).unwrap().unwrap();
+        std::fs::write(dir.join("a.txt"), "post-checkpoint").unwrap();
+
+        let failure = restore_with_rescue_compensation(
+            &dir,
+            "refs/synara/test/missing-target",
+            rescue,
+        )
+        .unwrap_err();
+        assert!(failure.0.contains("workspace was put back"));
+        assert_eq!(
+            std::fs::read_to_string(dir.join("a.txt")).unwrap(),
+            "original"
+        );
+        assert!(ref_commit(&dir, rescue).is_none());
+    }
+
     #[test]
     fn revert_refuses_cleanup_when_rescue_capture_fails() {
         use std::os::unix::fs::PermissionsExt;
