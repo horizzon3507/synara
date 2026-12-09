@@ -5055,9 +5055,9 @@ fn run_turn(
     // back to session/new: replay the prior transcript into the fresh session.
     let native_resume_failed =
         stored_session.as_deref().is_some_and(|sid| sid != session_id_out);
-    let text = if native_resume_failed
-        && !crate::transcript_bootstrap::is_native_command_candidate(text)
-    {
+    let fresh_native_session = stored_session.is_none() || native_resume_failed;
+    let command_candidate = crate::transcript_bootstrap::is_native_command_candidate(text);
+    let text = if native_resume_failed && !command_candidate {
         std::borrow::Cow::Owned(crate::transcript_bootstrap::with_prior_transcript_bootstrap(
             &conn,
             thread_id,
@@ -5066,6 +5066,18 @@ fn run_turn(
         ))
     } else {
         std::borrow::Cow::Borrowed(text)
+    };
+    // ACP agents have no portable system-instruction channel, so upstream
+    // delivers the harness policy ahead of the first prompt; command
+    // candidates stay unwrapped exactly like in the other runners.
+    let text = if fresh_native_session && !command_candidate {
+        std::borrow::Cow::Owned(format!(
+            "{}{}",
+            crate::harness_policy::first_prompt_prefix(),
+            text
+        ))
+    } else {
+        text
     };
         let prompt_text = crate::provider_attachments::append_file_attachments_prompt_block(
             &text,
