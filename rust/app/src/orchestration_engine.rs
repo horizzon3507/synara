@@ -11513,7 +11513,97 @@ pub fn recover_orphaned_turns() -> (Vec<String>, Vec<String>) {
             }),
         );
     }
+    let mut cleanup_threads = affected_threads.clone();
+    let revert_threads: Vec<String> = conn
+        .prepare(
+            "SELECT DISTINCT thread_id FROM projection_thread_activities \
+             WHERE kind IN ('checkpoint.revert.started', 'checkpoint.revert.succeeded', 'checkpoint.revert.failed')",
+        )
+        .and_then(|mut stmt| {
+            let rows = stmt
+                .query_map([], |row| row.get::<_, String>(0))?
+                .filter_map(|row| row.ok())
+                .collect::<Vec<_>>();
+            Ok(rows)
+        })
+        .unwrap_or_default();
+    cleanup_threads.extend(revert_threads);
+    let pending_threads: Vec<String> = conn
+        .prepare(
+            "SELECT thread_id FROM projection_threads \
+             WHERE COALESCE(pending_approval_count, 0) > 0 OR COALESCE(pending_user_input_count, 0) > 0 \
+             UNION SELECT thread_id FROM projection_pending_interactions WHERE status <> 'confirmed'",
+        )
+        .and_then(|mut stmt| {
+            let rows = stmt
+                .query_map([], |row| row.get::<_, String>(0))?
+                .filter_map(|row| row.ok())
+                .collect::<Vec<_>>();
+            Ok(rows)
+        })
+        .unwrap_or_default();
+    cleanup_threads.extend(pending_threads);
+    let dead_runtime_threads: Vec<String> = conn
+        .prepare("SELECT thread_id FROM provider_session_runtime WHERE status <> 'stopped'")
+        .and_then(|mut stmt| {
+            let rows = stmt
+                .query_map([], |row| row.get::<_, String>(0))?
+                .filter_map(|row| row.ok())
+                .collect::<Vec<_>>();
+            Ok(rows)
+        })
+        .unwrap_or_default();
+    cleanup_threads.extend(dead_runtime_threads.iter().cloned());
+    if !dead_runtime_threads.is_empty() {
+        let child_threads: Vec<String> = conn
+            .prepare(
+                "SELECT thread_id FROM projection_threads \
+                 WHERE parent_thread_id IN (SELECT thread_id FROM provider_session_runtime WHERE status <> 'stopped')",
+            )
+            .and_then(|mut stmt| {
+                let rows = stmt
+                    .query_map([], |row| row.get::<_, String>(0))?
+                    .filter_map(|row| row.ok())
+                    .collect::<Vec<_>>();
+                Ok(rows)
+            })
+            .unwrap_or_default();
+        cleanup_threads.extend(child_threads);
+    }
+    let task_candidate_threads: Vec<String> = conn
+        .prepare(
+            "SELECT DISTINCT thread_id FROM projection_thread_activities \
+             WHERE kind IN ('task.started', 'task.updated', 'task.completed', 'runtime.warning')",
+        )
+        .and_then(|mut stmt| {
+            let rows = stmt
+                .query_map([], |row| row.get::<_, String>(0))?
+                .filter_map(|row| row.ok())
+                .collect::<Vec<_>>();
+            Ok(rows)
+        })
+        .unwrap_or_default();
+    for thread_id in task_candidate_threads {
+        if !find_restart_orphaned_tasks(&conn, &thread_id, &now).is_empty() {
+            cleanup_threads.insert(thread_id);
+        }
+    }
+
     for thread_id in &affected_threads {
+        let _ = crate::acp_runner::append_event(
+            &conn,
+            thread_id,
+            "thread.turn-interrupted",
+            &now,
+            json!({
+                "threadId": thread_id,
+                "reason": "server-restart",
+                "detail": "Synara restarted while this turn was running.",
+            }),
+        );
+    }
+
+    for thread_id in &cleanup_threads {
         let latest_revert_lifecycle: Option<String> = conn
             .query_row(
                 "SELECT kind FROM projection_thread_activities \
@@ -11547,7 +11637,7 @@ pub fn recover_orphaned_turns() -> (Vec<String>, Vec<String>) {
         }
     }
 
-    for thread_id in &affected_threads {
+    for thread_id in &cleanup_threads {
         let orphaned_tasks = find_restart_orphaned_tasks(&conn, thread_id, &now);
         if orphaned_tasks.is_empty() {
             continue;
@@ -11645,7 +11735,7 @@ pub fn recover_orphaned_turns() -> (Vec<String>, Vec<String>) {
     let mut stale_interactions: Vec<(String, String, String, Option<String>)> = Vec::new();
     let mut planned_requests: std::collections::HashSet<(String, String)> =
         std::collections::HashSet::new();
-    for thread_id in &affected_threads {
+    for thread_id in &cleanup_threads {
         let (timeline_approvals, timeline_user_inputs) =
             timeline_pending_request_ids(&conn, thread_id);
         for request_id in &timeline_approvals {
@@ -11714,17 +11804,6 @@ pub fn recover_orphaned_turns() -> (Vec<String>, Vec<String>) {
         {
             pending_decision_threads.insert(thread_id.clone());
         }
-        let _ = crate::acp_runner::append_event(
-            &conn,
-            thread_id,
-            "thread.turn-interrupted",
-            &now,
-            json!({
-                "threadId": thread_id,
-                "reason": "server-restart",
-                "detail": "Synara restarted while this turn was running.",
-            }),
-        );
         // Upstream startupTurnReconciliation also settles the durable pending
         // interactions of the dead runtime: approval and user-input callbacks
         // are in-memory, so a restarted server can never resolve them and the
