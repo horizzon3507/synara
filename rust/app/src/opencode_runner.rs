@@ -2024,7 +2024,7 @@ pub fn prewarm_thread(thread_id: &str) -> Result<bool, WsErr> {
 
     match prepared {
         Ok(session_id) => {
-            if let Ok(mut parked_map) = PARKED.lock() {
+            let reparked = if let Ok(mut parked_map) = PARKED.lock() {
                 parked_map.insert(
                     thread_id.to_string(),
                     ParkedOpenCode {
@@ -2035,6 +2035,11 @@ pub fn prewarm_thread(thread_id: &str) -> Result<bool, WsErr> {
                         launch_key: cwd,
                     },
                 );
+                true
+            } else {
+                false
+            };
+            if reparked {
                 crate::parked_lru::register(thread_id, "opencode");
             }
             Ok(true)
@@ -2790,6 +2795,7 @@ fn run_turn(thread_id: &str, message_id: &str, text: &str, cwd: &str) -> Result<
     let parkable = matches!(result, Ok(ref reason) if reason == "completed")
         && !cancelled_flag
         && server_alive;
+    let mut reparked = false;
     if parkable {
         if let (Some(session_id), Ok(mut parked_map)) = (active_session_id.clone(), PARKED.lock()) {
             parked_map.insert(
@@ -2802,11 +2808,14 @@ fn run_turn(thread_id: &str, message_id: &str, text: &str, cwd: &str) -> Result<
                     launch_key,
                 },
             );
-            crate::parked_lru::register(thread_id, "opencode");
+            reparked = true;
         }
     } else if let Ok(mut c) = child_shared.lock() {
         let _ = c.kill();
         let _ = c.wait();
+    }
+    if reparked {
+        crate::parked_lru::register(thread_id, "opencode");
     }
 
     let conn = open_state_rw()?;

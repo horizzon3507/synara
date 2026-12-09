@@ -2404,7 +2404,7 @@ pub fn prewarm_thread(provider: &str, thread_id: &str) -> Result<bool, WsErr> {
     })();
     match prepared {
         Ok(session_id) => {
-            if let Ok(mut parked_map) = PARKED.lock() {
+            let reparked = if let Ok(mut parked_map) = PARKED.lock() {
                 parked_map.insert(
                     thread_id.to_string(),
                     ParkedSession {
@@ -2416,6 +2416,11 @@ pub fn prewarm_thread(provider: &str, thread_id: &str) -> Result<bool, WsErr> {
                         history: Arc::new(Mutex::new(Vec::new())),
                     },
                 );
+                true
+            } else {
+                false
+            };
+            if reparked {
                 crate::parked_lru::register(thread_id, "acp");
             }
             Ok(true)
@@ -3121,14 +3126,18 @@ pub fn compact_thread(thread_id: &str) -> Result<bool, WsErr> {
         )
         .map(|_| true);
     let alive = matches!(parked.child.try_wait(), Ok(None));
+    let mut reparked = false;
     if alive {
         if let Ok(mut parked_map) = PARKED.lock() {
             parked.rpc.approval_ctx = None;
             parked_map.insert(thread_id.to_string(), parked);
-            crate::parked_lru::register(thread_id, "acp");
+            reparked = true;
         }
     } else {
         drop_parked(parked);
+    }
+    if reparked {
+        crate::parked_lru::register(thread_id, "acp");
     }
     result
 }

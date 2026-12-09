@@ -1003,7 +1003,7 @@ pub fn prewarm_thread(thread_id: &str) -> Result<bool, WsErr> {
     })();
     match prepared {
         Ok(provider_thread_id) => {
-            if let Ok(mut parked_map) = PARKED.lock() {
+            let reparked = if let Ok(mut parked_map) = PARKED.lock() {
                 parked_map.insert(
                     thread_id.to_string(),
                     ParkedCodex {
@@ -1013,6 +1013,11 @@ pub fn prewarm_thread(thread_id: &str) -> Result<bool, WsErr> {
                         launch_key,
                     },
                 );
+                true
+            } else {
+                false
+            };
+            if reparked {
                 crate::parked_lru::register(thread_id, "codex");
             }
             Ok(true)
@@ -1049,14 +1054,18 @@ pub fn compact_thread(thread_id: &str) -> Result<bool, WsErr> {
         )
         .map(|_| true);
     let alive = matches!(parked.child.try_wait(), Ok(None));
+    let mut reparked = false;
     if alive {
         if let Ok(mut parked_map) = PARKED.lock() {
             parked.rpc.approval_ctx = None;
             parked_map.insert(thread_id.to_string(), parked);
-            crate::parked_lru::register(thread_id, "codex");
+            reparked = true;
         }
     } else {
         drop_parked(parked);
+    }
+    if reparked {
+        crate::parked_lru::register(thread_id, "codex");
     }
     result
 }
@@ -1621,6 +1630,7 @@ fn run_turn(thread_id: &str, message_id: &str, text: &str, cwd: &str) -> Result<
     let parkable = matches!(result, Ok(ref reason) if reason == "completed")
         && !cancelled_flag
         && child.try_wait().ok().flatten().is_none();
+    let mut reparked = false;
     if parkable {
         if let (Some(provider_thread_id), Ok(mut parked_map)) =
             (active_provider_thread_id.clone(), PARKED.lock())
@@ -1635,13 +1645,15 @@ fn run_turn(thread_id: &str, message_id: &str, text: &str, cwd: &str) -> Result<
                     launch_key,
                 },
             );
-            crate::parked_lru::register(thread_id, "codex");
+            reparked = true;
         }
     } else {
         let _ = child.kill();
         let _ = child.wait();
     }
-
+    if reparked {
+        crate::parked_lru::register(thread_id, "codex");
+    }
     let conn = open_state_rw()?;
     conn.execute_batch("PRAGMA busy_timeout = 5000;")
         .map_err(|e| err(e.to_string()))?;
@@ -1812,6 +1824,33 @@ fn event_thread_id(v: &Value) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    fn wait_for_session_settled(thread_id: &str, timeout: std::time::Duration) -> bool {
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            let settled = crate::orchestration_engine::open_state_rw()
+                .ok()
+                .and_then(|conn| {
+                    conn.query_row(
+                        "SELECT COUNT(1) FROM projection_thread_sessions \
+                         WHERE thread_id = ?1 AND active_turn_id IS NULL \
+                           AND status NOT IN ('starting', 'running')",
+                        [thread_id],
+                        |row| row.get::<_, i64>(0),
+                    )
+                    .ok()
+                })
+                .unwrap_or(0)
+                > 0;
+            if settled {
+                return true;
+            }
+            if std::time::Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+    }
+
     /// End-to-end verification of codex multi-agent mirroring: a fake `codex`
     /// app-server speaks just enough JSON-RPC to emit subAgentActivity items;
     /// the runner must mirror the subagent into a native child thread named
@@ -2005,6 +2044,10 @@ exec python3 '{}' \"$@\"
                 "child content leaked into root transcript: {root_text:?}"
             );
         }
+        assert!(
+            wait_for_session_settled("codex-parent-1", std::time::Duration::from_secs(10)),
+            "root Codex turn did not settle before test cleanup"
+        );
         unsafe {
             std::env::remove_var("SYNARA_CODEX_CLI");
         }
@@ -2533,6 +2576,10 @@ exec python3 '{}' \"$@\"
             .unwrap();
         assert_eq!(continued.as_deref(), Some("codex-native-1"));
         drop(conn);
+        assert!(
+            wait_for_session_settled("resume-thread", std::time::Duration::from_secs(10)),
+            "visible resume turn did not settle before test cleanup"
+        );
 
         unsafe {
             std::env::remove_var("SYNARA_CODEX_CLI");
@@ -2829,6 +2876,10 @@ exec python3 '{}' \"$@\"
             "usage-limit recovery remained after continuation completion: {recovery_left:?}"
         );
         drop(conn);
+        assert!(
+            wait_for_session_settled("usage-thread", std::time::Duration::from_secs(10)),
+            "usage-limit continuation session did not settle before test cleanup"
+        );
 
         let log = std::fs::read_to_string(&log_path).unwrap_or_default();
         let lines = log.lines().collect::<Vec<_>>();

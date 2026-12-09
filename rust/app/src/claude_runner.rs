@@ -1120,11 +1120,15 @@ pub fn compact_thread(thread_id: &str) -> Result<bool, WsErr> {
     })();
     match result {
         Ok(value) => {
-            if let Ok(mut parked_map) = PARKED.lock() {
+            let reparked = if let Ok(mut parked_map) = PARKED.lock() {
                 parked_map.insert(thread_id.to_string(), parked);
-                crate::parked_lru::register(thread_id, "claude");
+                true
             } else {
                 drop_parked(parked);
+                false
+            };
+            if reparked {
+                crate::parked_lru::register(thread_id, "claude");
             }
             Ok(value)
         }
@@ -1200,7 +1204,7 @@ pub fn prewarm_thread(thread_id: &str) -> Result<bool, WsErr> {
     let mut reader = BufReader::new(stdout);
     match initialize_cli(&stdin, &mut reader) {
         Ok(()) => {
-            if let Ok(mut parked_map) = PARKED.lock() {
+            let reparked = if let Ok(mut parked_map) = PARKED.lock() {
                 parked_map.insert(
                     thread_id.to_string(),
                     ParkedClaude {
@@ -1211,6 +1215,11 @@ pub fn prewarm_thread(thread_id: &str) -> Result<bool, WsErr> {
                         launch_key,
                     },
                 );
+                true
+            } else {
+                false
+            };
+            if reparked {
                 crate::parked_lru::register(thread_id, "claude");
             }
             Ok(true)
@@ -1873,6 +1882,7 @@ fn run_turn(thread_id: &str, message_id: &str, text: &str, cwd: &str) -> Result<
 
     let cancelled_flag = cancelled.load(Ordering::SeqCst);
     let clean = matches!(result, Ok(ref reason) if reason == "completed") && !cancelled_flag;
+    let mut reparked = false;
     if clean {
         if child.try_wait().ok().flatten().is_none() {
             if let Ok(mut parked_map) = PARKED.lock() {
@@ -1886,7 +1896,7 @@ fn run_turn(thread_id: &str, message_id: &str, text: &str, cwd: &str) -> Result<
                         launch_key,
                     },
                 );
-                crate::parked_lru::register(thread_id, "claude");
+                reparked = true;
             }
         } else {
             let _ = child.kill();
@@ -1895,6 +1905,9 @@ fn run_turn(thread_id: &str, message_id: &str, text: &str, cwd: &str) -> Result<
     } else {
         let _ = child.kill();
         let _ = child.wait();
+    }
+    if reparked {
+        crate::parked_lru::register(thread_id, "claude");
     }
 
     let conn = open_state_rw()?;
