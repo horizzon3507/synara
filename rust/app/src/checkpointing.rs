@@ -1581,6 +1581,29 @@ fn restore_with_rescue_compensation(
     Ok(())
 }
 
+fn rollback_provider_conversation_after_revert(
+    thread_id: &str,
+    num_turns: i64,
+) -> Result<bool, WsErr> {
+    if num_turns < 1 {
+        return Ok(false);
+    }
+    let conn = open_state_rw()?;
+    let provider: Option<String> = conn
+        .query_row(
+            "SELECT provider_name FROM projection_thread_sessions WHERE thread_id = ?1",
+            params![thread_id],
+            |row| row.get::<_, Option<String>>(0),
+        )
+        .ok()
+        .flatten();
+    drop(conn);
+    if provider.as_deref() != Some("codex") {
+        return Ok(false);
+    }
+    crate::codex_runner::rollback_thread(thread_id, num_turns)
+}
+
 fn revert_inner(thread_id: &str, turn_count: i64, root: &Path) -> Result<(), WsErr> {
     let reference = ref_for_turn(thread_id, turn_count);
     if ref_commit(root, &reference).is_none() {
@@ -1611,10 +1634,45 @@ fn revert_inner(thread_id: &str, turn_count: i64, root: &Path) -> Result<(), WsE
     }
 
     restore_with_rescue_compensation(root, &reference, &rescue)?;
-    // The rescue ref stays in place after a successful filesystem restore
-    // until provider conversation rollback commits. Refs are hidden and cheap,
-    // and keeping this copy is safer than deleting the only way back while the
-    // Rust port still lacks rollback coverage for every provider.
+
+    let current_turn_count = open_state_rw()
+        .map(|conn| latest_turn_count(&conn, thread_id))
+        .unwrap_or(turn_count);
+    let rolled_back_turns = (current_turn_count - turn_count).max(0);
+    let provider: Option<String> = open_state_rw()
+        .ok()
+        .and_then(|conn| {
+            conn.query_row(
+                "SELECT provider_name FROM projection_thread_sessions WHERE thread_id = ?1",
+                params![thread_id],
+                |row| row.get::<_, Option<String>>(0),
+            )
+            .ok()
+            .flatten()
+        });
+    let rollback_result = rollback_provider_conversation_after_revert(thread_id, rolled_back_turns);
+    if let Err(rollback_error) = rollback_result {
+        return match restore_scoped_worktree(root, &rescue) {
+            Ok(()) => {
+                delete_checkpoint_ref(root, &rescue);
+                Err(err(format!(
+                    "Conversation rollback failed and the workspace was put back: {}",
+                    rollback_error.0
+                )))
+            }
+            Err(compensation_error) => Err(err(format!(
+                "Conversation rollback failed and the workspace could not be put back ({}). The pre-revert snapshot is kept at {}. Provider error: {}",
+                compensation_error.0, rescue, rollback_error.0
+            ))),
+        };
+    }
+
+    // Once a native Codex rollback has committed (or no rollback was needed),
+    // the rescue has no upstream lifecycle reason to remain. Providers without
+    // rollback coverage in the Rust port keep the hidden rescue as a safety copy.
+    if rolled_back_turns == 0 || provider.as_deref() == Some("codex") {
+        delete_checkpoint_ref(root, &rescue);
+    }
     Ok(())
 }
 

@@ -1070,6 +1070,185 @@ pub fn compact_thread(thread_id: &str) -> Result<bool, WsErr> {
     result
 }
 
+fn unsupported_codex_method(error: &WsErr, method: &str) -> bool {
+    let message = error.0.to_lowercase();
+    let method = method.to_lowercase();
+    message.contains("-32601")
+        || (message.contains(&method)
+            && (message.contains("unknown method")
+                || message.contains("method not found")
+                || message.contains("unsupported")))
+}
+
+/// The oldest of the newest `num_turns` turns: reverting before it drops all
+/// of them. Mirrors upstream Codex 0.156+ pagination, with the legacy
+/// count-based rollback reserved for older app-servers.
+fn find_revert_boundary_turn_id(
+    rpc: &mut Rpc,
+    provider_thread_id: &str,
+    num_turns: i64,
+) -> Result<Option<String>, WsErr> {
+    let mut remaining = num_turns;
+    let mut before_turn_id: Option<String> = None;
+    let mut cursor: Option<String> = None;
+    let mut seen_cursors = std::collections::HashSet::new();
+    while remaining > 0 {
+        let limit = remaining.min(100);
+        let mut params = json!({
+            "threadId": provider_thread_id,
+            "itemsView": "notLoaded",
+            "sortDirection": "desc",
+            "limit": limit,
+        });
+        if let Some(cursor) = cursor.as_deref() {
+            params["cursor"] = json!(cursor);
+        }
+        let response = rpc.call("thread/turns/list", params)?;
+        let data = response
+            .get("data")
+            .and_then(Value::as_array)
+            .ok_or_else(|| err("Codex returned an invalid history page."))?;
+        for turn in data {
+            let turn_id = turn
+                .get("id")
+                .and_then(Value::as_str)
+                .ok_or_else(|| err("Codex returned a history turn without an id."))?;
+            before_turn_id = Some(turn_id.to_string());
+            remaining -= 1;
+            if remaining == 0 {
+                break;
+            }
+        }
+        let next_cursor = response
+            .get("nextCursor")
+            .and_then(Value::as_str)
+            .filter(|cursor| !cursor.is_empty())
+            .map(str::to_string);
+        if next_cursor.is_none() || data.is_empty() {
+            break;
+        }
+        let next_cursor = next_cursor.unwrap();
+        if !seen_cursors.insert(next_cursor.clone()) {
+            return Err(err("Codex repeated a conversation history cursor."));
+        }
+        cursor = Some(next_cursor);
+    }
+    Ok(before_turn_id)
+}
+
+fn rollback_codex_provider_thread(
+    rpc: &mut Rpc,
+    provider_thread_id: &str,
+    num_turns: i64,
+) -> Result<(), WsErr> {
+    let legacy_rollback = |rpc: &mut Rpc| {
+        rpc.call(
+            "thread/rollback",
+            json!({"threadId": provider_thread_id, "numTurns": num_turns}),
+        )
+        .map(|_| ())
+    };
+    let before_turn_id = match find_revert_boundary_turn_id(rpc, provider_thread_id, num_turns) {
+        Ok(boundary) => boundary,
+        Err(error) if unsupported_codex_method(&error, "thread/turns/list") => {
+            return legacy_rollback(rpc);
+        }
+        Err(error) => return Err(error),
+    };
+    let Some(before_turn_id) = before_turn_id else {
+        return rpc
+            .call(
+                "thread/read",
+                json!({"threadId": provider_thread_id, "includeTurns": false}),
+            )
+            .map(|_| ());
+    };
+    match rpc.call(
+        "thread/revert",
+        json!({"threadId": provider_thread_id, "beforeTurnId": before_turn_id}),
+    ) {
+        Ok(_) => Ok(()),
+        Err(error) if unsupported_codex_method(&error, "thread/revert") => legacy_rollback(rpc),
+        Err(error) => Err(error),
+    }
+}
+
+fn take_parked_for_control(thread_id: &str) -> Option<ParkedCodex> {
+    let mut parked = PARKED.lock().ok()?.remove(thread_id)?;
+    crate::parked_lru::unregister(thread_id);
+    match parked.child.try_wait() {
+        Ok(None) => Some(parked),
+        _ => {
+            drop_parked(parked);
+            None
+        }
+    }
+}
+
+/// Rewind the provider-native Codex conversation after a checkpoint revert.
+/// If the warm process is absent (for example after an app restart), prewarm
+/// resumes the persisted native thread first, so rollback still happens in the
+/// same provider conversation instead of silently discarding only local rows.
+pub fn rollback_thread(thread_id: &str, num_turns: i64) -> Result<bool, WsErr> {
+    if num_turns < 1 {
+        return Ok(false);
+    }
+    if has_running_turn(thread_id) {
+        return Err(err("cannot roll back while a turn is running"));
+    }
+    let conn = open_state_rw()?;
+    let stored_thread: Option<String> = conn
+        .query_row(
+            "SELECT COALESCE(provider_thread_id, provider_session_id) \
+             FROM projection_thread_sessions WHERE thread_id = ?1 AND provider_name = 'codex'",
+            params![thread_id],
+            |r| r.get::<_, Option<String>>(0),
+        )
+        .ok()
+        .flatten()
+        .or_else(|| crate::provider_resume::imported_session_id(&conn, thread_id, "codex"));
+    let Some(stored_thread) = stored_thread else {
+        return Ok(false);
+    };
+    drop(conn);
+
+    let mut parked = match take_parked_for_control(thread_id) {
+        Some(parked) if parked.provider_thread_id == stored_thread => Some(parked),
+        Some(parked) => {
+            drop_parked(parked);
+            None
+        }
+        None => None,
+    };
+    if parked.is_none() {
+        prewarm_thread(thread_id)?;
+        parked = take_parked_for_control(thread_id);
+    }
+    let mut parked = parked.ok_or_else(|| err("Codex provider session is unavailable"))?;
+    if parked.provider_thread_id != stored_thread {
+        drop_parked(parked);
+        return Err(err("Codex provider session resumed the wrong native thread"));
+    }
+
+    parked.rpc.approval_ctx = None;
+    let provider_thread_id = parked.provider_thread_id.clone();
+    let result = rollback_codex_provider_thread(&mut parked.rpc, &provider_thread_id, num_turns);
+    let alive = matches!(parked.child.try_wait(), Ok(None));
+    if result.is_ok() && alive {
+        let mut reparked = false;
+        if let Ok(mut parked_map) = PARKED.lock() {
+            parked_map.insert(thread_id.to_string(), parked);
+            reparked = true;
+        }
+        if reparked {
+            crate::parked_lru::register(thread_id, "codex");
+        }
+    } else {
+        drop_parked(parked);
+    }
+    result.map(|_| true)
+}
+
 fn codex_collaboration_instructions(plan: bool) -> String {
     if plan {
         format!(
@@ -2891,6 +3070,155 @@ exec python3 '{}' \"$@\"
             lines[1]
         );
 
+        unsafe {
+            std::env::remove_var("SYNARA_CODEX_CLI");
+        }
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn rollback_thread_resumes_and_reverts_native_codex_history() {
+        if std::process::Command::new("python3")
+            .arg("--version")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_err()
+        {
+            eprintln!("skipping: python3 unavailable");
+            return;
+        }
+        let _env_guard = crate::subagent_threads::INTEGRATION_ENV_LOCK
+            .lock()
+            .unwrap();
+        let unique = format!(
+            "synara-codex-rollback-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_millis()
+        );
+        let home = std::env::temp_dir().join(&unique);
+        std::fs::create_dir_all(home.join("userdata")).unwrap();
+        let log_path = home.join("rollback-log");
+        let fake = home.join("fake-codex.py");
+        std::fs::write(
+            &fake,
+            format!(
+                r#"#!/usr/bin/env python3
+import json, sys
+
+LOG = {log:?}
+
+def emit(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    try:
+        msg = json.loads(line)
+    except json.JSONDecodeError:
+        continue
+    method = msg.get("method")
+    rid = msg.get("id")
+    if method == "initialize" and rid is not None:
+        emit({{"jsonrpc": "2.0", "id": rid, "result": {{"userAgent": "fake"}}}})
+    elif method in ("thread/start", "thread/resume") and rid is not None:
+        with open(LOG, "a") as log:
+            log.write(method + " " + json.dumps(msg.get("params", {{}}), sort_keys=True) + "\n")
+        emit({{"jsonrpc": "2.0", "id": rid, "result": {{"thread": {{"id": "codex-native-1"}}}}}})
+    elif method == "thread/turns/list" and rid is not None:
+        with open(LOG, "a") as log:
+            log.write(method + " " + json.dumps(msg.get("params", {{}}), sort_keys=True) + "\n")
+        emit({{"jsonrpc": "2.0", "id": rid, "result": {{"data": [{{"id": "turn-3"}}, {{"id": "turn-2"}}]}}}})
+    elif method == "thread/revert" and rid is not None:
+        with open(LOG, "a") as log:
+            log.write(method + " " + json.dumps(msg.get("params", {{}}), sort_keys=True) + "\n")
+        emit({{"jsonrpc": "2.0", "id": rid, "result": {{"thread": {{"id": "codex-native-1", "turns": []}}}}}})
+    elif rid is not None:
+        emit({{"jsonrpc": "2.0", "id": rid, "result": {{}}}})
+"#,
+                log = log_path.display().to_string(),
+            ),
+        )
+        .unwrap();
+        let wrapper = home.join("codex");
+        std::fs::write(
+            &wrapper,
+            format!(
+                "#!/bin/sh
+exec python3 '{}' \"$@\"
+",
+                fake.display()
+            ),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        unsafe {
+            std::env::set_var("SYNARA_HOME", &home);
+            std::env::set_var("SYNARA_CODEX_CLI", &wrapper);
+        }
+
+        let workspace = home.join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let conn = crate::orchestration_engine::open_state_rw().unwrap();
+        crate::migrations::run_pending(&conn).unwrap();
+        conn.execute(
+            "INSERT INTO projection_projects \
+             (project_id, kind, title, workspace_root, scripts_json, created_at, updated_at) \
+             VALUES ('proj-rollback', 'project', 'Rollback Project', ?1, '[]', \
+              '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')",
+            [workspace.display().to_string()],
+        )
+        .unwrap();
+        drop(conn);
+        let mut create = serde_json::Map::new();
+        create.insert("type".into(), serde_json::json!("thread.create"));
+        create.insert(
+            "commandId".into(),
+            serde_json::json!(crate::orchestration_engine::uuid_v4()),
+        );
+        create.insert("threadId".into(), serde_json::json!("rollback-thread"));
+        create.insert("projectId".into(), serde_json::json!("proj-rollback"));
+        create.insert("title".into(), serde_json::json!("Rollback thread"));
+        create.insert(
+            "createdAt".into(),
+            serde_json::json!("2026-01-01T00:00:01.000Z"),
+        );
+        crate::orchestration_engine::thread_create(&create).unwrap();
+        let conn = crate::orchestration_engine::open_state_rw().unwrap();
+        conn.execute(
+            "INSERT OR REPLACE INTO projection_thread_sessions \
+             (thread_id, status, provider_name, provider_session_id, provider_thread_id, \
+              active_turn_id, last_error, updated_at, runtime_mode, provider_instance_id) \
+             VALUES ('rollback-thread', 'ready', 'codex', 'codex-native-1', 'codex-native-1', \
+              NULL, NULL, '2026-01-01T00:00:04.000Z', 'full-access', 'codex')",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+
+        assert!(super::rollback_thread("rollback-thread", 2).unwrap());
+        let log = std::fs::read_to_string(&log_path).unwrap();
+        assert!(log.contains("thread/resume"), "missing native resume: {log}");
+        assert!(
+            log.contains("thread/turns/list"),
+            "missing paginated history lookup: {log}"
+        );
+        assert!(
+            log.contains("thread/revert") && log.contains("\"beforeTurnId\": \"turn-2\""),
+            "missing revert before oldest rolled-back turn: {log}"
+        );
+
+        super::drop_thread_resources("rollback-thread");
         unsafe {
             std::env::remove_var("SYNARA_CODEX_CLI");
         }
