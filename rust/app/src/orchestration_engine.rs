@@ -3754,6 +3754,10 @@ fn thread_turn_resume(command: &Map<String, Value>) -> Result<Value, WsErr> {
         params![thread_id, provider, created_at, runtime_mode],
     )
     .map_err(|e| err(e.to_string()))?;
+    // Hidden continuations go through the same pre-turn baseline boundary as
+    // user turns. The provider-owned turn id is only known after dispatch;
+    // runner adoption aliases this message-start ref without resnapshotting.
+    capture_pre_turn_checkpoint(&conn, &thread_id, &message_id, &cwd);
     if crate::codex_runner::supports_provider(&provider) {
         crate::codex_runner::start_turn(thread_id.clone(), message_id, continuation, cwd);
     } else if crate::claude_runner::supports_provider(&provider) {
