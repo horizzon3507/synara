@@ -7428,6 +7428,7 @@ fn checkpoint_revert(command: &Map<String, Value>) -> Result<Value, WsErr> {
         json!({"threadId": thread_id, "turnCount": turn_count, "scope": scope, "createdAt": created_at}),
     );
     requested.causation_event_id = Some(started.event_id.clone());
+    let revert_event_id = requested.event_id.clone();
     let events = vec![started, requested];
     let seq = commit_events(&conn, &events, &command_id)?;
     // Projection: append the started activity with the thread's next sequence.
@@ -7461,6 +7462,7 @@ fn checkpoint_revert(command: &Map<String, Value>) -> Result<Value, WsErr> {
             thread_id.clone(),
             turn_count,
             std::path::PathBuf::from(root),
+            &revert_event_id,
         );
     }
     Ok(json!({ "sequence": seq }))

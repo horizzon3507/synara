@@ -1435,7 +1435,13 @@ fn capture_tree_at_head(cwd: &Path, reference: &str) -> Result<Option<String>, W
 /// report completion through the internal command channel so the projection
 /// lifecycle matches upstream (`checkpoint.revert.succeeded` /
 /// `.failed` activities). Runs off the caller thread.
-pub(crate) fn spawn_revert(thread_id: String, turn_count: i64, root: PathBuf) {
+pub(crate) fn spawn_revert(
+    thread_id: String,
+    turn_count: i64,
+    root: PathBuf,
+    revert_event_id: &str,
+) {
+    let revert_event_id = revert_event_id.to_string();
     std::thread::spawn(move || {
         let outcome = revert_inner(&thread_id, turn_count, &root);
         let now = crate::todo::iso_now_ms();
@@ -1443,7 +1449,9 @@ pub(crate) fn spawn_revert(thread_id: String, turn_count: i64, root: PathBuf) {
         command.insert("type".into(), json!("thread.revert.complete"));
         command.insert(
             "commandId".into(),
-            json!(format!("revert-complete:{thread_id}:{turn_count}")),
+            json!(format!(
+            "server:checkpoint-revert-complete:{revert_event_id}"
+        )),
         );
         command.insert("threadId".into(), json!(thread_id));
         command.insert("createdAt".into(), json!(now));
