@@ -1355,6 +1355,7 @@ fn run_turn(thread_id: &str, message_id: &str, text: &str, cwd: &str) -> Result<
             .unwrap_or_default();
         crate::claude_monitor::iso_from_ms(now.as_millis() as i64)
     };
+    let mut native_resume_failed = false;
     let (mut child, stdin, mut reader, mut session_id) = if let Some(parked) = parked {
         (
             parked.child,
@@ -1363,23 +1364,56 @@ fn run_turn(thread_id: &str, message_id: &str, text: &str, cwd: &str) -> Result<
             parked.session_id.or_else(|| stored_session.clone()),
         )
     } else {
-        let (child, stdin_raw, stdout) = spawn_claude(
-            &cwd,
-            &turn_runtime_mode,
-            selected_model.as_deref(),
-            selected_effort.as_deref(),
-            Some(&selected_settings),
-            stored_session.as_deref(),
-            Some(thread_id),
-            model_selection.get("instanceId").and_then(Value::as_str),
-        )?;
-        let stdin = Arc::new(Mutex::new(stdin_raw));
-        let mut reader = BufReader::new(stdout);
-        initialize_cli(&stdin, &mut reader)?;
-        (child, stdin, reader, stored_session.clone())
+        // Upstream resume fallback: when the persisted native transcript can
+        // no longer be resumed, the session starts fresh and the prior Synara
+        // transcript replays into the first prompt instead of failing the turn.
+        let attempt = |resume: Option<&str>| -> Result<(std::process::Child, Arc<Mutex<std::process::ChildStdin>>, BufReader<std::process::ChildStdout>), WsErr> {
+            let (child, stdin_raw, stdout) = spawn_claude(
+                &cwd,
+                &turn_runtime_mode,
+                selected_model.as_deref(),
+                selected_effort.as_deref(),
+                Some(&selected_settings),
+                resume,
+                Some(thread_id),
+                model_selection.get("instanceId").and_then(Value::as_str),
+            )?;
+            let stdin = Arc::new(Mutex::new(stdin_raw));
+            let mut reader = BufReader::new(stdout);
+            initialize_cli(&stdin, &mut reader)?;
+            Ok((child, stdin, reader))
+        };
+        match attempt(stored_session.as_deref()) {
+            Ok((child, stdin, reader)) => (child, stdin, reader, stored_session.clone()),
+            Err(first_error) => {
+                if stored_session.is_none() {
+                    return Err(first_error);
+                }
+                match attempt(None) {
+                    Ok((child, stdin, reader)) => {
+                        native_resume_failed = true;
+                        (child, stdin, reader, None)
+                    }
+                    Err(_) => return Err(first_error),
+                }
+            }
+        }
     };
 
-    let prompt_text = if fresh && stored_session.is_none() {
+    let fresh_native_session = stored_session.is_none() || native_resume_failed;
+    let prompt_text = if native_resume_failed {
+        let bootstrapped = crate::transcript_bootstrap::with_prior_transcript_bootstrap(
+            &conn,
+            thread_id,
+            Some(message_id),
+            text,
+        );
+        format!(
+            "{}{}",
+            crate::harness_policy::first_prompt_prefix(),
+            bootstrapped
+        )
+    } else if fresh && fresh_native_session {
         format!("{}{}", crate::harness_policy::first_prompt_prefix(), text)
     } else {
         text.to_string()
@@ -2242,6 +2276,183 @@ for line in sys.stdin:
         assert!(
             child_text.contains("Checking token storage"),
             "missing second progress: {child_text:?}"
+        );
+        unsafe {
+            std::env::remove_var("SYNARA_CLAUDE_CLI");
+        }
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// Upstream resume fallback end to end: the fake CLI refuses `--resume`
+    /// (native transcript gone); the runner must retry fresh, replay the
+    /// prior transcript as `<thread_context>` and still complete the turn.
+    #[test]
+    fn failed_native_resume_restarts_fresh_with_transcript_bootstrap() {
+        if std::process::Command::new("python3")
+            .arg("--version")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_err()
+        {
+            eprintln!("skipping: python3 unavailable");
+            return;
+        }
+        let _env_guard = crate::subagent_threads::INTEGRATION_ENV_LOCK
+            .lock()
+            .unwrap();
+        let unique = format!(
+            "synara-claude-resume-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_millis()
+        );
+        let home = std::env::temp_dir().join(&unique);
+        std::fs::create_dir_all(home.join("userdata")).unwrap();
+        let log_path = home.join("claude-log.txt");
+        let fake = home.join("fake-claude.py");
+        std::fs::write(
+            &fake,
+            format!(
+                r#"#!/usr/bin/env python3
+import json, sys
+
+with open({log:?}, "a") as log:
+    log.write("argv=" + json.dumps(sys.argv[1:]) + "\n")
+
+if "--resume" in sys.argv:
+    sys.stderr.write("Error: No conversation found with session ID\n")
+    sys.exit(1)
+
+def emit(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    try:
+        msg = json.loads(line)
+    except json.JSONDecodeError:
+        continue
+    if msg.get("type") == "control_request":
+        emit({{"type": "control_response", "response": {{
+            "request_id": msg.get("request_id"), "subtype": "success",
+            "response": {{"commands": [], "models": []}}}}}})
+        continue
+    if msg.get("type") == "user":
+        text = json.dumps(msg)
+        with open({log:?}, "a") as log:
+            log.write("user=" + text + "\n")
+        emit({{"type": "system", "subtype": "init", "session_id": "claude-fresh-1"}})
+        emit({{"type": "assistant", "message": {{"content": [
+            {{"type": "text", "text": "done"}}]}}}})
+        emit({{"type": "result", "subtype": "success", "session_id": "claude-fresh-1"}})
+"#,
+                log = log_path.display().to_string()
+            ),
+        )
+        .unwrap();
+        let wrapper = home.join("claude");
+        std::fs::write(
+            &wrapper,
+            format!("#!/bin/sh\nexec python3 '{}' \"$@\"\n", fake.display()),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        unsafe {
+            std::env::set_var("SYNARA_HOME", &home);
+            std::env::set_var("SYNARA_CLAUDE_CLI", &wrapper);
+        }
+
+        let conn = crate::orchestration_engine::open_state_rw().unwrap();
+        crate::migrations::run_pending(&conn).unwrap();
+        conn.execute(
+            "INSERT INTO projection_projects              (project_id, kind, title, workspace_root, scripts_json, created_at, updated_at)              VALUES ('proj-r', 'project', 'Resume Project', '/tmp', '[]', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+
+        let mut cmd = serde_json::Map::new();
+        cmd.insert("type".into(), serde_json::json!("thread.create"));
+        cmd.insert(
+            "commandId".into(),
+            serde_json::json!(crate::orchestration_engine::uuid_v4()),
+        );
+        cmd.insert("threadId".into(), serde_json::json!("claude-resume-t"));
+        cmd.insert("projectId".into(), serde_json::json!("proj-r"));
+        cmd.insert("title".into(), serde_json::json!("Claude resume"));
+        cmd.insert(
+            "createdAt".into(),
+            serde_json::json!("2026-01-01T00:00:01.000Z"),
+        );
+        crate::orchestration_engine::thread_create(&cmd).unwrap();
+
+        let conn = crate::orchestration_engine::open_state_rw().unwrap();
+        conn.execute(
+            "INSERT INTO projection_thread_sessions              (thread_id, status, provider_name, provider_session_id, provider_thread_id, updated_at)              VALUES ('claude-resume-t', 'ready', 'claudeAgent', NULL, 'claude-dead-session', '2026-01-01T00:00:02.000Z')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO projection_thread_messages              (message_id, thread_id, role, text, created_at, updated_at, is_streaming, source)              VALUES ('prior-u', 'claude-resume-t', 'user', 'earlier investigation',                      '2026-01-01T00:00:03.000Z', '2026-01-01T00:00:03.000Z', 0, 'native')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO projection_thread_messages              (message_id, thread_id, role, text, created_at, updated_at, is_streaming, source)              VALUES ('prior-a', 'claude-resume-t', 'assistant', 'earlier findings',                      '2026-01-01T00:00:04.000Z', '2026-01-01T00:00:04.000Z', 0, 'native')",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+
+        super::start_turn(
+            "claude-resume-t".to_string(),
+            crate::orchestration_engine::uuid_v4(),
+            "continue the work".to_string(),
+            "/tmp".to_string(),
+        );
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        let mut log = String::new();
+        while std::time::Instant::now() < deadline {
+            if let Ok(contents) = std::fs::read_to_string(&log_path) {
+                if contents.contains("user=") {
+                    log = contents;
+                    break;
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        }
+        let user_line = log
+            .split("user=")
+            .nth(1)
+            .unwrap_or_else(|| panic!("fake claude never got a user message: {log:?}"));
+        assert!(
+            user_line.contains("<thread_context>"),
+            "missing transcript bootstrap: {}",
+            &user_line[..user_line.len().min(400)]
+        );
+        assert!(user_line.contains("earlier investigation"));
+        assert!(user_line.contains("<latest_user_message>"));
+        assert!(user_line.contains("continue the work"));
+        let spawns: Vec<&str> = log.lines().filter(|l| l.starts_with("argv=")).collect();
+        assert!(
+            spawns.len() >= 2,
+            "expected a failed resume spawn plus a fresh retry: {spawns:?}"
+        );
+        assert!(spawns[0].contains("--resume"), "first spawn must attempt resume");
+        assert!(
+            !spawns.last().unwrap().contains("--resume"),
+            "final spawn must be fresh: {spawns:?}"
         );
         unsafe {
             std::env::remove_var("SYNARA_CLAUDE_CLI");
