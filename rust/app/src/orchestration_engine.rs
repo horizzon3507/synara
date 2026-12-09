@@ -10940,6 +10940,169 @@ fn prepare_quit_resume(payload: &Value) -> Result<Value, WsErr> {
 // resume record; here we settle them as interrupted so threads do not stay
 // stuck in a running state forever, then `resume_orphaned_turns` starts the
 // eligible automation continuation turns.
+fn pending_request_instance_key(request_id: &str, lifecycle_generation: Option<&str>) -> String {
+    format!("{}\0{}", request_id, lifecycle_generation.unwrap_or("legacy"))
+}
+
+fn delete_open_request(
+    open_requests: &mut std::collections::HashMap<String, String>,
+    request_id: &str,
+    lifecycle_generation: Option<&str>,
+) {
+    if let Some(generation) = lifecycle_generation {
+        open_requests.remove(&pending_request_instance_key(request_id, Some(generation)));
+        return;
+    }
+    open_requests.retain(|_, open_request_id| open_request_id != request_id);
+}
+
+fn replace_open_request(
+    open_requests: &mut std::collections::HashMap<String, String>,
+    request_id: &str,
+    lifecycle_generation: Option<&str>,
+) {
+    delete_open_request(open_requests, request_id, None);
+    open_requests.insert(
+        pending_request_instance_key(request_id, lifecycle_generation),
+        request_id.to_string(),
+    );
+}
+
+fn lifecycle_generation_from_payload(payload: &Value) -> Option<&str> {
+    payload
+        .get("lifecycleGeneration")
+        .and_then(Value::as_str)
+        .filter(|generation| !generation.is_empty())
+}
+
+fn approval_request_kind_from_request_type(request_type: Option<&str>) -> Option<&'static str> {
+    match request_type? {
+        "command_execution_approval" | "exec_command_approval" => Some("command"),
+        "file_read_approval" => Some("file-read"),
+        "file_change_approval" | "apply_patch_approval" => Some("file-change"),
+        "permissions_approval" => Some("permissions"),
+        "tool_approval" | "dynamic_tool_call" => Some("tool"),
+        _ => None,
+    }
+}
+
+fn has_structured_user_input_questions(payload: &Value) -> bool {
+    payload
+        .get("questions")
+        .and_then(Value::as_array)
+        .is_some_and(|questions| {
+            questions.iter().any(|question| {
+                question.get("id").and_then(Value::as_str).is_some()
+                    && question.get("header").and_then(Value::as_str).is_some()
+                    && question.get("question").and_then(Value::as_str).is_some()
+                    && question
+                        .get("options")
+                        .and_then(Value::as_array)
+                        .is_some_and(|options| {
+                            options.iter().any(|option| {
+                                option.get("label").and_then(Value::as_str).is_some()
+                                    && option
+                                        .get("description")
+                                        .and_then(Value::as_str)
+                                        .is_some()
+                            })
+                        })
+            })
+        })
+}
+
+fn is_stale_pending_request_failure_detail(detail: Option<&str>) -> bool {
+    let Some(detail) = detail else { return false };
+    let normalized = detail.to_lowercase().replace('-', " ");
+    normalized.contains("stale pending approval request")
+        || normalized.contains("unknown pending approval request")
+        || normalized.contains("unknown pending permission request")
+        || normalized.contains("stale pending user input request")
+        || normalized.contains("unknown pending user input request")
+}
+
+fn timeline_pending_request_ids(
+    conn: &Connection,
+    thread_id: &str,
+) -> (Vec<String>, Vec<String>) {
+    let rows: Vec<(String, String)> = conn
+        .prepare(
+            "SELECT kind, payload_json FROM projection_thread_activities              WHERE thread_id = ?1              ORDER BY COALESCE(sequence, 9223372036854775807), created_at, activity_id",
+        )
+        .and_then(|mut stmt| {
+            Ok(stmt
+                .query_map(params![thread_id], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })?
+                .filter_map(|row| row.ok())
+                .collect::<Vec<_>>())
+        })
+        .unwrap_or_default();
+    let mut open_approvals: std::collections::HashMap<String, String> =
+        std::collections::HashMap::new();
+    let mut open_user_inputs: std::collections::HashMap<String, String> =
+        std::collections::HashMap::new();
+    for (kind, payload_json) in rows {
+        let Ok(payload) = serde_json::from_str::<Value>(&payload_json) else {
+            continue;
+        };
+        let Some(request_id) = payload.get("requestId").and_then(Value::as_str) else {
+            continue;
+        };
+        let detail = payload.get("detail").and_then(Value::as_str);
+        let generation = lifecycle_generation_from_payload(&payload);
+        match kind.as_str() {
+            "approval.requested" => {
+                let request_kind = payload
+                    .get("requestKind")
+                    .and_then(Value::as_str)
+                    .filter(|kind| {
+                        matches!(
+                            *kind,
+                            "command" | "file-read" | "file-change" | "permissions" | "tool"
+                        )
+                    })
+                    .map(str::to_string)
+                    .or_else(|| {
+                        approval_request_kind_from_request_type(
+                            payload.get("requestType").and_then(Value::as_str),
+                        )
+                        .map(str::to_string)
+                    });
+                if request_kind.is_some() {
+                    replace_open_request(&mut open_approvals, request_id, generation);
+                }
+            }
+            "approval.resolved" => {
+                delete_open_request(&mut open_approvals, request_id, generation);
+            }
+            "provider.approval.respond.failed" => {
+                if is_stale_pending_request_failure_detail(detail) {
+                    delete_open_request(&mut open_approvals, request_id, generation);
+                }
+            }
+            "user-input.requested" => {
+                if has_structured_user_input_questions(&payload) {
+                    replace_open_request(&mut open_user_inputs, request_id, generation);
+                }
+            }
+            "user-input.resolved" => {
+                delete_open_request(&mut open_user_inputs, request_id, generation);
+            }
+            "provider.user-input.respond.failed" => {
+                if is_stale_pending_request_failure_detail(detail) {
+                    delete_open_request(&mut open_user_inputs, request_id, generation);
+                }
+            }
+            _ => {}
+        }
+    }
+    (
+        open_approvals.into_values().collect(),
+        open_user_inputs.into_values().collect(),
+    )
+}
+
 fn stale_pending_interaction_activity_command(
     thread_id: &str,
     now: &str,
@@ -11062,7 +11225,33 @@ pub fn recover_orphaned_turns() -> (Vec<String>, Vec<String>) {
     let mut pending_decision_threads: std::collections::HashSet<String> =
         std::collections::HashSet::new();
     let mut stale_interactions: Vec<(String, String, String, Option<String>)> = Vec::new();
+    let mut planned_requests: std::collections::HashSet<(String, String)> =
+        std::collections::HashSet::new();
     for thread_id in &affected_threads {
+        let (timeline_approvals, timeline_user_inputs) =
+            timeline_pending_request_ids(&conn, thread_id);
+        for request_id in &timeline_approvals {
+            if planned_requests.insert(("approval".to_string(), request_id.clone())) {
+                stale_interactions.push((
+                    thread_id.clone(),
+                    "approval".to_string(),
+                    request_id.clone(),
+                    None,
+                ));
+            }
+        }
+        for request_id in &timeline_user_inputs {
+            if planned_requests.insert(("userInput".to_string(), request_id.clone())) {
+                stale_interactions.push((
+                    thread_id.clone(),
+                    "userInput".to_string(),
+                    request_id.clone(),
+                    None,
+                ));
+            }
+        }
+        let timeline_pending =
+            !timeline_approvals.is_empty() || !timeline_user_inputs.is_empty();
         let pending_counts: (i64, i64) = conn
             .query_row(
                 "SELECT pending_approval_count, pending_user_input_count \
@@ -11093,12 +11282,18 @@ pub fn recover_orphaned_turns() -> (Vec<String>, Vec<String>) {
                     ))
                 }) {
                     for row in rows.flatten() {
-                        stale_interactions.push((thread_id.clone(), row.0, row.1, row.2));
+                        if planned_requests.insert((row.0.clone(), row.1.clone())) {
+                            stale_interactions.push((thread_id.clone(), row.0, row.1, row.2));
+                        }
                     }
                 }
             }
         }
-        if pending_counts.0 > 0 || pending_counts.1 > 0 || unsettled_interactions > 0 {
+        if pending_counts.0 > 0
+            || pending_counts.1 > 0
+            || unsettled_interactions > 0
+            || timeline_pending
+        {
             pending_decision_threads.insert(thread_id.clone());
         }
         let _ = crate::acp_runner::append_event(
@@ -12352,7 +12547,8 @@ mod resume_recovery_tests {
         CrashResumeMessage, ResumeLatestTurn, continued_provider_session_for_start,
         crash_resume_candidate_allowed, crash_resume_turn_id, resume_precondition_violation_parts,
         finish_usage_limit_recovery, mark_usage_limit_recovery_started,
-        stale_pending_interaction_activity_command, upsert_session_projection,
+        stale_pending_interaction_activity_command, timeline_pending_request_ids,
+        upsert_session_projection,
     };
     use serde_json::Value;
 
@@ -12640,6 +12836,68 @@ mod resume_recovery_tests {
             crash_resume_turn_id(&conn, "t").unwrap().as_deref(),
             Some("turn-live")
         );
+    }
+
+    #[test]
+    fn timeline_pending_requests_follow_upstream_lifecycle_rules() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE projection_thread_activities (
+              activity_id TEXT,
+              thread_id TEXT,
+              kind TEXT,
+              payload_json TEXT,
+              created_at TEXT,
+              sequence INTEGER
+            );",
+        )
+        .unwrap();
+        let add = |id: &str, kind: &str, payload: Value, sequence: i64| {
+            conn.execute(
+                "INSERT INTO projection_thread_activities                  (activity_id, thread_id, kind, payload_json, created_at, sequence)                  VALUES (?1, 't', ?2, ?3, '2026-01-01T00:00:00.000Z', ?4)",
+                rusqlite::params![id, kind, payload.to_string(), sequence],
+            )
+            .unwrap();
+        };
+        add(
+            "approval-open",
+            "approval.requested",
+            serde_json::json!({"requestId":"approval-1","requestKind":"command"}),
+            1,
+        );
+        add(
+            "input-open",
+            "user-input.requested",
+            serde_json::json!({
+                "requestId":"input-1",
+                "questions":[{"id":"q","header":"h","question":"?","options":[{"label":"Yes","description":"yes"}]}]
+            }),
+            2,
+        );
+        add(
+            "approval-closed",
+            "approval.resolved",
+            serde_json::json!({"requestId":"approval-1"}),
+            3,
+        );
+        add(
+            "input-stale",
+            "provider.user-input.respond.failed",
+            serde_json::json!({
+                "requestId":"input-1",
+                "detail":"Stale pending user-input request: input-1. Provider callback state does not survive app restarts or recovered sessions. Restart the turn to continue."
+            }),
+            4,
+        );
+        add(
+            "approval-open-late",
+            "approval.requested",
+            serde_json::json!({"requestId":"approval-2","requestType":"exec_command_approval"}),
+            5,
+        );
+        let (approvals, user_inputs) = timeline_pending_request_ids(&conn, "t");
+        assert_eq!(approvals, vec!["approval-2".to_string()]);
+        assert!(user_inputs.is_empty());
     }
 
     #[test]
