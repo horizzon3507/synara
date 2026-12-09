@@ -13173,6 +13173,24 @@ fn replay_projection_event(
         "thread.message-sent" => {
             project_message_sent(conn, stream_id, payload)?;
             replay_assistant_turn_projection(conn, stream_id, payload)?;
+            // Mirror the upstream shell-summary projector: message events
+            // advance the thread timestamps monotonic-forward. Without this a
+            // repair replay that rewrites history mid-stream (revert/rollback)
+            // leaves latest_* stuck at the rebuild point even though the later
+            // message events replay afterwards, and the retention sweep can
+            // then archive a recently used thread.
+            let created_at = ps("createdAt");
+            if !created_at.is_empty() {
+                let human = matches!(
+                    payload.get("dispatchOrigin").and_then(Value::as_str),
+                    None | Some("user")
+                ) as i64;
+                conn.execute(
+                    "UPDATE projection_threads SET                        latest_user_message_at = CASE                          WHEN latest_user_message_at IS NULL OR latest_user_message_at < ?2                          THEN ?2 ELSE latest_user_message_at END,                        latest_human_message_at = CASE                          WHEN ?3 = 1 AND (latest_human_message_at IS NULL OR latest_human_message_at < ?2)                          THEN ?2 ELSE latest_human_message_at END,                        updated_at = CASE                          WHEN updated_at < ?4 THEN ?4 ELSE updated_at END                      WHERE thread_id = ?1",
+                    params![stream_id, created_at, human, occurred_at],
+                )
+                .map_err(|e| err(format!("replay shell summary timestamps: {e}")))?;
+            }
         }
         "thread.activity-appended" => {
             let activity = pg("activity");
@@ -14763,6 +14781,13 @@ mod resume_recovery_tests {
               async_user_input_json TEXT,
               PRIMARY KEY (thread_id, message_id)
             );
+            CREATE TABLE projection_threads (
+              thread_id TEXT PRIMARY KEY,
+              latest_user_message_at TEXT,
+              latest_human_message_at TEXT,
+              updated_at TEXT
+            );
+            INSERT INTO projection_threads VALUES ('t', NULL, NULL, 'start');
             CREATE TABLE projection_turns (
               thread_id TEXT, turn_id TEXT, pending_message_id TEXT,
               source_proposed_plan_thread_id TEXT, source_proposed_plan_id TEXT,
