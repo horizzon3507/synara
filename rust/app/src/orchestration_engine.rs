@@ -5057,10 +5057,37 @@ pub fn resume_orphaned_turns(thread_ids: &[String], pending_decision_thread_ids:
 }
 
 fn write_quit_resume_record(path: &std::path::Path, record: &Value) -> Result<(), WsErr> {
-    let tmp_path = path.with_extension("json.tmp");
-    std::fs::write(&tmp_path, format!("{}\n", record.to_string()))
-        .and_then(|_| std::fs::rename(&tmp_path, path))
-        .map_err(|e| err(format!("persist quit-resume record: {e}")))
+    let tmp_path = PathBuf::from(format!(
+        "{}.{}.{}.tmp",
+        path.display(),
+        std::process::id(),
+        uuid_v4()
+    ));
+    let write_result = (|| -> std::io::Result<()> {
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&tmp_path)?;
+        use std::io::Write;
+        file.write_all(format!("{}\n", record).as_bytes())?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&tmp_path, path)?;
+        if let Some(parent) = path.parent() {
+            if let Ok(directory) = std::fs::File::open(parent) {
+                let _ = directory.sync_all();
+            }
+        }
+        Ok(())
+    })();
+    if write_result.is_err() {
+        let _ = std::fs::remove_file(&tmp_path);
+    }
+    write_result.map_err(|e| err(format!("persist quit-resume record: {e}")))
 }
 
 pub fn running_turn_thread_ids() -> Vec<String> {
