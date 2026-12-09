@@ -2540,6 +2540,312 @@ exec python3 '{}' \"$@\"
         let _ = std::fs::remove_dir_all(&home);
     }
 
+    /// A provider-reported Codex quota error schedules recovery, waits for the
+    /// reset, restarts as a hidden continuation, and clears the episode when
+    /// that continuation reaches a terminal state.
+    #[test]
+    fn usage_limit_recovery_resumes_hidden_continuation_end_to_end() {
+        if std::process::Command::new("python3")
+            .arg("--version")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_err()
+        {
+            eprintln!("skipping: python3 unavailable");
+            return;
+        }
+        let _env_guard = crate::subagent_threads::INTEGRATION_ENV_LOCK
+            .lock()
+            .unwrap();
+        struct AutoResumeGuard;
+        impl Drop for AutoResumeGuard {
+            fn drop(&mut self) {
+                let _ = crate::server_settings::update_settings(&serde_json::json!({
+                    "autoResumeAfterUsageLimits": false,
+                }));
+            }
+        }
+        let _settings_guard = AutoResumeGuard;
+        let unique = format!(
+            "synara-codex-usage-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_millis()
+        );
+        let home = std::env::temp_dir().join(&unique);
+        std::fs::create_dir_all(home.join("userdata")).unwrap();
+        let count_path = home.join("turn-count");
+        let log_path = home.join("turn-starts.jsonl");
+        let fake = home.join("fake-codex.py");
+        let script = r#"#!/usr/bin/env python3
+import json, sys, time
+
+COUNT = "__COUNT__"
+LOG = "__LOG__"
+RESET = time.time() + 1.2
+
+def emit(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    try:
+        msg = json.loads(line)
+    except json.JSONDecodeError:
+        continue
+    method = msg.get("method")
+    rid = msg.get("id")
+    if method == "initialize" and rid is not None:
+        emit({"jsonrpc": "2.0", "id": rid, "result": {"userAgent": "fake"}})
+    elif method == "model/list" and rid is not None:
+        emit({"jsonrpc": "2.0", "id": rid, "result": {"data": []}})
+    elif method in ("thread/start", "thread/resume") and rid is not None:
+        emit({"jsonrpc": "2.0", "id": rid, "result": {"thread": {"id": "codex-usage-thread"}}})
+    elif method == "turn/start" and rid is not None:
+        try:
+            count = int(open(COUNT).read().strip() or "0")
+        except FileNotFoundError:
+            count = 0
+        count += 1
+        open(COUNT, "w").write(str(count))
+        with open(LOG, "a") as log:
+            log.write(json.dumps(msg) + "\n")
+        emit({"jsonrpc": "2.0", "id": rid, "result": {"turn": {"id": "turn-" + str(count)}}})
+        if count == 1:
+            emit({"jsonrpc": "2.0", "method": "account/rateLimits/updated", "params": {
+                "rateLimits": {
+                    "primary": {"usedPercent": 100, "resetsAt": RESET},
+                    "credits": {"hasCredits": False, "unlimited": False},
+                },
+            }})
+            emit({"jsonrpc": "2.0", "method": "error", "params": {
+                "willRetry": False,
+                "error": {"message": "usage limit", "codexErrorInfo": "usageLimitExceeded"},
+            }})
+        else:
+            emit({"jsonrpc": "2.0", "method": "turn/completed", "params": {}})
+    elif rid is not None:
+        emit({"jsonrpc": "2.0", "id": rid, "result": {}})
+"#
+        .replace("__COUNT__", &count_path.display().to_string())
+        .replace("__LOG__", &log_path.display().to_string());
+        std::fs::write(&fake, script).unwrap();
+        let wrapper = home.join("codex");
+        std::fs::write(
+            &wrapper,
+            format!(
+                "#!/bin/sh
+exec python3 '{}' \"$@\"
+",
+                fake.display()
+            ),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        unsafe {
+            std::env::set_var("SYNARA_HOME", &home);
+            std::env::set_var("SYNARA_CODEX_CLI", &wrapper);
+        }
+        crate::server_settings::update_settings(&serde_json::json!({
+            "autoResumeAfterUsageLimits": true,
+        }))
+        .unwrap();
+
+        let workspace = home.join("usage-workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let conn = crate::orchestration_engine::open_state_rw().unwrap();
+        crate::migrations::run_pending(&conn).unwrap();
+        conn.execute(
+            "INSERT INTO projection_projects \
+             (project_id, kind, title, workspace_root, scripts_json, created_at, updated_at) \
+             VALUES ('proj-usage', 'project', 'Usage Project', ?1, '[]', \
+              '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')",
+            [workspace.display().to_string()],
+        )
+        .unwrap();
+        drop(conn);
+        crate::orchestration_engine::thread_create(&serde_json::json!({
+            "type": "thread.create",
+            "commandId": crate::orchestration_engine::uuid_v4(),
+            "threadId": "usage-thread",
+            "projectId": "proj-usage",
+            "title": "Usage thread",
+            "createdAt": "2026-01-01T00:00:01.000Z",
+        }).as_object().unwrap().clone()).unwrap();
+
+        crate::orchestration_engine::handle(
+            "orchestration.dispatchCommand",
+            &serde_json::json!({
+                "type": "thread.turn.start",
+                "commandId": crate::orchestration_engine::uuid_v4(),
+                "threadId": "usage-thread",
+                "createdAt": crate::orchestration_engine::iso_now_ms_pub(),
+                "dispatchMode": "queue",
+                "dispatchOrigin": "user",
+                "message": {
+                    "messageId": "limited-user-message",
+                    "text": "do the limited work",
+                    "source": "native",
+                },
+            }),
+        )
+        .unwrap();
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let ready = crate::orchestration_engine::open_state_rw()
+                .ok()
+                .and_then(|conn| {
+                    conn.query_row(
+                        "SELECT COUNT(1) FROM projection_threads t \
+                         JOIN projection_thread_sessions s ON s.thread_id = t.thread_id \
+                         WHERE t.thread_id = 'usage-thread' \
+                           AND json_extract(t.usage_limit_recovery_json, '$.state') = 'waiting' \
+                           AND s.status = 'error' AND s.active_turn_id IS NULL",
+                        [],
+                        |row| row.get::<_, i64>(0),
+                    )
+                    .ok()
+                })
+                .unwrap_or(0)
+                > 0;
+            if ready || std::time::Instant::now() >= deadline {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        assert!(
+            crate::orchestration_engine::open_state_rw()
+                .ok()
+                .and_then(|conn| {
+                    conn.query_row(
+                        "SELECT COUNT(1) FROM projection_threads t \
+                         JOIN projection_thread_sessions s ON s.thread_id = t.thread_id \
+                         WHERE t.thread_id = 'usage-thread' \
+                           AND json_extract(t.usage_limit_recovery_json, '$.state') = 'waiting' \
+                           AND s.status = 'error' AND s.active_turn_id IS NULL",
+                        [],
+                        |row| row.get::<_, i64>(0),
+                    )
+                    .ok()
+                })
+                .unwrap_or(0)
+                > 0,
+            "usage-limit recovery was not scheduled after the provider error"
+        );
+
+        std::thread::sleep(std::time::Duration::from_millis(1_300));
+        assert_eq!(
+            crate::orchestration_engine::fire_due_usage_limit_recoveries(),
+            1,
+            "due usage-limit recovery did not fire"
+        );
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while std::time::Instant::now() < deadline {
+            if std::fs::read_to_string(&count_path)
+                .ok()
+                .and_then(|raw| raw.trim().parse::<usize>().ok())
+                .unwrap_or(0)
+                >= 2
+            {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        assert_eq!(
+            std::fs::read_to_string(&count_path)
+                .ok()
+                .and_then(|raw| raw.trim().parse::<usize>().ok())
+                .unwrap_or(0),
+            2,
+            "usage-limit continuation never reached the fake provider"
+        );
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let finished = crate::orchestration_engine::open_state_rw()
+                .ok()
+                .and_then(|conn| {
+                    conn.query_row(
+                        "SELECT COUNT(1) FROM projection_turns \
+                         WHERE thread_id = 'usage-thread' \
+                           AND pending_message_id LIKE 'usage-limit:%' \
+                           AND state = 'completed'",
+                        [],
+                        |row| row.get::<_, i64>(0),
+                    )
+                    .ok()
+                })
+                .unwrap_or(0)
+                > 0;
+            if finished || std::time::Instant::now() >= deadline {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+
+        let conn = crate::orchestration_engine::open_state_rw().unwrap();
+        let finished_continuations: i64 = conn
+            .query_row(
+                "SELECT COUNT(1) FROM projection_turns \
+                 WHERE thread_id = 'usage-thread' \
+                   AND pending_message_id LIKE 'usage-limit:%' \
+                   AND state = 'completed'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(finished_continuations, 1);
+        let visible_users: i64 = conn
+            .query_row(
+                "SELECT COUNT(1) FROM projection_thread_messages \
+                 WHERE thread_id = 'usage-thread' AND role = 'user'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(visible_users, 1, "hidden recovery wrote a visible user message");
+        let recovery_left: Option<String> = conn
+            .query_row(
+                "SELECT usage_limit_recovery_json FROM projection_threads \
+                 WHERE thread_id = 'usage-thread'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(
+            recovery_left.as_deref().is_none_or(|raw| raw == "null"),
+            "usage-limit recovery remained after continuation completion: {recovery_left:?}"
+        );
+        drop(conn);
+
+        let log = std::fs::read_to_string(&log_path).unwrap_or_default();
+        let lines = log.lines().collect::<Vec<_>>();
+        assert_eq!(lines.len(), 2, "unexpected turn/start log: {log}");
+        assert!(lines[0].contains("do the limited work"));
+        assert!(
+            lines[1].contains("Continue the remaining task after the provider usage limit."),
+            "missing exact recovery prompt: {}",
+            lines[1]
+        );
+
+        unsafe {
+            std::env::remove_var("SYNARA_CODEX_CLI");
+        }
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
     #[test]
     fn runtime_overrides_map_full_access() {
         let v = super::runtime_overrides("full-access");
