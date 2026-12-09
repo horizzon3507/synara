@@ -2956,6 +2956,93 @@ fn mark_started_without_git_workspace(
     );
 }
 
+/// Upstream consumes a promoted queued turn even when provider dispatch fails
+/// before a native turn exists, then reports that failure in the transcript.
+/// Rust proves queue consumption through projection_turns, so the failed start
+/// needs both the terminal placeholder row and the same failure evidence.
+fn fail_queued_turn_start_before_dispatch(
+    conn: &rusqlite::Connection,
+    thread_id: &str,
+    message_id: &str,
+    provider: &str,
+    detail: &str,
+) -> Result<(), WsErr> {
+    let now = iso_now_ms();
+    conn.execute_batch("BEGIN IMMEDIATE")
+        .map_err(|e| err(format!("begin queued turn start failure: {e}")))?;
+    let result = (|| {
+        insert_pending_turn_start_if_missing(conn, thread_id, message_id, &now)?;
+        conn.execute(
+            "UPDATE projection_turns SET state = 'error', completed_at = ?3              WHERE thread_id = ?1 AND pending_message_id = ?2 AND turn_id IS NULL",
+            params![thread_id, message_id, now],
+        )
+        .map_err(|e| err(format!("settle queued turn start failure: {e}")))?;
+        crate::acp_runner::set_session(conn, thread_id, "error", Some(""), Some(detail), None)?;
+        let runtime_mode: String = conn
+            .query_row(
+                "SELECT runtime_mode FROM projection_thread_sessions WHERE thread_id = ?1",
+                params![thread_id],
+                |row| row.get(0),
+            )
+            .unwrap_or_else(|_| "full-access".to_string());
+        crate::acp_runner::append_event_in_transaction(
+            conn,
+            thread_id,
+            "thread.session-set",
+            &now,
+            json!({
+                "threadId": thread_id,
+                "session": {
+                    "threadId": thread_id,
+                    "status": "error",
+                    "providerName": provider,
+                    "activeTurnId": null,
+                    "runtimeMode": runtime_mode,
+                    "lastError": detail,
+                    "updatedAt": now,
+                }
+            }),
+        )?;
+        let activity = json!({
+            "id": uuid_v4(),
+            "tone": "error",
+            "kind": "provider.turn.start.failed",
+            "summary": "Provider turn start failed",
+            "payload": {"detail": detail, "messageId": message_id},
+            "turnId": null,
+            "createdAt": now,
+        });
+        crate::acp_runner::append_event_in_transaction(
+            conn,
+            thread_id,
+            "thread.activity-appended",
+            &now,
+            json!({"threadId": thread_id, "activity": activity}),
+        )?;
+        let sequence = conn
+            .query_row(
+                "SELECT COALESCE(MAX(sequence), 0) FROM orchestration_events",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .map_err(|e| err(format!("read queued failure activity sequence: {e}")))?;
+        append_activity_projection(conn, thread_id, &activity, sequence)
+    })();
+    match result {
+        Ok(()) => match conn.execute_batch("COMMIT") {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                let _ = conn.execute_batch("ROLLBACK");
+                Err(err(format!("commit queued turn start failure: {error}")))
+            }
+        },
+        Err(error) => {
+            let _ = conn.execute_batch("ROLLBACK");
+            Err(error)
+        }
+    }
+}
+
 fn capture_pre_turn_checkpoint(
     conn: &rusqlite::Connection,
     thread_id: &str,
@@ -4409,8 +4496,17 @@ pub(crate) fn continue_queued_turn(thread_id: &str) {
                 .and_then(serde_json::Value::as_str)
                 .map(str::to_string)
         });
-    let cwd = resolve_thread_provider_cwd(&conn, &thread_id);
-    let (Some(provider), Some(cwd)) = (provider, cwd) else {
+    let Some(provider) = provider else {
+        return;
+    };
+    let Some(cwd) = resolve_thread_provider_cwd(&conn, &thread_id) else {
+        let _ = fail_queued_turn_start_before_dispatch(
+            &conn,
+            thread_id,
+            &message_id,
+            &provider,
+            "This thread's workspace is no longer available.",
+        );
         return;
     };
     if queued_dispatch_mode != "steer" {
@@ -10671,8 +10767,9 @@ mod runtime_mode_tests {
 #[cfg(test)]
 mod workspace_resolution_tests {
     use super::{
-        insert_pending_turn_start_if_missing, mark_started_without_git_workspace,
-        resolve_thread_provider_cwd, resolve_thread_workspace_cwd_values, uuid_v4,
+        fail_queued_turn_start_before_dispatch, insert_pending_turn_start_if_missing,
+        mark_started_without_git_workspace, resolve_thread_provider_cwd,
+        resolve_thread_workspace_cwd_values, uuid_v4,
     };
 
     #[test]
@@ -10830,6 +10927,132 @@ mod workspace_resolution_tests {
         )
         .unwrap();
         assert_eq!(resolve_thread_provider_cwd(&conn, "t"), None);
+    }
+
+    #[test]
+    fn failed_queued_turn_start_is_terminal_and_recorded() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE projection_turns (
+              row_id INTEGER PRIMARY KEY AUTOINCREMENT,
+              thread_id TEXT NOT NULL,
+              turn_id TEXT,
+              pending_message_id TEXT,
+              assistant_message_id TEXT,
+              state TEXT NOT NULL,
+              requested_at TEXT NOT NULL,
+              started_at TEXT,
+              completed_at TEXT,
+              started_without_git_workspace INTEGER NOT NULL DEFAULT 0,
+              checkpoint_turn_count INTEGER,
+              checkpoint_ref TEXT,
+              checkpoint_status TEXT,
+              checkpoint_files_json TEXT NOT NULL
+            );
+            CREATE TABLE projection_thread_sessions (
+              thread_id TEXT PRIMARY KEY,
+              status TEXT NOT NULL,
+              provider_name TEXT,
+              provider_session_id TEXT,
+              provider_thread_id TEXT,
+              active_turn_id TEXT,
+              last_error TEXT,
+              updated_at TEXT NOT NULL,
+              last_activity_at TEXT,
+              runtime_mode TEXT NOT NULL DEFAULT 'full-access'
+            );
+            CREATE TABLE orchestration_events (
+              sequence INTEGER PRIMARY KEY AUTOINCREMENT,
+              event_id TEXT NOT NULL UNIQUE,
+              aggregate_kind TEXT NOT NULL,
+              stream_id TEXT NOT NULL,
+              stream_version INTEGER NOT NULL,
+              event_type TEXT NOT NULL,
+              occurred_at TEXT NOT NULL,
+              command_id TEXT,
+              causation_event_id TEXT,
+              correlation_id TEXT,
+              actor_kind TEXT NOT NULL,
+              payload_json TEXT NOT NULL,
+              metadata_json TEXT NOT NULL
+            );
+            CREATE TABLE projection_thread_activities (
+              activity_id TEXT PRIMARY KEY,
+              thread_id TEXT NOT NULL,
+              turn_id TEXT,
+              tone TEXT NOT NULL,
+              kind TEXT NOT NULL,
+              summary TEXT NOT NULL,
+              payload_json TEXT NOT NULL,
+              created_at TEXT NOT NULL,
+              sequence INTEGER
+            );",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO projection_thread_sessions \
+             (thread_id, status, provider_name, active_turn_id, updated_at, runtime_mode) \
+             VALUES ('t', 'ready', 'codex', NULL, 'before', 'full-access')",
+            [],
+        )
+        .unwrap();
+
+        fail_queued_turn_start_before_dispatch(
+            &conn,
+            "t",
+            "queued-message",
+            "codex",
+            "This thread's workspace is no longer available.",
+        )
+        .unwrap();
+
+        let (state, completed): (String, Option<String>) = conn
+            .query_row(
+                "SELECT state, completed_at FROM projection_turns \
+                 WHERE thread_id = 't' AND pending_message_id = 'queued-message'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(state, "error");
+        assert!(completed.is_some());
+        let (status, active_turn, last_error): (String, Option<String>, Option<String>) = conn
+            .query_row(
+                "SELECT status, active_turn_id, last_error FROM projection_thread_sessions \
+                 WHERE thread_id = 't'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(status, "error");
+        assert_eq!(active_turn, None);
+        assert_eq!(
+            last_error.as_deref(),
+            Some("This thread's workspace is no longer available.")
+        );
+        let (kind, payload): (String, String) = conn
+            .query_row(
+                "SELECT kind, payload_json FROM projection_thread_activities WHERE thread_id = 't'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(kind, "provider.turn.start.failed");
+        assert!(payload.contains("queued-message"));
+        let event_types: Vec<String> = conn
+            .prepare("SELECT event_type FROM orchestration_events ORDER BY sequence")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(
+            event_types,
+            vec![
+                "thread.session-set".to_string(),
+                "thread.activity-appended".to_string()
+            ]
+        );
     }
 }
 
