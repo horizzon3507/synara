@@ -4951,6 +4951,18 @@ fn start_goal_provider_turn(
         return;
     }
     capture_pre_turn_checkpoint(conn, thread_id, &message_id, &cwd);
+    let (provider_session_id, provider_thread_id, provider_instance_id): (
+        Option<String>,
+        Option<String>,
+        Option<String>,
+    ) = conn
+        .query_row(
+            "SELECT provider_session_id, provider_thread_id, provider_instance_id \
+             FROM projection_thread_sessions WHERE thread_id = ?1",
+            params![thread_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .unwrap_or((None, None, None));
     let starting = out_event(
         "thread.session-set",
         thread_id,
@@ -4961,6 +4973,9 @@ fn start_goal_provider_turn(
                 "threadId": thread_id,
                 "status": "starting",
                 "providerName": provider,
+                "providerSessionId": provider_session_id,
+                "providerThreadId": provider_thread_id,
+                "providerInstanceId": provider_instance_id,
                 "runtimeMode": runtime_mode,
                 "activeTurnId": null,
                 "lastError": null,
@@ -4984,9 +4999,17 @@ fn start_goal_provider_turn(
     let _ = conn.execute(
         "INSERT OR REPLACE INTO projection_thread_sessions \
          (thread_id, status, provider_name, provider_session_id, provider_thread_id, \
-          active_turn_id, last_error, updated_at, runtime_mode) \
-         VALUES (?1, 'starting', ?2, NULL, NULL, NULL, NULL, ?3, ?4)",
-        params![thread_id, provider, created_at, runtime_mode],
+          active_turn_id, last_error, updated_at, runtime_mode, provider_instance_id) \
+         VALUES (?1, 'starting', ?2, ?5, ?6, NULL, NULL, ?3, ?4, ?7)",
+        params![
+            thread_id,
+            provider,
+            created_at,
+            runtime_mode,
+            provider_session_id,
+            provider_thread_id,
+            provider_instance_id,
+        ],
     );
     let tid = thread_id.to_string();
     if crate::codex_runner::supports_provider(&provider) {
