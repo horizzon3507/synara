@@ -43,8 +43,8 @@ fn cache_root_for_flavor(home: &Path, beta: bool) -> PathBuf {
     }
 }
 
-fn cache_root(home: &Path) -> PathBuf {
-    let beta = std::env::var("SYNARA_DESKTOP_FLAVOR").ok().as_deref() == Some("beta")
+fn beta_flavor() -> bool {
+    std::env::var("SYNARA_DESKTOP_FLAVOR").ok().as_deref() == Some("beta")
         || std::env::var("SYNARA_HOME")
             .ok()
             .and_then(|value| {
@@ -53,8 +53,11 @@ fn cache_root(home: &Path) -> PathBuf {
                     .map(|name| name.to_string_lossy().into_owned())
             })
             .as_deref()
-            == Some(".synara-beta");
-    cache_root_for_flavor(home, beta)
+            == Some(".synara-beta")
+}
+
+fn cache_root(home: &Path) -> PathBuf {
+    cache_root_for_flavor(home, beta_flavor())
 }
 
 fn owner_segment(home: &Path) -> String {
@@ -110,8 +113,16 @@ pub(crate) fn scratch_workspaces_root() -> Option<PathBuf> {
     home_dir().map(|home| scratch_workspaces_root_in_home(&home))
 }
 
-fn legacy_scratch_workspaces_root() -> PathBuf {
-    std::env::temp_dir().join(SCRATCH_WORKSPACES_DIRNAME)
+fn legacy_scratch_workspaces_root_for_flavor(beta: bool) -> Option<PathBuf> {
+    // The historical pre-migration root predates flavor separation. Reusing it
+    // from Beta would let a copied Stable chat keep writing the same files in
+    // both apps, so only Stable may continue a legacy cwd; Beta folderless
+    // threads start in their already-isolated private cache root instead.
+    (!beta).then(|| std::env::temp_dir().join(SCRATCH_WORKSPACES_DIRNAME))
+}
+
+fn legacy_scratch_workspaces_root() -> Option<PathBuf> {
+    legacy_scratch_workspaces_root_for_flavor(beta_flavor())
 }
 
 #[cfg(unix)]
@@ -251,7 +262,8 @@ fn existing_thread_workspace_with_legacy(
 /// directory merely because a read or checkpoint operation looked at a chat.
 pub(crate) fn existing_thread_workspace(thread_id: &str) -> Option<PathBuf> {
     let home = home_dir()?;
-    existing_thread_workspace_with_legacy(thread_id, &home, Some(&legacy_scratch_workspaces_root()))
+    let legacy_root = legacy_scratch_workspaces_root();
+    existing_thread_workspace_with_legacy(thread_id, &home, legacy_root.as_deref())
 }
 
 #[cfg(unix)]
@@ -329,7 +341,8 @@ fn ensure_thread_workspace_with_legacy(
 
 pub(crate) fn ensure_thread_workspace(thread_id: &str) -> Option<PathBuf> {
     let home = home_dir()?;
-    ensure_thread_workspace_with_legacy(thread_id, &home, Some(&legacy_scratch_workspaces_root()))
+    let legacy_root = legacy_scratch_workspaces_root();
+    ensure_thread_workspace_with_legacy(thread_id, &home, legacy_root.as_deref())
 }
 
 #[cfg(test)]
@@ -366,6 +379,12 @@ mod tests {
         assert_ne!(stable, beta);
         assert!(stable.to_string_lossy().contains("synara"));
         assert!(beta.to_string_lossy().contains("beta"));
+    }
+
+    #[test]
+    fn shared_legacy_scratch_root_is_stable_only() {
+        assert!(legacy_scratch_workspaces_root_for_flavor(false).is_some());
+        assert!(legacy_scratch_workspaces_root_for_flavor(true).is_none());
     }
 
     #[cfg(unix)]
