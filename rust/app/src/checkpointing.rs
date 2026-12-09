@@ -636,57 +636,34 @@ fn capture_turn_checkpoint_inner(
     let diff = diff_refs(root, &from_ref, &reference).unwrap_or_default();
     let diff_ignore_whitespace =
         diff_refs_with_options(root, &from_ref, &reference, true).unwrap_or_default();
-    let files = changed_files(root, &from_ref, &reference);
-    let files_json = json!(files).to_string();
+    let files = json!(changed_files(root, &from_ref, &reference));
     let now = crate::todo::iso_now_ms();
-
-    conn.execute(
-        "UPDATE projection_turns SET checkpoint_turn_count = ?3, checkpoint_ref = ?4, \
-         checkpoint_status = ?6, checkpoint_files_json = ?5 \
-         WHERE thread_id = ?1 AND turn_id = ?2",
-        params![
-            thread_id,
-            turn_id,
-            turn_count,
-            reference,
-            files_json,
-            effective_checkpoint_status
-        ],
-    )
-    .map_err(|e| err(format!("checkpoint projection: {e}")))?;
-
-    let insert_blob = |from: i64, to: i64, diff_text: &str| -> Result<(), WsErr> {
-        conn.execute(
-            "INSERT OR REPLACE INTO checkpoint_diff_blobs \
-             (thread_id, from_turn_count, to_turn_count, diff, created_at) \
-             VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![thread_id, from, to, diff_text, now],
-        )
-        .map_err(|e| err(format!("diff blob: {e}")))?;
-        Ok(())
-    };
-    insert_blob(
-        turn_count - 1,
-        turn_count,
-        &encode_diff_blob(&diff, &diff_ignore_whitespace),
-    )?;
-    if turn_count > 1 {
+    let turn_diff_blob = encode_diff_blob(&diff, &diff_ignore_whitespace);
+    let full_diff_blob = if turn_count > 1 {
         // Refresh the full-thread range cheaply: previous full diff plus this
         // turn's diff concatenated is not valid unified-diff arithmetic, so
         // recompute against the base ref when it exists.
         let base_ref = ref_for_turn(thread_id, 0);
-        if let Some(full) = diff_refs(root, &base_ref, &reference) {
+        diff_refs(root, &base_ref, &reference).map(|full| {
             let full_ignore = diff_refs_with_options(root, &base_ref, &reference, true)
                 .unwrap_or_default();
-            insert_blob(0, turn_count, &encode_diff_blob(&full, &full_ignore))?;
-        }
+            encode_diff_blob(&full, &full_ignore)
+        })
     } else {
-        insert_blob(
-            0,
-            turn_count,
-            &encode_diff_blob(&diff, &diff_ignore_whitespace),
-        )?;
-    }
+        Some(turn_diff_blob.clone())
+    };
+    publish_terminal_checkpoint_projection(
+        &conn,
+        thread_id,
+        turn_id,
+        turn_count,
+        &reference,
+        effective_checkpoint_status,
+        &files,
+        &turn_diff_blob,
+        full_diff_blob.as_deref(),
+        &now,
+    )?;
     if let Some(revision) = live_revision {
         delete_checkpoint_ref(root, &ref_for_turn_live(thread_id, turn_id, revision));
     }
@@ -708,17 +685,18 @@ fn stamp_projection_hot(conn: &Connection, sequence: i64) -> Result<(), WsErr> {
     Ok(())
 }
 
-/// Persist the live diff as a real event before advancing the hot projection
-/// cursor. Thread subscriptions use that cursor as an event-log offset, so a
-/// cursor ahead of `orchestration_events` would make later subscribers skip
-/// ordinary events whose sequence is lower than the fabricated cursor.
-fn append_live_turn_diff_event(
+/// Persist one checkpoint diff as a real event before advancing the hot
+/// projection cursor. Thread subscriptions use that cursor as an event-log
+/// offset, so the cursor must always point at an actual journaled event.
+fn append_turn_diff_event_in_transaction(
     conn: &Connection,
     thread_id: &str,
     turn_id: &str,
     turn_count: i64,
-    revision: &str,
+    checkpoint_ref: &str,
+    status: &str,
     files: &Value,
+    assistant_message_id: Option<&str>,
 ) -> Result<i64, WsErr> {
     let occurred_at = crate::todo::iso_now_ms();
     crate::acp_runner::append_event_in_transaction(
@@ -730,10 +708,10 @@ fn append_live_turn_diff_event(
             "threadId": thread_id,
             "turnId": turn_id,
             "checkpointTurnCount": turn_count,
-            "checkpointRef": format!("provider-diff:{revision}"),
-            "status": "missing",
+            "checkpointRef": checkpoint_ref,
+            "status": status,
             "files": files,
-            "assistantMessageId": null,
+            "assistantMessageId": assistant_message_id,
             "completedAt": occurred_at,
         }),
     )?;
@@ -742,7 +720,110 @@ fn append_live_turn_diff_event(
         [],
         |row| row.get::<_, i64>(0),
     )
-    .map_err(|e| err(format!("read live checkpoint event sequence: {e}")))
+    .map_err(|e| err(format!("read checkpoint event sequence: {e}")))
+}
+
+fn insert_checkpoint_diff_blob(
+    conn: &Connection,
+    thread_id: &str,
+    from: i64,
+    to: i64,
+    diff_text: &str,
+    now: &str,
+) -> Result<(), WsErr> {
+    conn.execute(
+        "INSERT OR REPLACE INTO checkpoint_diff_blobs \
+         (thread_id, from_turn_count, to_turn_count, diff, created_at) \
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![thread_id, from, to, diff_text, now],
+    )
+    .map_err(|e| err(format!("diff blob: {e}")))?;
+    Ok(())
+}
+
+/// Publish the terminal checkpoint projection, fallback blobs, journal event
+/// and snapshot cursor as one durable commit, mirroring the upstream
+/// `thread.turn.diff.complete` command boundary.
+fn publish_terminal_checkpoint_projection(
+    conn: &Connection,
+    thread_id: &str,
+    turn_id: &str,
+    turn_count: i64,
+    reference: &str,
+    checkpoint_status: &str,
+    files: &Value,
+    turn_diff_blob: &str,
+    full_diff_blob: Option<&str>,
+    now: &str,
+) -> Result<(), WsErr> {
+    let _ = conn.execute_batch("PRAGMA busy_timeout = 5000;");
+    conn.execute_batch("BEGIN IMMEDIATE")
+        .map_err(|e| err(format!("begin terminal checkpoint publication: {e}")))?;
+    let publication = (|| {
+        let updated = conn
+            .execute(
+                "UPDATE projection_turns SET checkpoint_turn_count = ?3, checkpoint_ref = ?4, \
+                 checkpoint_status = ?6, checkpoint_files_json = ?5 \
+                 WHERE thread_id = ?1 AND turn_id = ?2",
+                params![
+                    thread_id,
+                    turn_id,
+                    turn_count,
+                    reference,
+                    files.to_string(),
+                    checkpoint_status
+                ],
+            )
+            .map_err(|e| err(format!("checkpoint projection: {e}")))?;
+        if updated == 0 {
+            return Err(err("checkpoint projection missing turn row"));
+        }
+        insert_checkpoint_diff_blob(
+            conn,
+            thread_id,
+            turn_count - 1,
+            turn_count,
+            turn_diff_blob,
+            now,
+        )?;
+        if let Some(full_diff_blob) = full_diff_blob {
+            insert_checkpoint_diff_blob(conn, thread_id, 0, turn_count, full_diff_blob, now)?;
+        }
+        let assistant_message_id: Option<String> = conn
+            .query_row(
+                "SELECT assistant_message_id FROM projection_turns \
+                 WHERE thread_id = ?1 AND turn_id = ?2",
+                params![thread_id, turn_id],
+                |row| row.get(0),
+            )
+            .ok()
+            .flatten();
+        let event_sequence = append_turn_diff_event_in_transaction(
+            conn,
+            thread_id,
+            turn_id,
+            turn_count,
+            reference,
+            checkpoint_status,
+            files,
+            assistant_message_id.as_deref(),
+        )?;
+        stamp_projection_hot(conn, event_sequence)?;
+        Ok(())
+    })();
+    match publication {
+        Ok(()) => match conn.execute_batch("COMMIT") {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                let _ = conn.execute_batch("ROLLBACK");
+                Err(err(format!("commit terminal checkpoint publication: {error}")))
+            }
+        },
+        Err(error) => {
+            let _ = conn.execute_batch("ROLLBACK");
+            Err(error)
+        }
+    }
 }
 
 /// Publish one immutable live snapshot for a running turn. The projection ref
@@ -882,13 +963,16 @@ fn publish_live_turn_snapshot(
         if updated == 0 {
             return Ok(false);
         }
-        let event_sequence = append_live_turn_diff_event(
+        let live_checkpoint_ref = format!("provider-diff:{revision}");
+        let event_sequence = append_turn_diff_event_in_transaction(
             conn,
             thread_id,
             turn_id,
             turn_count,
-            revision,
+            &live_checkpoint_ref,
+            "missing",
             &files_value,
+            None,
         )?;
         stamp_projection_hot(conn, event_sequence)?;
         Ok(true)
@@ -1399,6 +1483,159 @@ exit 0
         )
         .unwrap();
         conn
+    }
+
+    fn terminal_projection_conn(include_events: bool) -> Connection {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE projection_turns (
+              thread_id TEXT,
+              turn_id TEXT,
+              state TEXT,
+              checkpoint_turn_count INTEGER,
+              checkpoint_ref TEXT,
+              checkpoint_status TEXT,
+              checkpoint_files_json TEXT NOT NULL DEFAULT '[]',
+              assistant_message_id TEXT
+            );
+            CREATE TABLE projection_state (
+              projector TEXT PRIMARY KEY,
+              last_applied_sequence INTEGER NOT NULL,
+              updated_at TEXT NOT NULL
+            );
+            CREATE TABLE checkpoint_diff_blobs (
+              thread_id TEXT NOT NULL,
+              from_turn_count INTEGER NOT NULL,
+              to_turn_count INTEGER NOT NULL,
+              diff TEXT NOT NULL,
+              created_at TEXT NOT NULL,
+              UNIQUE (thread_id, from_turn_count, to_turn_count)
+            )",
+        )
+        .unwrap();
+        if include_events {
+            conn.execute_batch(
+                "CREATE TABLE orchestration_events (
+                  sequence INTEGER PRIMARY KEY AUTOINCREMENT,
+                  event_id TEXT NOT NULL UNIQUE,
+                  aggregate_kind TEXT NOT NULL,
+                  stream_id TEXT NOT NULL,
+                  stream_version INTEGER NOT NULL,
+                  event_type TEXT NOT NULL,
+                  occurred_at TEXT NOT NULL,
+                  command_id TEXT,
+                  causation_event_id TEXT,
+                  correlation_id TEXT,
+                  actor_kind TEXT NOT NULL,
+                  payload_json TEXT NOT NULL,
+                  metadata_json TEXT NOT NULL
+                )",
+            )
+            .unwrap();
+        }
+        conn
+    }
+
+    #[test]
+    fn terminal_checkpoint_publication_journals_event_and_blobs_atomically() {
+        let conn = terminal_projection_conn(true);
+        conn.execute(
+            "INSERT INTO projection_turns \
+             (thread_id, turn_id, state, assistant_message_id, checkpoint_files_json) \
+             VALUES ('t', 'turn', 'completed', 'assistant-1', '[]')",
+            [],
+        )
+        .unwrap();
+        let files = json!([{ "path": "a.txt", "kind": "modified" }]);
+
+        publish_terminal_checkpoint_projection(
+            &conn,
+            "t",
+            "turn",
+            2,
+            "refs/synara/checkpoints/t/turn/2",
+            "ready",
+            &files,
+            "turn-diff",
+            Some("full-diff"),
+            "now",
+        )
+        .unwrap();
+
+        let (count, reference, status, stored_files): (i64, String, String, String) = conn
+            .query_row(
+                "SELECT checkpoint_turn_count, checkpoint_ref, checkpoint_status, checkpoint_files_json \
+                 FROM projection_turns WHERE thread_id = 't' AND turn_id = 'turn'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!((count, reference.as_str(), status.as_str()), (2, "refs/synara/checkpoints/t/turn/2", "ready"));
+        assert!(stored_files.contains("a.txt"));
+        let blob_count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM checkpoint_diff_blobs", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(blob_count, 2);
+        let payload_json: String = conn
+            .query_row(
+                "SELECT payload_json FROM orchestration_events WHERE event_type = 'thread.turn-diff-completed'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let payload: Value = serde_json::from_str(&payload_json).unwrap();
+        assert_eq!(payload.get("checkpointRef").and_then(Value::as_str), Some("refs/synara/checkpoints/t/turn/2"));
+        assert_eq!(payload.get("status").and_then(Value::as_str), Some("ready"));
+        assert_eq!(payload.get("assistantMessageId").and_then(Value::as_str), Some("assistant-1"));
+        assert!(payload.get("files").and_then(Value::as_array).is_some_and(|entries| !entries.is_empty()));
+        let cursor: i64 = conn
+            .query_row(
+                "SELECT last_applied_sequence FROM projection_state WHERE projector = 'projection.hot'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let event_sequence: i64 = conn
+            .query_row("SELECT MAX(sequence) FROM orchestration_events", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(cursor, event_sequence);
+    }
+
+    #[test]
+    fn failed_terminal_checkpoint_journal_rolls_back_projection_and_blobs() {
+        let conn = terminal_projection_conn(false);
+        conn.execute(
+            "INSERT INTO projection_turns \
+             (thread_id, turn_id, state, assistant_message_id, checkpoint_files_json) \
+             VALUES ('t', 'turn', 'completed', 'assistant-1', '[]')",
+            [],
+        )
+        .unwrap();
+
+        assert!(publish_terminal_checkpoint_projection(
+            &conn,
+            "t",
+            "turn",
+            1,
+            "refs/synara/checkpoints/t/turn/1",
+            "ready",
+            &json!([]),
+            "turn-diff",
+            Some("full-diff"),
+            "now",
+        )
+        .is_err());
+
+        let (reference, blob_count): (Option<String>, i64) = conn
+            .query_row(
+                "SELECT checkpoint_ref, (SELECT COUNT(*) FROM checkpoint_diff_blobs) \
+                 FROM projection_turns WHERE thread_id = 't' AND turn_id = 'turn'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(reference, None);
+        assert_eq!(blob_count, 0);
     }
 
     #[test]
