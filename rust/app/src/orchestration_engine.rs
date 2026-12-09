@@ -10516,7 +10516,10 @@ fn project_message_sent(conn: &Connection, thread_id: &str, p: &Value) -> Result
             g("mentions").to_string_opt(),
             g("dispatchMode").to_string_opt(),
             g("dispatchOrigin").to_string_opt(),
-            g("startsNewTurn").to_string_opt(),
+            match g("startsNewTurn") {
+                Value::Bool(value) => Some((value as i64).to_string()),
+                value => value.to_string_opt(),
+            },
             g("asyncUserInput").to_string_opt(),
         ],
     )
@@ -12272,6 +12275,361 @@ fn replay_pinned_projection(
     )
 }
 
+fn replay_turn_start_projection(
+    conn: &Connection,
+    thread_id: &str,
+    payload: &Value,
+    occurred_at: &str,
+) -> Result<(), WsErr> {
+    let Some(message_id) = payload
+        .get("messageId")
+        .and_then(Value::as_str)
+        .filter(|message_id| !message_id.is_empty())
+    else {
+        return Ok(());
+    };
+    // Native steering input shares the turn-start event type in the Rust port
+    // but does not open a replacement turn. Its user message is replayed first
+    // in the same atomic command, so starts_new_turn is the durable marker.
+    let starts_new_turn: i64 = conn
+        .query_row(
+            "SELECT COALESCE(starts_new_turn, 1) FROM projection_thread_messages \
+             WHERE thread_id = ?1 AND message_id = ?2",
+            params![thread_id, message_id],
+            |row| row.get(0),
+        )
+        .unwrap_or(1);
+    if starts_new_turn == 0 {
+        return Ok(());
+    }
+    let created_at = payload
+        .get("createdAt")
+        .and_then(Value::as_str)
+        .unwrap_or(occurred_at);
+    conn.execute(
+        "DELETE FROM projection_turns \
+         WHERE thread_id = ?1 AND turn_id IS NULL AND state = 'pending' \
+           AND checkpoint_turn_count IS NULL",
+        params![thread_id],
+    )
+    .map_err(|e| err(format!("replay clear pending turn: {e}")))?;
+    conn.execute(
+        "INSERT INTO projection_turns \
+         (thread_id, turn_id, pending_message_id, source_proposed_plan_thread_id, \
+          source_proposed_plan_id, assistant_message_id, state, requested_at, started_at, \
+          completed_at, started_without_git_workspace, checkpoint_turn_count, checkpoint_ref, \
+          checkpoint_status, checkpoint_files_json) \
+         VALUES (?1, NULL, ?2, ?3, ?4, NULL, 'pending', ?5, NULL, NULL, 0, NULL, NULL, NULL, '[]')",
+        params![
+            thread_id,
+            message_id,
+            payload
+                .get("sourceProposedPlan")
+                .and_then(|v| v.get("threadId"))
+                .and_then(Value::as_str),
+            payload
+                .get("sourceProposedPlan")
+                .and_then(|v| v.get("planId"))
+                .and_then(Value::as_str),
+            created_at,
+        ],
+    )
+    .map_err(|e| err(format!("replay pending turn: {e}")))?;
+    Ok(())
+}
+
+fn replay_running_session_turn(
+    conn: &Connection,
+    thread_id: &str,
+    session: &Value,
+    occurred_at: &str,
+) -> Result<(), WsErr> {
+    if session.get("status").and_then(Value::as_str) != Some("running") {
+        return Ok(());
+    }
+    let Some(turn_id) = session
+        .get("activeTurnId")
+        .and_then(Value::as_str)
+        .filter(|turn_id| !turn_id.is_empty())
+    else {
+        return Ok(());
+    };
+    let updated_at = session
+        .get("updatedAt")
+        .and_then(Value::as_str)
+        .unwrap_or(occurred_at);
+    let exists = conn
+        .query_row(
+            "SELECT 1 FROM projection_turns WHERE thread_id = ?1 AND turn_id = ?2 LIMIT 1",
+            params![thread_id, turn_id],
+            |_| Ok(()),
+        )
+        .is_ok();
+    if exists {
+        conn.execute(
+            "UPDATE projection_turns SET \
+             state = CASE WHEN state IN ('completed', 'error') THEN state ELSE 'running' END, \
+             completed_at = CASE WHEN state IN ('completed', 'error') THEN completed_at ELSE NULL END, \
+             pending_message_id = COALESCE(pending_message_id, (\
+               SELECT pending_message_id FROM projection_turns \
+               WHERE thread_id = ?1 AND turn_id IS NULL AND state = 'pending' \
+               ORDER BY requested_at DESC, rowid DESC LIMIT 1\
+             )), \
+             source_proposed_plan_thread_id = COALESCE(source_proposed_plan_thread_id, (\
+               SELECT source_proposed_plan_thread_id FROM projection_turns \
+               WHERE thread_id = ?1 AND turn_id IS NULL AND state = 'pending' \
+               ORDER BY requested_at DESC, rowid DESC LIMIT 1\
+             )), \
+             source_proposed_plan_id = COALESCE(source_proposed_plan_id, (\
+               SELECT source_proposed_plan_id FROM projection_turns \
+               WHERE thread_id = ?1 AND turn_id IS NULL AND state = 'pending' \
+               ORDER BY requested_at DESC, rowid DESC LIMIT 1\
+             )), \
+             started_without_git_workspace = CASE \
+               WHEN started_without_git_workspace = 1 OR COALESCE((\
+                 SELECT started_without_git_workspace FROM projection_turns \
+                 WHERE thread_id = ?1 AND turn_id IS NULL AND state = 'pending' \
+                 ORDER BY requested_at DESC, rowid DESC LIMIT 1\
+               ), 0) = 1 THEN 1 ELSE 0 END, \
+             started_at = COALESCE(started_at, ?3), \
+             requested_at = COALESCE(requested_at, (\
+               SELECT requested_at FROM projection_turns \
+               WHERE thread_id = ?1 AND turn_id IS NULL AND state = 'pending' \
+               ORDER BY requested_at DESC, rowid DESC LIMIT 1\
+             )) \
+             WHERE thread_id = ?1 AND turn_id = ?2",
+            params![thread_id, turn_id, updated_at],
+        )
+        .map_err(|e| err(format!("replay running turn: {e}")))?;
+    } else {
+        let adopted = conn
+            .execute(
+                "UPDATE projection_turns \
+                 SET turn_id = ?2, state = 'running', started_at = ?3 \
+                 WHERE rowid = ( \
+                   SELECT rowid FROM projection_turns \
+                   WHERE thread_id = ?1 AND turn_id IS NULL AND state = 'pending' \
+                   ORDER BY requested_at DESC, rowid DESC LIMIT 1 \
+                 )",
+                params![thread_id, turn_id, updated_at],
+            )
+            .map_err(|e| err(format!("replay adopt pending turn: {e}")))?;
+        if adopted == 0 {
+            conn.execute(
+                "INSERT INTO projection_turns \
+                 (thread_id, turn_id, pending_message_id, assistant_message_id, state, \
+                  requested_at, started_at, completed_at, started_without_git_workspace, \
+                  checkpoint_files_json) \
+                 VALUES (?1, ?2, NULL, NULL, 'running', ?3, ?3, NULL, 0, '[]')",
+                params![thread_id, turn_id, updated_at],
+            )
+            .map_err(|e| err(format!("replay insert running turn: {e}")))?;
+        }
+    }
+    // Pending starts are replacement intent, not parallel turns. Once a
+    // provider session binds the active turn id, upstream deletes the pending
+    // start row regardless of which branch supplied its metadata.
+    conn.execute(
+        "DELETE FROM projection_turns \
+         WHERE thread_id = ?1 AND turn_id IS NULL AND state = 'pending' \
+           AND checkpoint_turn_count IS NULL",
+        params![thread_id],
+    )
+    .map_err(|e| err(format!("replay clear adopted pending turn: {e}")))?;
+    Ok(())
+}
+
+fn replay_assistant_turn_projection(
+    conn: &Connection,
+    thread_id: &str,
+    payload: &Value,
+) -> Result<(), WsErr> {
+    if payload.get("role").and_then(Value::as_str) != Some("assistant") {
+        return Ok(());
+    }
+    let Some(turn_id) = payload
+        .get("turnId")
+        .and_then(Value::as_str)
+        .filter(|turn_id| !turn_id.is_empty())
+    else {
+        return Ok(());
+    };
+    let Some(message_id) = payload
+        .get("messageId")
+        .and_then(Value::as_str)
+        .filter(|message_id| !message_id.is_empty())
+    else {
+        return Ok(());
+    };
+    let created_at = payload
+        .get("createdAt")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let streaming = payload
+        .get("streaming")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let exists = conn
+        .query_row(
+            "SELECT 1 FROM projection_turns WHERE thread_id = ?1 AND turn_id = ?2 LIMIT 1",
+            params![thread_id, turn_id],
+            |_| Ok(()),
+        )
+        .is_ok();
+    if exists {
+        conn.execute(
+            "UPDATE projection_turns SET \
+             assistant_message_id = ?3, \
+             state = CASE \
+               WHEN ?4 = 1 AND state NOT IN ('completed', 'error', 'interrupted') THEN 'running' \
+               ELSE state END, \
+             completed_at = CASE \
+               WHEN ?4 = 1 AND state NOT IN ('completed', 'error', 'interrupted') THEN NULL \
+               ELSE completed_at END, \
+             started_at = COALESCE(started_at, ?5), \
+             requested_at = COALESCE(requested_at, ?5) \
+             WHERE thread_id = ?1 AND turn_id = ?2",
+            params![thread_id, turn_id, message_id, streaming as i64, created_at],
+        )
+        .map_err(|e| err(format!("replay assistant turn update: {e}")))?;
+        return Ok(());
+    }
+    conn.execute(
+        "INSERT INTO projection_turns \
+         (thread_id, turn_id, pending_message_id, assistant_message_id, state, \
+          requested_at, started_at, completed_at, started_without_git_workspace, \
+          checkpoint_files_json) \
+         VALUES (?1, ?2, NULL, ?3, 'running', ?4, ?4, NULL, 0, '[]')",
+        params![thread_id, turn_id, message_id, created_at],
+    )
+    .map_err(|e| err(format!("replay assistant turn insert: {e}")))?;
+    Ok(())
+}
+
+fn replay_turn_diff_projection(
+    conn: &Connection,
+    thread_id: &str,
+    payload: &Value,
+    occurred_at: &str,
+) -> Result<(), WsErr> {
+    let Some(turn_id) = payload
+        .get("turnId")
+        .and_then(Value::as_str)
+        .filter(|turn_id| !turn_id.is_empty())
+    else {
+        return Ok(());
+    };
+    let completed_at = payload
+        .get("completedAt")
+        .and_then(Value::as_str)
+        .unwrap_or(occurred_at);
+    let checkpoint_status = payload
+        .get("status")
+        .and_then(Value::as_str)
+        .unwrap_or("missing");
+    let checkpoint_ref = payload
+        .get("checkpointRef")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let files_json = payload
+        .get("files")
+        .cloned()
+        .unwrap_or_else(|| json!([]))
+        .to_string();
+    let assistant_message_id = payload
+        .get("assistantMessageId")
+        .and_then(Value::as_str);
+    let existing: Option<(String,)> = conn
+        .query_row(
+            "SELECT state FROM projection_turns WHERE thread_id = ?1 AND turn_id = ?2",
+            params![thread_id, turn_id],
+            |row| Ok((row.get(0)?,)),
+        )
+        .ok();
+    let is_provider_diff_placeholder =
+        checkpoint_status == "missing" && checkpoint_ref.starts_with("provider-diff:");
+    // The session is the lifecycle authority: checkpoint data captured after
+    // an interrupt/failure must not rewrite that terminal state. Upstream only
+    // treats checkpoint status error as authoritative error evidence; missing
+    // can mean the baseline itself is unavailable, not that the turn failed.
+    let session_settled_state = existing.as_ref().and_then(|(state,)| {
+        (state == "interrupted" || state == "error").then_some(state.as_str())
+    });
+    let next_state = if is_provider_diff_placeholder {
+        existing
+            .as_ref()
+            .map(|(state,)| state.as_str())
+            .unwrap_or("running")
+    } else {
+        session_settled_state.unwrap_or(if checkpoint_status == "error" {
+            "error"
+        } else {
+            "completed"
+        })
+    };
+    conn.execute(
+        "UPDATE projection_turns SET \
+         checkpoint_turn_count = NULL, checkpoint_ref = NULL, checkpoint_status = NULL, \
+         checkpoint_files_json = '[]' \
+         WHERE thread_id = ?1 AND checkpoint_turn_count = ?2 \
+           AND (turn_id IS NULL OR turn_id <> ?3)",
+        params![
+            thread_id,
+            json_to_sql(&payload.get("checkpointTurnCount").cloned().unwrap_or(Value::Null)),
+            turn_id,
+        ],
+    )
+    .map_err(|e| err(format!("replay checkpoint conflict: {e}")))?;
+    if existing.is_some() {
+        conn.execute(
+            "UPDATE projection_turns SET \
+             assistant_message_id = COALESCE(?3, assistant_message_id), \
+             state = ?4, \
+             checkpoint_turn_count = ?5, checkpoint_ref = ?6, checkpoint_status = ?7, \
+             checkpoint_files_json = ?8, \
+             started_at = COALESCE(started_at, ?9), \
+             requested_at = COALESCE(requested_at, ?9), \
+             completed_at = CASE WHEN ?10 = 1 THEN completed_at ELSE ?9 END \
+             WHERE thread_id = ?1 AND turn_id = ?2",
+            params![
+                thread_id,
+                turn_id,
+                assistant_message_id,
+                next_state,
+                json_to_sql(&payload.get("checkpointTurnCount").cloned().unwrap_or(Value::Null)),
+                checkpoint_ref,
+                checkpoint_status,
+                files_json,
+                completed_at,
+                is_provider_diff_placeholder as i64,
+            ],
+        )
+        .map_err(|e| err(format!("replay turn checkpoint update: {e}")))?;
+        return Ok(());
+    }
+    conn.execute(
+        "INSERT INTO projection_turns \
+         (thread_id, turn_id, pending_message_id, assistant_message_id, state, \
+          requested_at, started_at, completed_at, started_without_git_workspace, \
+          checkpoint_turn_count, checkpoint_ref, checkpoint_status, checkpoint_files_json) \
+         VALUES (?1, ?2, NULL, ?3, ?4, ?5, ?5, ?6, 0, ?7, ?8, ?9, ?10)",
+        params![
+            thread_id,
+            turn_id,
+            assistant_message_id,
+            next_state,
+            completed_at,
+            (!is_provider_diff_placeholder).then_some(completed_at),
+            json_to_sql(&payload.get("checkpointTurnCount").cloned().unwrap_or(Value::Null)),
+            checkpoint_ref,
+            checkpoint_status,
+            files_json,
+        ],
+    )
+    .map_err(|e| err(format!("replay turn checkpoint insert: {e}")))?;
+    Ok(())
+}
+
 /// Re-apply one stored event's projection writes. Mirrors exactly what the
 /// dispatch-time writers emit so a replay rebuilds the same read model.
 fn replay_projection_event(
@@ -12570,10 +12928,19 @@ fn replay_projection_event(
             replay_pinned_projection(conn, event_type, stream_id, payload, occurred_at)?;
         }
         "thread.session-set" => {
-            replay_session_projection(conn, stream_id, &pg("session"))?;
+            let session = pg("session");
+            replay_session_projection(conn, stream_id, &session)?;
+            replay_running_session_turn(conn, stream_id, &session, occurred_at)?;
+        }
+        "thread.turn-start-requested" => {
+            replay_turn_start_projection(conn, stream_id, payload, occurred_at)?;
+        }
+        "thread.turn-diff-completed" => {
+            replay_turn_diff_projection(conn, stream_id, payload, occurred_at)?;
         }
         "thread.message-sent" => {
             project_message_sent(conn, stream_id, payload)?;
+            replay_assistant_turn_projection(conn, stream_id, payload)?;
         }
         "thread.activity-appended" => {
             let activity = pg("activity");
@@ -13368,9 +13735,9 @@ mod resume_recovery_tests {
         CrashResumeMessage, ResumeLatestTurn, continued_provider_session_for_start,
         crash_resume_candidate_allowed, crash_resume_turn_id, find_restart_orphaned_tasks,
         finish_usage_limit_recovery, mark_usage_limit_recovery_started,
-        resume_precondition_violation_parts, settle_turn_state_from_session,
-        stale_pending_interaction_activity_command, timeline_pending_request_ids,
-        upsert_session_projection,
+        replay_projection_event, resume_precondition_violation_parts,
+        settle_turn_state_from_session, stale_pending_interaction_activity_command,
+        timeline_pending_request_ids, upsert_session_projection,
     };
     use serde_json::Value;
 
@@ -14142,6 +14509,213 @@ mod resume_recovery_tests {
         assert_eq!(other_instance.provider_thread_id, None);
         assert_eq!(other_instance.provider_session_id, None);
         assert_eq!(other_instance.provider_instance_id.as_deref(), Some("work"));
+    }
+
+
+    fn replay_turn_conn() -> rusqlite::Connection {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE projection_thread_messages (
+              message_id TEXT, thread_id TEXT, turn_id TEXT, role TEXT, text TEXT,
+              is_streaming INTEGER, created_at TEXT, updated_at TEXT,
+              attachments_json TEXT, source TEXT, skills_json TEXT, mentions_json TEXT,
+              dispatch_mode TEXT, dispatch_origin TEXT, starts_new_turn INTEGER,
+              async_user_input_json TEXT,
+              PRIMARY KEY (thread_id, message_id)
+            );
+            CREATE TABLE projection_turns (
+              thread_id TEXT, turn_id TEXT, pending_message_id TEXT,
+              source_proposed_plan_thread_id TEXT, source_proposed_plan_id TEXT,
+              assistant_message_id TEXT, state TEXT, requested_at TEXT,
+              started_at TEXT, completed_at TEXT,
+              started_without_git_workspace INTEGER NOT NULL DEFAULT 0,
+              checkpoint_turn_count INTEGER, checkpoint_ref TEXT,
+              checkpoint_status TEXT, checkpoint_files_json TEXT NOT NULL DEFAULT '[]'
+            );
+            CREATE UNIQUE INDEX projection_turns_turn_id
+              ON projection_turns(thread_id, turn_id);
+            CREATE UNIQUE INDEX projection_turns_checkpoint_count
+              ON projection_turns(thread_id, checkpoint_turn_count)
+              WHERE checkpoint_turn_count IS NOT NULL;
+            CREATE TABLE projection_thread_sessions (
+              thread_id TEXT PRIMARY KEY,
+              status TEXT,
+              provider_name TEXT,
+              provider_session_id TEXT,
+              provider_thread_id TEXT,
+              active_turn_id TEXT,
+              last_error TEXT,
+              updated_at TEXT,
+              runtime_mode TEXT,
+              provider_instance_id TEXT
+            );",
+        )
+        .unwrap();
+        conn
+    }
+
+    #[test]
+    fn replay_rebuilds_turn_lifecycle_from_events() {
+        let conn = replay_turn_conn();
+        replay_projection_event(
+            &conn,
+            "thread.message-sent",
+            "t",
+            &serde_json::json!({
+                "threadId": "t", "messageId": "user-1", "role": "user",
+                "text": "fix it", "streaming": false, "turnId": null,
+                "startsNewTurn": true, "createdAt": BEFORE, "updatedAt": BEFORE,
+            }),
+            1,
+            BEFORE,
+        )
+        .unwrap();
+        replay_projection_event(
+            &conn,
+            "thread.turn-start-requested",
+            "t",
+            &serde_json::json!({
+                "threadId": "t", "messageId": "user-1", "createdAt": BEFORE,
+            }),
+            2,
+            BEFORE,
+        )
+        .unwrap();
+        replay_projection_event(
+            &conn,
+            "thread.session-set",
+            "t",
+            &serde_json::json!({
+                "threadId": "t",
+                "session": {
+                    "status": "running", "providerName": "codex",
+                    "activeTurnId": "turn-1", "lastError": null,
+                    "updatedAt": RECORDED_AT, "runtimeMode": "full-access",
+                },
+            }),
+            3,
+            RECORDED_AT,
+        )
+        .unwrap();
+        replay_projection_event(
+            &conn,
+            "thread.message-sent",
+            "t",
+            &serde_json::json!({
+                "threadId": "t", "messageId": "assistant-1", "role": "assistant",
+                "text": "done", "streaming": false, "turnId": "turn-1",
+                "createdAt": AFTER, "updatedAt": AFTER,
+            }),
+            4,
+            AFTER,
+        )
+        .unwrap();
+        replay_projection_event(
+            &conn,
+            "thread.turn-diff-completed",
+            "t",
+            &serde_json::json!({
+                "threadId": "t", "turnId": "turn-1",
+                "assistantMessageId": "assistant-1", "completedAt": AFTER,
+                "checkpointTurnCount": 1, "checkpointRef": "refs/synara/turn/1",
+                "status": "ready", "files": [{"path": "src/main.rs"}],
+            }),
+            5,
+            AFTER,
+        )
+        .unwrap();
+        replay_projection_event(
+            &conn,
+            "thread.session-set",
+            "t",
+            &serde_json::json!({
+                "threadId": "t",
+                "session": {
+                    "status": "ready", "providerName": "codex",
+                    "activeTurnId": null, "lastError": null,
+                    "updatedAt": AFTER, "runtimeMode": "full-access",
+                },
+            }),
+            6,
+            AFTER,
+        )
+        .unwrap();
+
+        let row: (
+            String,
+            String,
+            String,
+            String,
+            String,
+            Option<String>,
+            i64,
+            String,
+            String,
+        ) = conn
+            .query_row(
+                "SELECT COALESCE(turn_id, ''), COALESCE(pending_message_id, ''),                  COALESCE(assistant_message_id, ''), state, requested_at, completed_at,                  checkpoint_turn_count, checkpoint_ref, checkpoint_status                  FROM projection_turns WHERE thread_id = 't'",
+                [],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                        row.get(5)?,
+                        row.get(6)?,
+                        row.get(7)?,
+                        row.get(8)?,
+                    ))
+                },
+            )
+            .unwrap();
+        assert_eq!(row.0, "turn-1");
+        assert_eq!(row.1, "user-1");
+        assert_eq!(row.2, "assistant-1");
+        assert_eq!(row.3, "completed");
+        assert_eq!(row.4, BEFORE);
+        assert_eq!(row.5.as_deref(), Some(AFTER));
+        assert_eq!(row.6, 1);
+        assert_eq!(row.7, "refs/synara/turn/1");
+        assert_eq!(row.8, "ready");
+    }
+
+    #[test]
+    fn replay_native_steer_turn_start_does_not_open_a_replacement_turn() {
+        let conn = replay_turn_conn();
+        replay_projection_event(
+            &conn,
+            "thread.message-sent",
+            "t",
+            &serde_json::json!({
+                "threadId": "t", "messageId": "steer-1", "role": "user",
+                "text": "also do this", "streaming": false, "turnId": null,
+                "startsNewTurn": false, "createdAt": BEFORE, "updatedAt": BEFORE,
+            }),
+            1,
+            BEFORE,
+        )
+        .unwrap();
+        replay_projection_event(
+            &conn,
+            "thread.turn-start-requested",
+            "t",
+            &serde_json::json!({
+                "threadId": "t", "messageId": "steer-1", "createdAt": BEFORE,
+            }),
+            2,
+            BEFORE,
+        )
+        .unwrap();
+        let count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM projection_turns WHERE thread_id = 't'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 0);
     }
 }
 
