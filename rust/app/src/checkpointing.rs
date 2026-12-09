@@ -139,6 +139,9 @@ fn ref_commit(cwd: &Path, reference: &str) -> Option<String> {
 /// a replacement worktree that reuses the same basename cannot inherit the
 /// removed worktree's checkpoint authority. Moving the checkout preserves it.
 const WORKTREE_INSTANCE_FILE: &str = "synara-worktree-instance-id";
+const WORKTREE_INSTANCE_CREATING_FILE: &str = "synara-worktree-instance-id.creating";
+const WORKTREE_INSTANCE_CREATING_STALE_AFTER: std::time::Duration =
+    std::time::Duration::from_secs(1);
 
 fn git_dir_path(cwd: &Path) -> Option<PathBuf> {
     let git_dir = git_stdout(cwd, &["rev-parse", "--absolute-git-dir"])?;
@@ -180,42 +183,66 @@ fn read_worktree_instance_id(marker: &Path) -> Option<String> {
         .filter(|existing| valid_worktree_instance_id(existing))
 }
 
+fn creating_marker_is_stale(path: &Path) -> bool {
+    std::fs::metadata(path)
+        .and_then(|metadata| metadata.modified())
+        .ok()
+        .and_then(|modified| modified.elapsed().ok())
+        .is_some_and(|age| age >= WORKTREE_INSTANCE_CREATING_STALE_AFTER)
+}
+
 fn worktree_instance_id(cwd: &Path) -> Option<String> {
-    let marker = git_dir_path(cwd)?.join(WORKTREE_INSTANCE_FILE);
-    // `create_new` is the portable atomic primitive (unlike hard links, it
-    // also works on exFAT). Exactly one backend can win creation; losers never
-    // overwrite an empty/partial file because it may be the winner's write in
-    // progress. They briefly wait for the complete UUID instead.
-    for _ in 0..100 {
+    let git_dir = git_dir_path(cwd)?;
+    let marker = git_dir.join(WORKTREE_INSTANCE_FILE);
+    let creating = git_dir.join(WORKTREE_INSTANCE_CREATING_FILE);
+    // Publish through a fixed staging file plus rename. `create_new` chooses
+    // one writer even on filesystems without hard links (for example exFAT);
+    // the final marker only becomes visible after the complete UUID write. A
+    // crash before the rename leaves only the staging file, which never
+    // authenticates a checkpoint and can safely be replaced after a short
+    // stale window. Incomplete final files are foreign/corrupt and are never
+    // deleted or overwritten.
+    for _ in 0..200 {
         if let Some(existing) = read_worktree_instance_id(&marker) {
             return Some(existing);
         }
         if std::fs::symlink_metadata(&marker).is_ok() {
-            std::thread::sleep(std::time::Duration::from_millis(10));
-            continue;
+            return None;
         }
         let id = new_worktree_instance_id();
         let mut file = match std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
-            .open(&marker)
+            .open(&creating)
         {
             Ok(file) => file,
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                if creating_marker_is_stale(&creating) {
+                    let _ = std::fs::remove_file(&creating);
+                } else {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                continue;
+            }
             Err(_) => return None,
         };
-        if file
-            .write_all(format!("{id}\n").as_bytes())
-            .and_then(|_| file.sync_data())
-            .is_err()
-        {
+        if file.write_all(format!("{id}\n").as_bytes()).is_err() {
             drop(file);
-            // This backend won creation, so an incomplete file cannot belong
-            // to a checkpoint yet. Remove it rather than strand the checkout.
-            let _ = std::fs::remove_file(&marker);
+            let _ = std::fs::remove_file(&creating);
             return None;
         }
-        return Some(id);
+        // Durability is best-effort; the rename is what publishes the already
+        // complete contents. Never delete the final marker after publication.
+        let _ = file.sync_data();
+        drop(file);
+        if std::fs::rename(&creating, &marker).is_ok() {
+            return Some(id);
+        }
+        if let Some(existing) = read_worktree_instance_id(&marker) {
+            return Some(existing);
+        }
+        let _ = std::fs::remove_file(&creating);
+        return None;
     }
     None
 }
@@ -1614,6 +1641,39 @@ mod tests {
             .map(|handle| handle.join().unwrap())
             .collect();
         assert_eq!(ids.len(), 1, "competing writers published different ids");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn interrupted_marker_creation_is_replaced() {
+        let dir = temp_repo();
+        let creating = dir
+            .join(".git")
+            .join(WORKTREE_INSTANCE_CREATING_FILE);
+        std::fs::write(&creating, "partial").unwrap();
+        std::thread::sleep(
+            WORKTREE_INSTANCE_CREATING_STALE_AFTER + std::time::Duration::from_millis(100),
+        );
+
+        let id = worktree_instance_id(&dir).expect("replacement instance id");
+
+        assert!(valid_worktree_instance_id(&id), "{id}");
+        assert_eq!(
+            read_worktree_instance_id(&dir.join(".git").join(WORKTREE_INSTANCE_FILE)),
+            Some(id)
+        );
+        assert!(!creating.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn invalid_final_marker_is_preserved() {
+        let dir = temp_repo();
+        let marker = dir.join(".git").join(WORKTREE_INSTANCE_FILE);
+        std::fs::write(&marker, "partial").unwrap();
+
+        assert!(worktree_instance_id(&dir).is_none());
+        assert_eq!(std::fs::read_to_string(&marker).unwrap(), "partial");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
