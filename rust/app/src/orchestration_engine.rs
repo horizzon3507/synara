@@ -11923,6 +11923,26 @@ const META_JSON_COLS: &[(&str, &str)] = &[
     ),
 ];
 
+fn settle_turn_state_from_session(
+    status: &str,
+    active_turn_id: Option<&str>,
+    existing_state: &str,
+) -> Option<&'static str> {
+    if active_turn_id.is_some() && status != "error" {
+        return None;
+    }
+    match status {
+        "error" => Some("error"),
+        "interrupted" | "stopped" => Some("interrupted"),
+        "ready" => Some(match existing_state {
+            "error" => "error",
+            "interrupted" => "interrupted",
+            _ => "completed",
+        }),
+        _ => None,
+    }
+}
+
 fn upsert_session_projection(
     conn: &Connection,
     thread_id: &str,
@@ -11961,6 +11981,53 @@ fn upsert_session_projection(
         ],
     )
     .map_err(|e| err(format!("session projection: {e}")))?;
+
+    let status = session.get("status").and_then(Value::as_str).unwrap_or("");
+    let active_turn_id = session.get("activeTurnId").and_then(Value::as_str);
+    if status != "running" || active_turn_id.is_none() {
+        let open_turns: Vec<(String, String)> = conn
+            .prepare(
+                "SELECT turn_id, state FROM projection_turns \
+                 WHERE thread_id = ?1 AND turn_id IS NOT NULL AND completed_at IS NULL \
+                 ORDER BY requested_at DESC, turn_id DESC",
+            )
+            .and_then(|mut stmt| {
+                let rows = stmt
+                    .query_map(params![thread_id], |row| {
+                        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                    })?
+                    .filter_map(|row| row.ok())
+                    .collect::<Vec<_>>();
+                Ok(rows)
+            })
+            .unwrap_or_default();
+        let selected = active_turn_id
+            .and_then(|turn_id| {
+                open_turns
+                    .iter()
+                    .find(|(open_turn_id, _)| open_turn_id == turn_id)
+            })
+            .or_else(|| open_turns.first());
+        if let Some((turn_id, existing_state)) = selected {
+            if let Some(next_state) =
+                settle_turn_state_from_session(status, active_turn_id, existing_state)
+            {
+                let fallback_updated_at = iso_now_ms();
+                let updated_at = session
+                    .get("updatedAt")
+                    .and_then(Value::as_str)
+                    .unwrap_or(fallback_updated_at.as_str());
+                conn.execute(
+                    "UPDATE projection_turns \
+                     SET state = ?3, started_at = COALESCE(started_at, ?4), \
+                         requested_at = COALESCE(requested_at, ?4), completed_at = ?4 \
+                     WHERE thread_id = ?1 AND turn_id = ?2",
+                    params![thread_id, turn_id, next_state, updated_at],
+                )
+                .map_err(|e| err(format!("settle session turn projection: {e}")))?;
+            }
+        }
+    }
     Ok(())
 }
 
