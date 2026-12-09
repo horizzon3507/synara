@@ -9496,21 +9496,28 @@ fn apply_checkpoint_revert_projection(
         }
     }
 
-    let messages: Vec<(String, String, Option<String>)> = conn
+    let messages: Vec<(String, String, Option<String>, Option<String>)> = conn
         .prepare(
-            "SELECT message_id, role, turn_id FROM projection_thread_messages              WHERE thread_id = ?1 ORDER BY created_at ASC, message_id ASC",
+            "SELECT message_id, role, turn_id, source FROM projection_thread_messages              WHERE thread_id = ?1 ORDER BY created_at ASC, message_id ASC",
         )
         .and_then(|mut stmt| {
             let rows = stmt
                 .query_map(params![thread_id], |row| {
-                    Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+                    Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
                 })?
                 .collect::<Result<Vec<_>, _>>()?;
             Ok(rows)
         })
         .map_err(|e| err(format!("read revert messages: {e}")))?;
-    for (message_id, role, message_turn_id) in &messages {
+    let imported_context = |source: &Option<String>| {
+        matches!(
+            source.as_deref(),
+            Some("imported" | "handoff-import" | "fork-import")
+        )
+    };
+    for (message_id, role, message_turn_id, source) in &messages {
         if role == "system"
+            || imported_context(source)
             || message_turn_id
                 .as_ref()
                 .is_some_and(|turn_id| kept_turn_ids.contains(turn_id))
@@ -9524,8 +9531,10 @@ fn apply_checkpoint_revert_projection(
     for role in ["user", "assistant"] {
         let retained_count = messages
             .iter()
-            .filter(|(message_id, message_role, _)| {
-                message_role == role && retained_message_ids.contains(message_id)
+            .filter(|(message_id, message_role, _, source)| {
+                message_role == role
+                    && !imported_context(source)
+                    && retained_message_ids.contains(message_id)
             })
             .count();
         let missing = usize::try_from(turn_count).unwrap_or(0).saturating_sub(retained_count);
@@ -9533,7 +9542,7 @@ fn apply_checkpoint_revert_projection(
             continue;
         }
         let mut added = 0usize;
-        for (message_id, message_role, message_turn_id) in &messages {
+        for (message_id, message_role, message_turn_id, _) in &messages {
             if added == missing {
                 break;
             }
@@ -9556,7 +9565,7 @@ fn apply_checkpoint_revert_projection(
                 "DELETE FROM projection_thread_messages                  WHERE thread_id = ?1 AND message_id = ?2",
             )
             .map_err(|e| err(format!("prepare revert message delete: {e}")))?;
-        for (message_id, _, _) in &messages {
+        for (message_id, _, _, _) in &messages {
             if !retained_message_ids.contains(message_id) {
                 delete_message
                     .execute(params![thread_id, message_id])
@@ -15010,7 +15019,7 @@ mod checkpoint_revert_projection_tests {
             );
             CREATE TABLE projection_thread_messages (
               thread_id TEXT, message_id TEXT, turn_id TEXT, role TEXT,
-              created_at TEXT, updated_at TEXT, dispatch_origin TEXT
+              created_at TEXT, updated_at TEXT, dispatch_origin TEXT, source TEXT
             );
             CREATE TABLE message_text_chunks (thread_id TEXT, message_id TEXT);
             CREATE TABLE message_text_segments (thread_id TEXT, message_id TEXT);
@@ -15037,11 +15046,11 @@ mod checkpoint_revert_projection_tests {
               ('t', 'turn-1', 'u1', 'a1', 'completed', 't1', 1),
               ('t', 'turn-2', 'u2', 'a2', 'completed', 't2', 2);
              INSERT INTO projection_thread_messages VALUES
-              ('t', 'sys', NULL, 'system', 't0', 't0', NULL),
-              ('t', 'u1', 'turn-1', 'user', 't1', 't1', 'user'),
-              ('t', 'a1', 'turn-1', 'assistant', 't1a', 't1a', NULL),
-              ('t', 'u2', 'turn-2', 'user', 't2', 't2', 'user'),
-              ('t', 'a2', 'turn-2', 'assistant', 't2a', 't2a', NULL);
+              ('t', 'sys', NULL, 'system', 't0', 't0', NULL, 'native'),
+              ('t', 'u1', 'turn-1', 'user', 't1', 't1', 'user', 'native'),
+              ('t', 'a1', 'turn-1', 'assistant', 't1a', 't1a', NULL, 'native'),
+              ('t', 'u2', 'turn-2', 'user', 't2', 't2', 'user', 'native'),
+              ('t', 'a2', 'turn-2', 'assistant', 't2a', 't2a', NULL, 'native');
              INSERT INTO projection_thread_activities VALUES
               ('t', 'turn-1', 'tool.completed', '{}'),
               ('t', 'turn-2', 'approval.requested', '{\"requestId\":\"approval-1\"}'),
@@ -15128,7 +15137,7 @@ mod checkpoint_revert_projection_tests {
             );
             CREATE TABLE projection_thread_messages (
               thread_id TEXT, message_id TEXT, turn_id TEXT, role TEXT,
-              created_at TEXT, updated_at TEXT, dispatch_origin TEXT
+              created_at TEXT, updated_at TEXT, dispatch_origin TEXT, source TEXT
             );
             CREATE TABLE message_text_chunks (thread_id TEXT, message_id TEXT);
             CREATE TABLE message_text_segments (thread_id TEXT, message_id TEXT);
@@ -15155,10 +15164,12 @@ mod checkpoint_revert_projection_tests {
               ('t', 'turn-1', NULL, NULL, 'completed', 't1', 1),
               ('t', 'turn-2', 'u2', 'a2', 'completed', 't2', 2);
              INSERT INTO projection_thread_messages VALUES
-              ('t', 'u-legacy', NULL, 'user', 't0u', 't0u', 'user'),
-              ('t', 'a-legacy', NULL, 'assistant', 't0a', 't0a', NULL),
-              ('t', 'u2', 'turn-2', 'user', 't2u', 't2u', 'user'),
-              ('t', 'a2', 'turn-2', 'assistant', 't2a', 't2a', NULL);",
+              ('t', 'u-import', NULL, 'user', 't00u', 't00u', 'user', 'handoff-import'),
+              ('t', 'a-import', NULL, 'assistant', 't00a', 't00a', NULL, 'handoff-import'),
+              ('t', 'u-legacy', NULL, 'user', 't0u', 't0u', 'user', 'native'),
+              ('t', 'a-legacy', NULL, 'assistant', 't0a', 't0a', NULL, 'native'),
+              ('t', 'u2', 'turn-2', 'user', 't2u', 't2u', 'user', 'native'),
+              ('t', 'a2', 'turn-2', 'assistant', 't2a', 't2a', NULL, 'native');",
         )
         .unwrap();
 
@@ -15172,7 +15183,10 @@ mod checkpoint_revert_projection_tests {
             .unwrap()
             .collect::<Result<Vec<_>, _>>()
             .unwrap();
-        assert_eq!(remaining_messages, vec!["a-legacy", "u-legacy"]);
+        assert_eq!(
+            remaining_messages,
+            vec!["a-import", "u-import", "a-legacy", "u-legacy"]
+        );
     }
 }
 
