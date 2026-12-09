@@ -3723,7 +3723,7 @@ fn thread_turn_start(command: &Map<String, Value>) -> Result<Value, WsErr> {
                 thread_id,
                 start_provider,
                 created_at,
-                s(command, "runtimeMode").unwrap_or_else(|| "full-access".into())
+                runtime_mode.as_str().unwrap_or("full-access")
             ],
         )
         .map_err(|e| err(e.to_string()))?;
