@@ -10849,6 +10849,46 @@ fn prepare_quit_resume(payload: &Value) -> Result<Value, WsErr> {
 // resume record; here we settle them as interrupted so threads do not stay
 // stuck in a running state forever, then `resume_orphaned_turns` starts the
 // eligible automation continuation turns.
+fn stale_pending_interaction_activity_command(
+    thread_id: &str,
+    now: &str,
+    interaction_kind: &str,
+    request_id: &str,
+    lifecycle_generation: Option<&str>,
+) -> Value {
+    let is_approval = interaction_kind == "approval";
+    let request_kind = if is_approval { "approval" } else { "user-input" };
+    let command_key = format!(
+        "restart-reconcile:{thread_id}:{request_kind}:{request_id}:{now}"
+    );
+    let mut payload = Map::new();
+    payload.insert(
+        "detail".into(),
+        json!(format!(
+            "Stale pending {request_kind} request: {request_id}. Provider callback state does not survive app restarts or recovered sessions. Restart the turn to continue."
+        )),
+    );
+    payload.insert("requestId".into(), json!(request_id));
+    if let Some(generation) = lifecycle_generation.filter(|generation| !generation.is_empty()) {
+        payload.insert("lifecycleGeneration".into(), json!(generation));
+    }
+    json!({
+        "type": "thread.activity.append",
+        "commandId": command_key,
+        "threadId": thread_id,
+        "activity": {
+            "id": command_key,
+            "tone": "error",
+            "kind": if is_approval { "provider.approval.respond.failed" } else { "provider.user-input.respond.failed" },
+            "summary": if is_approval { "Provider approval response failed" } else { "Provider user input response failed" },
+            "payload": payload,
+            "turnId": null,
+            "createdAt": now,
+        },
+        "createdAt": now,
+    })
+}
+
 pub fn recover_orphaned_turns() -> (Vec<String>, Vec<String>) {
     let Ok(conn) = open_state_rw() else {
         return (Vec::new(), Vec::new());
@@ -10929,6 +10969,7 @@ pub fn recover_orphaned_turns() -> (Vec<String>, Vec<String>) {
     }
     let mut pending_decision_threads: std::collections::HashSet<String> =
         std::collections::HashSet::new();
+    let mut stale_interactions: Vec<(String, String, String, Option<String>)> = Vec::new();
     for thread_id in &affected_threads {
         let pending_counts: (i64, i64) = conn
             .query_row(
@@ -10946,6 +10987,25 @@ pub fn recover_orphaned_turns() -> (Vec<String>, Vec<String>) {
                 |row| row.get(0),
             )
             .unwrap_or(0);
+        if unsettled_interactions > 0 {
+            if let Ok(mut stmt) = conn.prepare(
+                "SELECT interaction_kind, request_id, lifecycle_generation \
+                 FROM projection_pending_interactions \
+                 WHERE thread_id = ?1 AND status <> 'confirmed'",
+            ) {
+                if let Ok(rows) = stmt.query_map(params![thread_id], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, Option<String>>(2)?,
+                    ))
+                }) {
+                    for row in rows.flatten() {
+                        stale_interactions.push((thread_id.clone(), row.0, row.1, row.2));
+                    }
+                }
+            }
+        }
         if pending_counts.0 > 0 || pending_counts.1 > 0 || unsettled_interactions > 0 {
             pending_decision_threads.insert(thread_id.clone());
         }
@@ -10975,17 +11035,17 @@ pub fn recover_orphaned_turns() -> (Vec<String>, Vec<String>) {
             "UPDATE projection_threads              SET pending_approval_count = 0, pending_user_input_count = 0, updated_at = ?2              WHERE thread_id = ?1                AND (COALESCE(pending_approval_count, 0) > 0 OR COALESCE(pending_user_input_count, 0) > 0)",
             params![thread_id, now],
         );
-        let _ = crate::acp_runner::append_event(
-            &conn,
-            thread_id,
-            "thread.pending-interactions-settled",
+    }
+    drop(conn);
+    for (thread_id, interaction_kind, request_id, lifecycle_generation) in stale_interactions {
+        let command = stale_pending_interaction_activity_command(
+            &thread_id,
             &now,
-            json!({
-                "threadId": thread_id,
-                "reason": "server-restart",
-                "detail": "Pending approvals and inputs were cancelled because Synara restarted.",
-            }),
+            &interaction_kind,
+            &request_id,
+            lifecycle_generation.as_deref(),
         );
+        let _ = thread_activity_append(command.as_object().unwrap());
     }
     (
         affected_threads.into_iter().collect(),
@@ -12199,7 +12259,8 @@ mod resume_recovery_tests {
     use super::{
         CrashResumeMessage, ResumeLatestTurn, continued_provider_session_for_start,
         crash_resume_candidate_allowed, crash_resume_turn_id, resume_precondition_violation_parts,
-        finish_usage_limit_recovery, mark_usage_limit_recovery_started, upsert_session_projection,
+        finish_usage_limit_recovery, mark_usage_limit_recovery_started,
+        stale_pending_interaction_activity_command, upsert_session_projection,
     };
     use serde_json::Value;
 
@@ -12486,6 +12547,57 @@ mod resume_recovery_tests {
         assert_eq!(
             crash_resume_turn_id(&conn, "t").unwrap().as_deref(),
             Some("turn-live")
+        );
+    }
+
+    #[test]
+    fn stale_pending_interaction_activity_matches_upstream_shape() {
+        let command = stale_pending_interaction_activity_command(
+            "thread-1",
+            "2026-01-01T00:00:00.000Z",
+            "userInput",
+            "request-1",
+            Some("generation-1"),
+        );
+        assert_eq!(
+            command.get("commandId").and_then(Value::as_str),
+            Some(
+                "restart-reconcile:thread-1:user-input:request-1:2026-01-01T00:00:00.000Z"
+            )
+        );
+        let activity = command.get("activity").unwrap();
+        assert_eq!(
+            activity.get("kind").and_then(Value::as_str),
+            Some("provider.user-input.respond.failed")
+        );
+        assert_eq!(
+            activity.pointer("/payload/detail").and_then(Value::as_str),
+            Some(
+                "Stale pending user-input request: request-1. Provider callback state does not survive app restarts or recovered sessions. Restart the turn to continue."
+            )
+        );
+        assert_eq!(
+            activity
+                .pointer("/payload/lifecycleGeneration")
+                .and_then(Value::as_str),
+            Some("generation-1")
+        );
+
+        let approval = stale_pending_interaction_activity_command(
+            "thread-1",
+            "now",
+            "approval",
+            "request-2",
+            None,
+        );
+        assert_eq!(
+            approval.pointer("/activity/kind").and_then(Value::as_str),
+            Some("provider.approval.respond.failed")
+        );
+        assert!(
+            approval
+                .pointer("/activity/payload/lifecycleGeneration")
+                .is_none()
         );
     }
 
