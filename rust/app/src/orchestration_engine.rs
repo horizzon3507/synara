@@ -9816,9 +9816,23 @@ fn usage_limit_dispatch(command: &Map<String, Value>) -> Result<Value, WsErr> {
             );
             if let Ok(conn) = open_state_rw() {
                 if let Some(mut recovery) = usage_limit_recovery_state(&conn, &thread_id) {
+                    let settings = crate::server_settings::current();
+                    let policy_still_active = settings
+                        .get("autoResumeAfterUsageLimits")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false)
+                        && recovery
+                            .get("policyEpoch")
+                            .cloned()
+                            .unwrap_or(Value::Null)
+                            == settings
+                                .get("usageLimitRecoveryEpoch")
+                                .cloned()
+                                .unwrap_or(Value::Null);
                     if recovery.get("id").and_then(Value::as_str) == Some(recovery_id.as_str())
                         && recovery.get("state").and_then(Value::as_str) == Some("resuming")
                         && recovery.get("resumedTurnId").is_none()
+                        && policy_still_active
                     {
                         recovery["state"] = json!("waiting");
                         write_usage_limit_recovery_patch(
