@@ -262,7 +262,14 @@ pub(crate) fn diff_refs_with_options(
         return None;
     }
     let mut cmd = Command::new("git");
-    cmd.arg("-C").arg(cwd).args(["diff", "--no-color"]);
+    cmd.arg("-C").arg(cwd).args([
+        "diff",
+        "--patch",
+        "--minimal",
+        "--no-color",
+        "--no-ext-diff",
+        "--no-textconv",
+    ]);
     if ignore_whitespace {
         cmd.arg("--ignore-all-space");
     }
@@ -315,12 +322,12 @@ fn changed_files(cwd: &Path, from_ref: &str, to_ref: &str) -> Vec<Value> {
     let stats = Command::new("git")
         .arg("-C")
         .arg(cwd)
-        .args(["diff", "--numstat", "-z", from_ref, to_ref])
+        .args(["diff", "--numstat", "-z", "--no-ext-diff", "--no-textconv", from_ref, to_ref])
         .output();
     let names = Command::new("git")
         .arg("-C")
         .arg(cwd)
-        .args(["diff", "--name-status", "-z", from_ref, to_ref])
+        .args(["diff", "--name-status", "-z", "--no-ext-diff", "--no-textconv", from_ref, to_ref])
         .output();
     let mut kinds: std::collections::HashMap<String, String> = std::collections::HashMap::new();
     if let Ok(o) = names {
@@ -900,6 +907,47 @@ mod tests {
     }
 
 
+
+
+    #[test]
+    fn checkpoint_diffs_never_invoke_external_diff_tools() {
+        let dir = temp_repo();
+        let marker = dir.join("external-diff-invoked");
+        let script = dir.join("external-diff.sh");
+        std::fs::write(
+            &script,
+            format!("#!/bin/sh
+touch '{}'
+exit 0
+", marker.display()),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let config = Command::new("git")
+            .arg("-C")
+            .arg(&dir)
+            .args(["config", "diff.external", script.to_str().unwrap()])
+            .output()
+            .unwrap();
+        assert!(config.status.success());
+        std::fs::write(dir.join("a.txt"), "two").unwrap();
+        let from = ref_for_turn("t", 1);
+        let to = ref_for_turn("t", 2);
+        capture(&dir, &from).unwrap();
+        std::fs::write(dir.join("a.txt"), "three").unwrap();
+        capture(&dir, &to).unwrap();
+
+        let diff = diff_refs(&dir, &from, &to).unwrap();
+        let _files = changed_files(&dir, &from, &to);
+
+        assert!(diff.contains("three"));
+        assert!(!marker.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn terminal_turn_states_map_to_upstream_checkpoint_statuses() {
