@@ -370,53 +370,100 @@ fn changed_files(cwd: &Path, from_ref: &str, to_ref: &str) -> Vec<Value> {
         .arg(cwd)
         .args(["diff", "--name-status", "-z", "--no-ext-diff", "--no-textconv", from_ref, to_ref])
         .output();
+
+    fn zparts(output: &[u8]) -> Vec<&[u8]> {
+        output
+            .split(|byte| *byte == 0)
+            .filter(|part| !part.is_empty())
+            .collect()
+    }
+    fn utf8(part: &[u8]) -> Option<&str> {
+        std::str::from_utf8(part).ok()
+    }
+
     let mut kinds: std::collections::HashMap<String, String> = std::collections::HashMap::new();
     if let Ok(o) = names {
         if o.status.success() {
-            let parts: Vec<&str> = o
-                .stdout
-                .split(|b| *b == 0)
-                .filter_map(|p| std::str::from_utf8(p).ok())
-                .filter(|p| !p.is_empty())
-                .collect();
-            let mut it = parts.iter();
-            while let Some(status) = it.next() {
-                if let Some(path) = it.next() {
-                    let kind = match status.chars().next() {
-                        Some('A') => "added",
-                        Some('D') => "deleted",
-                        Some('R') => "renamed",
-                        _ => "modified",
-                    };
-                    kinds.insert(path.to_string(), kind.to_string());
+            let parts = zparts(&o.stdout);
+            let mut index = 0;
+            while index < parts.len() {
+                let Some(status) = utf8(parts[index]) else {
+                    index += 1;
+                    continue;
+                };
+                let mut chars = status.chars();
+                let kind = match chars.next() {
+                    Some('A') => "added",
+                    Some('D') => "deleted",
+                    Some('R') => "renamed",
+                    Some('C') => "added",
+                    _ => "modified",
+                };
+                if matches!(chars.next(), Some('R') | Some('C')) || status.starts_with('R') || status.starts_with('C') {
+                    // `-z` rename/copy records are `R100\0old\0new\0`.
+                    if index + 2 >= parts.len() {
+                        break;
+                    }
+                    if let Some(path) = utf8(parts[index + 2]) {
+                        kinds.insert(path.to_string(), kind.to_string());
+                    }
+                    index += 3;
+                } else {
+                    if index + 1 >= parts.len() {
+                        break;
+                    }
+                    if let Some(path) = utf8(parts[index + 1]) {
+                        kinds.insert(path.to_string(), kind.to_string());
+                    }
+                    index += 2;
                 }
             }
         }
     }
+
     match stats {
         Ok(o) if o.status.success() => {
-            let mut out = Vec::new();
-            // With -z each record is NUL-terminated: `<adds>\t<dels>\t<path>\0`.
-            for rec in String::from_utf8_lossy(&o.stdout).split('\0') {
-                if rec.is_empty() {
-                    continue;
-                }
-                let mut cols = rec.splitn(3, '\t');
-                let (Some(adds), Some(dels), Some(path)) = (cols.next(), cols.next(), cols.next())
-                else {
+            let parts = zparts(&o.stdout);
+            let mut rows: Vec<(String, i64, i64)> = Vec::new();
+            let mut index = 0;
+            while index < parts.len() {
+                let Some(header) = utf8(parts[index]) else {
+                    index += 1;
                     continue;
                 };
-                if path.is_empty() {
+                let mut cols = header.splitn(3, '\t');
+                let (Some(adds), Some(dels), Some(path)) = (cols.next(), cols.next(), cols.next())
+                else {
+                    index += 1;
                     continue;
+                };
+                let additions = adds.parse::<i64>().unwrap_or(0);
+                let deletions = dels.parse::<i64>().unwrap_or(0);
+                if !path.is_empty() {
+                    rows.push((path.to_string(), additions, deletions));
+                    index += 1;
+                } else {
+                    // `-z` rename/copy numstat records have an empty path in
+                    // the header, followed by the old and new path fields.
+                    if index + 2 >= parts.len() {
+                        break;
+                    }
+                    if let Some(path) = utf8(parts[index + 2]) {
+                        rows.push((path.to_string(), additions, deletions));
+                    }
+                    index += 3;
                 }
-                out.push(json!({
-                    "path": path,
-                    "additions": adds.parse::<i64>().unwrap_or(0),
-                    "deletions": dels.parse::<i64>().unwrap_or(0),
-                    "kind": kinds.get(path).cloned().unwrap_or_else(|| "modified".to_string()),
-                }));
             }
-            out
+            rows.into_iter()
+                .map(|(path, additions, deletions)| {
+                    json!({
+                        "path": path,
+                        "additions": additions,
+                        "deletions": deletions,
+                        "kind": kinds.get(&path).cloned().unwrap_or_else(|| "modified".to_string()),
+                    })
+                })
+                .collect()
         }
         _ => Vec::new(),
     }
@@ -1302,6 +1349,37 @@ exit 0
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+
+
+    #[test]
+    fn rename_only_live_snapshot_is_published_as_renamed() {
+        let dir = temp_repo();
+        let conn = live_projection_conn();
+        conn.execute(
+            "INSERT INTO projection_turns \
+             (thread_id, turn_id, state, checkpoint_files_json) \
+             VALUES ('t', 'turn', 'running', '[]')",
+            [],
+        )
+        .unwrap();
+        let baseline = ref_for_turn_start("t", "turn");
+        capture(&dir, &baseline).unwrap();
+        std::fs::rename(dir.join("a.txt"), dir.join("renamed.txt")).unwrap();
+
+        assert!(publish_live_turn_snapshot(&conn, &dir, "t", "turn", "rev-rename").unwrap());
+
+        let files: String = conn
+            .query_row(
+                "SELECT checkpoint_files_json FROM projection_turns \
+                 WHERE thread_id = 't' AND turn_id = 'turn'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(files.contains("renamed.txt"), "{files}");
+        assert!(files.contains("renamed"), "{files}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn reverted_live_snapshot_publishes_empty_diff_without_new_checkpoint_commit() {
