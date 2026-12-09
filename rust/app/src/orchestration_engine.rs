@@ -4735,29 +4735,39 @@ fn provider_input_for_thread_turn(
     } else {
         text
     };
+    // Provider-native slash commands must keep their leading slash: wrapping
+    // them in bootstrap context turns them into plain chat text (OpenCode V2
+    // detects commands on the assembled input). Upstream wraps them anyway;
+    // this port deliberately diverges because the upstream behavior breaks
+    // the command channel in sidechat and handoff threads.
+    let bootstraps_apply = !base.trim_start().starts_with('/');
     // Imported handoff transcripts replay into the first provider input while
     // the thread bootstrap is pending, before goal injection so the goal block
     // stays outside `<latest_user_message>` exactly like upstream.
-    let base = match crate::transcript_bootstrap::handoff_bootstrap_input(
-        conn,
-        thread_id,
-        current_message_id,
-        base,
-    ) {
-        Some((wrapped, _handoff)) => {
-            // Unlike upstream this port does not flip bootstrapStatus at
-            // assembly time: validation failures after this point must not
-            // lose the imported transcript on retry. The native-assistant
-            // gate is the authoritative suppressor once the provider answers.
-            wrapped
-        }
-        None => crate::transcript_bootstrap::sidechat_bootstrap_input(
+    let base = if !bootstraps_apply {
+        base.to_string()
+    } else {
+        match crate::transcript_bootstrap::handoff_bootstrap_input(
             conn,
             thread_id,
             current_message_id,
             base,
-        )
-        .unwrap_or_else(|| base.to_string()),
+        ) {
+            Some((wrapped, _handoff)) => {
+                // Unlike upstream this port does not flip bootstrapStatus at
+                // assembly time: validation failures after this point must not
+                // lose the imported transcript on retry. The native-assistant
+                // gate is the authoritative suppressor once the provider answers.
+                wrapped
+            }
+            None => crate::transcript_bootstrap::sidechat_bootstrap_input(
+                conn,
+                thread_id,
+                current_message_id,
+                base,
+            )
+            .unwrap_or_else(|| base.to_string()),
+        }
     };
     with_provider_goal_prompt(conn, thread_id, &base)
 }
