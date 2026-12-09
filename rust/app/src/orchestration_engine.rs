@@ -12548,25 +12548,28 @@ fn replay_turn_diff_projection(
         .ok();
     let is_provider_diff_placeholder =
         checkpoint_status == "missing" && checkpoint_ref.starts_with("provider-diff:");
-    // The session is the lifecycle authority: checkpoint data captured after
-    // an interrupt/failure must not rewrite that terminal state. Upstream only
-    // treats checkpoint status error as authoritative error evidence; missing
-    // can mean the baseline itself is unavailable, not that the turn failed.
+    // Rust captures terminal checkpoints synchronously before journaling the
+    // terminal session-set, so replay sees the diff while the row is still
+    // running. Ready/error checkpoint statuses unambiguously carry the terminal
+    // state, but missing is ambiguous: it is both the interrupted-turn mapping
+    // and the no-baseline outcome for a successful turn. Keep those rows open
+    // so the later terminal session event remains the lifecycle authority.
     let session_settled_state = existing.as_ref().and_then(|(state,)| {
         (state == "interrupted" || state == "error").then_some(state.as_str())
     });
-    let next_state = if is_provider_diff_placeholder {
-        existing
-            .as_ref()
-            .map(|(state,)| state.as_str())
-            .unwrap_or("running")
+    let next_state = if is_provider_diff_placeholder || checkpoint_status == "missing" {
+        session_settled_state.unwrap_or(
+            existing
+                .as_ref()
+                .map(|(state,)| state.as_str())
+                .unwrap_or("running"),
+        )
+    } else if checkpoint_status == "error" {
+        "error"
     } else {
-        session_settled_state.unwrap_or(if checkpoint_status == "error" {
-            "error"
-        } else {
-            "completed"
-        })
+        "completed"
     };
+    let preserves_completion = is_provider_diff_placeholder || checkpoint_status == "missing";
     conn.execute(
         "UPDATE projection_turns SET \
          checkpoint_turn_count = NULL, checkpoint_ref = NULL, checkpoint_status = NULL, \
@@ -12601,7 +12604,7 @@ fn replay_turn_diff_projection(
                 checkpoint_status,
                 files_json,
                 completed_at,
-                is_provider_diff_placeholder as i64,
+                preserves_completion as i64,
             ],
         )
         .map_err(|e| err(format!("replay turn checkpoint update: {e}")))?;
@@ -12619,7 +12622,7 @@ fn replay_turn_diff_projection(
             assistant_message_id,
             next_state,
             completed_at,
-            (!is_provider_diff_placeholder).then_some(completed_at),
+            (!preserves_completion).then_some(completed_at),
             json_to_sql(&payload.get("checkpointTurnCount").cloned().unwrap_or(Value::Null)),
             checkpoint_ref,
             checkpoint_status,
@@ -14679,6 +14682,79 @@ mod resume_recovery_tests {
         assert_eq!(row.6, 1);
         assert_eq!(row.7, "refs/synara/turn/1");
         assert_eq!(row.8, "ready");
+    }
+
+    #[test]
+    fn replay_interrupted_checkpoint_waits_for_terminal_session() {
+        let conn = replay_turn_conn();
+        replay_projection_event(
+            &conn,
+            "thread.turn-start-requested",
+            "t",
+            &serde_json::json!({
+                "threadId": "t", "messageId": "user-1", "createdAt": BEFORE,
+            }),
+            1,
+            BEFORE,
+        )
+        .unwrap();
+        replay_projection_event(
+            &conn,
+            "thread.session-set",
+            "t",
+            &serde_json::json!({
+                "threadId": "t",
+                "session": {
+                    "status": "running", "providerName": "codex",
+                    "activeTurnId": "turn-1", "lastError": null,
+                    "updatedAt": RECORDED_AT, "runtimeMode": "full-access",
+                },
+            }),
+            2,
+            RECORDED_AT,
+        )
+        .unwrap();
+        // Rust journals this checkpoint before the interrupted session-set.
+        // The missing status must not be mistaken for a successful completion.
+        replay_projection_event(
+            &conn,
+            "thread.turn-diff-completed",
+            "t",
+            &serde_json::json!({
+                "threadId": "t", "turnId": "turn-1",
+                "assistantMessageId": "assistant-1", "completedAt": AFTER,
+                "checkpointTurnCount": 1, "checkpointRef": "refs/synara/turn/1",
+                "status": "missing", "files": [],
+            }),
+            3,
+            AFTER,
+        )
+        .unwrap();
+        replay_projection_event(
+            &conn,
+            "thread.session-set",
+            "t",
+            &serde_json::json!({
+                "threadId": "t",
+                "session": {
+                    "status": "interrupted", "providerName": "codex",
+                    "activeTurnId": null, "lastError": null,
+                    "updatedAt": AFTER, "runtimeMode": "full-access",
+                },
+            }),
+            4,
+            AFTER,
+        )
+        .unwrap();
+        let (state, completed_at): (String, Option<String>) = conn
+            .query_row(
+                "SELECT state, completed_at FROM projection_turns                  WHERE thread_id = 't' AND turn_id = 'turn-1'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(state, "interrupted");
+        assert_eq!(completed_at.as_deref(), Some(AFTER));
     }
 
     #[test]
