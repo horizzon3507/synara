@@ -532,6 +532,52 @@ pub(crate) fn capture_turn_checkpoint_with_status(
     let _ = capture_turn_checkpoint_inner(thread_id, turn_id, &root, checkpoint_status);
 }
 
+fn first_turn_start_checkpoint(conn: &Connection, thread_id: &str, root: &Path) -> Option<String> {
+    let first_turn_id: Option<String> = conn
+        .query_row(
+            "SELECT turn_id FROM projection_turns \
+             WHERE thread_id = ?1 AND turn_id IS NOT NULL AND turn_id != '' \
+             ORDER BY rowid LIMIT 1",
+            params![thread_id],
+            |row| row.get::<_, String>(0),
+        )
+        .ok();
+    let first_turn_id = first_turn_id?;
+    let reference = ref_for_turn_start(thread_id, &first_turn_id);
+    checkpoint_ref_exists(root, &reference).then_some(reference)
+}
+
+fn ensure_thread_base_checkpoint(
+    conn: &Connection,
+    root: &Path,
+    thread_id: &str,
+    turn_id: &str,
+    turn_count: i64,
+) {
+    let base_ref = ref_for_turn(thread_id, 0);
+    if checkpoint_ref_exists(root, &base_ref) {
+        return;
+    }
+    if let Some(first_baseline) = first_turn_start_checkpoint(conn, thread_id, root) {
+        let _ = copy_checkpoint_ref(root, &first_baseline, &base_ref);
+        return;
+    }
+
+    // Legacy threads from before immutable submit baselines have no turn-start
+    // ref to copy. Only the first captured checkpoint may use the historical
+    // HEAD-tree fallback; copying a later baseline would erase earlier turns
+    // from the full-thread diff.
+    if turn_count != 1 {
+        return;
+    }
+    let turn_start_ref = ref_for_turn_start(thread_id, turn_id);
+    if checkpoint_ref_exists(root, &turn_start_ref) {
+        let _ = copy_checkpoint_ref(root, &turn_start_ref, &base_ref);
+    } else if head_commit(root).is_some() {
+        let _ = capture_tree_at_head(root, &base_ref);
+    }
+}
+
 fn capture_turn_checkpoint_inner(
     thread_id: &str,
     turn_id: &str,
@@ -577,18 +623,12 @@ fn capture_turn_checkpoint_inner(
     };
 
     // The first turn's immutable submit-time baseline is the canonical
-    // full-thread anchor. Older threads without that ref keep the historical
-    // HEAD-tree fallback.
+    // full-thread anchor. A crash can leave that first turn orphaned after it
+    // already allocated a live checkpoint count, so the anchor lookup must use
+    // the thread's first baseline rather than only the current capture.
     let turn_start_ref = ref_for_turn_start(thread_id, turn_id);
     let turn_start_exists = checkpoint_ref_exists(root, &turn_start_ref);
-    if turn_count == 1 {
-        let base_ref = ref_for_turn(thread_id, 0);
-        if turn_start_exists {
-            let _ = copy_checkpoint_ref(root, &turn_start_ref, &base_ref);
-        } else if head_commit(root).is_some() {
-            let _ = capture_tree_at_head(root, &base_ref);
-        }
-    }
+    ensure_thread_base_checkpoint(&conn, root, thread_id, turn_id, turn_count);
 
     let prev_ref = ref_for_turn(thread_id, turn_count - 1);
     let from_ref = if turn_start_exists {
@@ -1597,6 +1637,35 @@ exit 0
         )
         .unwrap();
         assert_eq!(whitespace_insensitive, "");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn orphaned_first_live_checkpoint_still_supplies_thread_base() {
+        let dir = temp_repo();
+        let conn = live_projection_conn();
+        conn.execute(
+            "INSERT INTO projection_turns \
+             (thread_id, turn_id, state, checkpoint_files_json) \
+             VALUES ('t', 'first', 'interrupted', '[]'), \
+                    ('t', 'next', 'running', '[]')",
+            [],
+        )
+        .unwrap();
+        let first_baseline = ref_for_turn_start("t", "first");
+        capture(&dir, &first_baseline).unwrap();
+        let next_baseline = ref_for_turn_start("t", "next");
+        std::fs::write(dir.join("a.txt"), "orphaned edit").unwrap();
+        capture(&dir, &next_baseline).unwrap();
+
+        ensure_thread_base_checkpoint(&conn, &dir, "t", "next", 2);
+
+        let base_ref = ref_for_turn("t", 0);
+        assert_eq!(
+            ref_commit(&dir, &base_ref),
+            ref_commit(&dir, &first_baseline),
+            "base must be the first turn baseline, not the second turn baseline"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
