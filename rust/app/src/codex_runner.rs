@@ -2083,6 +2083,9 @@ for line in sys.stdin:
         emit({{"jsonrpc": "2.0", "id": rid, "result": {{"turn": {{"id": "turn-" + str(count)}}}}}})
         if count <= 2:
             emit({{"jsonrpc": "2.0", "method": "turn/completed", "params": {{}}}})
+    elif method == "turn/interrupt" and rid is not None:
+        emit({{"jsonrpc": "2.0", "id": rid, "result": {{}}}})
+        emit({{"jsonrpc": "2.0", "method": "turn/aborted", "params": {{}}}})
     elif rid is not None:
         emit({{"jsonrpc": "2.0", "id": rid, "result": {{}}}})
 "#,
@@ -2238,6 +2241,54 @@ exec python3 '{}' \"$@\"
             .and_then(|raw| raw.trim().parse::<usize>().ok())
             .unwrap_or(0);
         assert_eq!(count, 3, "goal continuation did not chain exactly once");
+        crate::orchestration_engine::handle(
+            "orchestration.dispatchCommand",
+            &serde_json::json!({
+                "type": "thread.turn.interrupt",
+                "commandId": crate::orchestration_engine::uuid_v4(),
+                "threadId": "goal-thread-1",
+                "createdAt": crate::orchestration_engine::iso_now_ms_pub(),
+            }),
+        )
+        .unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let settled = crate::orchestration_engine::open_state_rw()
+                .ok()
+                .and_then(|conn| {
+                    conn.query_row(
+                        "SELECT COUNT(1) FROM projection_thread_sessions \
+                         WHERE thread_id = 'goal-thread-1' AND active_turn_id IS NULL \
+                           AND status NOT IN ('starting', 'running')",
+                        [],
+                        |row| row.get::<_, i64>(0),
+                    )
+                    .ok()
+                })
+                .unwrap_or(0)
+                > 0;
+            if settled || std::time::Instant::now() >= deadline {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        assert!(
+            crate::orchestration_engine::open_state_rw()
+                .ok()
+                .and_then(|conn| {
+                    conn.query_row(
+                        "SELECT COUNT(1) FROM projection_thread_sessions \
+                         WHERE thread_id = 'goal-thread-1' AND active_turn_id IS NULL \
+                           AND status NOT IN ('starting', 'running')",
+                        [],
+                        |row| row.get::<_, i64>(0),
+                    )
+                    .ok()
+                })
+                .unwrap_or(0)
+                > 0,
+            "goal continuation provider session did not settle before test cleanup"
+        );
         let log = std::fs::read_to_string(&log_path).unwrap_or_default();
         let lines = log.lines().collect::<Vec<_>>();
         assert_eq!(lines.len(), 3, "unexpected turn/start log: {log}");
