@@ -3726,7 +3726,7 @@ fn thread_turn_start(command: &Map<String, Value>) -> Result<Value, WsErr> {
             || crate::acp_runner::supports_provider(provider)
     });
     let provider_text =
-        provider_input_for_thread_turn(&conn, &thread_id, &text, initial_goal_started);
+        provider_input_for_thread_turn(&conn, &thread_id, &text, initial_goal_started, Some(&message_id));
     if provider_text.len() > PROVIDER_SEND_TURN_MAX_INPUT_CHARS {
         if active_thread_goal(&conn, &thread_id).is_some() {
             return Err(err(
@@ -4728,13 +4728,38 @@ fn provider_input_for_thread_turn(
     thread_id: &str,
     text: &str,
     initial_goal_started: bool,
+    current_message_id: Option<&str>,
 ) -> String {
     let base = if initial_goal_started {
         goal_continuation_input()
     } else {
         text
     };
-    with_provider_goal_prompt(conn, thread_id, base)
+    // Imported handoff transcripts replay into the first provider input while
+    // the thread bootstrap is pending, before goal injection so the goal block
+    // stays outside `<latest_user_message>` exactly like upstream.
+    let base = match crate::transcript_bootstrap::handoff_bootstrap_input(
+        conn,
+        thread_id,
+        current_message_id,
+        base,
+    ) {
+        Some((wrapped, mut handoff)) => {
+            // Upstream flips bootstrapStatus to completed through a journaled
+            // thread.meta.update once the bootstrapped input dispatches. This
+            // port flips the projection directly at assembly time: the native
+            // assistant gate is the authoritative suppressor on retries, so
+            // the deviation only matters when validation rejects the input.
+            handoff["bootstrapStatus"] = json!("completed");
+            let _ = conn.execute(
+                "UPDATE projection_threads SET handoff_json = ?2 WHERE thread_id = ?1",
+                params![thread_id, handoff.to_string()],
+            );
+            wrapped
+        }
+        None => base.to_string(),
+    };
+    with_provider_goal_prompt(conn, thread_id, &base)
 }
 
 /// Thread retention sweep, port of upstream threadRetention.ts: threads
@@ -6130,7 +6155,7 @@ pub(crate) fn continue_queued_turn(thread_id: &str) {
     }
     let initial_goal_started = initial_goal_started_at.is_some();
     let provider_text =
-        provider_input_for_thread_turn(&conn, thread_id, &text, initial_goal_started);
+        provider_input_for_thread_turn(&conn, thread_id, &text, initial_goal_started, Some(&message_id));
     if provider_text.len() > PROVIDER_SEND_TURN_MAX_INPUT_CHARS {
         let detail = if active_thread_goal(&conn, thread_id).is_some() {
             "The latest message is too long to include the persistent thread goal. Shorten the message and retry."
@@ -9228,7 +9253,7 @@ fn dispatch_queued(command: &Map<String, Value>) -> Result<Value, WsErr> {
                 .get("initialGoalStartedAt")
                 .is_some_and(|value| !value.is_null());
             let provider_text =
-                provider_input_for_thread_turn(&conn, &thread_id, &text, initial_goal_started);
+                provider_input_for_thread_turn(&conn, &thread_id, &text, initial_goal_started, Some(&message_id));
             let pname = provider.clone().expect("supported provider");
             if crate::codex_runner::supports_provider(&pname) {
                 crate::codex_runner::start_turn(thread_id.clone(), message_id, provider_text, cwd);
@@ -15417,7 +15442,7 @@ mod goal_mode_tests {
         )
         .unwrap();
 
-        let input = provider_input_for_thread_turn(&conn, "t", "fix the parser", false);
+        let input = provider_input_for_thread_turn(&conn, "t", "fix the parser", false, None);
         assert!(input.starts_with("<synara_goal>\n"));
         assert!(input.contains("ship &lt;release&gt; &amp; &quot;docs&quot;"));
         assert!(input.ends_with("\n\nfix the parser"));
@@ -15429,7 +15454,7 @@ mod goal_mode_tests {
         )
         .unwrap();
         assert_eq!(
-            provider_input_for_thread_turn(&conn, "t", "fix the parser", false),
+            provider_input_for_thread_turn(&conn, "t", "fix the parser", false, None),
             "fix the parser"
         );
     }
@@ -15447,7 +15472,7 @@ mod goal_mode_tests {
         )
         .unwrap();
 
-        let input = provider_input_for_thread_turn(&conn, "t", "/goal finish the migration", true);
+        let input = provider_input_for_thread_turn(&conn, "t", "/goal finish the migration", true, None);
         assert!(input.contains("Continue working toward the active thread goal."));
         assert!(input.contains("call synara_set_thread_goal with achieved: true"));
         assert!(input.contains("call synara_set_thread_goal with blocked: true"));

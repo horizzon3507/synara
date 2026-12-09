@@ -82,21 +82,23 @@ struct PriorMessage {
 /// Messages before `current_message_id` eligible for replay into a restarted
 /// provider session: user/assistant, settled, non-empty, in chronological
 /// order. Matches upstream `listPriorTranscriptMessages`.
-fn list_prior_transcript_messages(
+fn list_bootstrap_messages(
     conn: &Connection,
     thread_id: &str,
     current_message_id: Option<&str>,
+    source: Option<&str>,
 ) -> Vec<PriorMessage> {
     let mut stmt = match conn.prepare(
         "SELECT message_id, role, text FROM projection_thread_messages \
          WHERE thread_id = ?1 AND is_streaming = 0 AND role IN ('user', 'assistant') \
+           AND (?2 IS NULL OR source = ?2) \
          ORDER BY created_at ASC, message_id ASC",
     ) {
         Ok(stmt) => stmt,
         Err(_) => return Vec::new(),
     };
     let rows = stmt
-        .query_map(params![thread_id], |row| {
+        .query_map(params![thread_id, source], |row| {
             Ok((
                 row.get::<_, String>(0)?,
                 row.get::<_, String>(1)?,
@@ -158,7 +160,20 @@ pub(crate) fn build_prior_transcript_bootstrap(
     current_message_id: Option<&str>,
     max_chars: usize,
 ) -> Option<String> {
-    let messages = list_prior_transcript_messages(conn, thread_id, current_message_id);
+    let messages = list_bootstrap_messages(conn, thread_id, current_message_id, None);
+    build_imported_messages_bootstrap(conn, thread_id, &messages, PRIOR_TRANSCRIPT_INTRO, max_chars)
+}
+
+/// Shared port of upstream `buildImportedMessagesBootstrap`: newest
+/// earlier-message summaries that fit the remaining budget, then the most
+/// recent messages in full-ish form.
+fn build_imported_messages_bootstrap(
+    conn: &Connection,
+    thread_id: &str,
+    messages: &[PriorMessage],
+    intro: &str,
+    max_chars: usize,
+) -> Option<String> {
     if messages.is_empty() {
         return None;
     }
@@ -169,7 +184,7 @@ pub(crate) fn build_prior_transcript_bootstrap(
     let recent_messages = &messages[split..];
     let (title, branch, worktree_path) = thread_bootstrap_header(conn, thread_id);
     let mut sections: Vec<String> = vec![
-        PRIOR_TRANSCRIPT_INTRO.to_string(),
+        intro.to_string(),
         format!("Original conversation title: {title}"),
     ];
     if let Some(branch) = branch.filter(|value| !value.is_empty()) {
@@ -239,12 +254,16 @@ pub(crate) fn build_prior_transcript_bootstrap(
     Some(truncate_text(&joined, max_chars))
 }
 
-/// Upstream `wrapProviderContext` for prior transcripts uses the
-/// `thread_context` tag and always wraps the latest user message.
-pub(crate) fn wrap_prior_transcript_context(context_text: &str, message_text: &str) -> String {
+/// Upstream `wrapProviderContext`: context tag around the replayed transcript,
+/// then the latest user message in its own tags.
+fn wrap_provider_context(tag: &str, context_text: &str, message_text: &str) -> String {
     format!(
-        "<thread_context>\n{context_text}\n</thread_context>\n\n<latest_user_message>\n{message_text}\n</latest_user_message>"
+        "<{tag}>\n{context_text}\n</{tag}>\n\n<latest_user_message>\n{message_text}\n</latest_user_message>"
     )
+}
+
+pub(crate) fn wrap_prior_transcript_context(context_text: &str, message_text: &str) -> String {
+    wrap_provider_context("thread_context", context_text, message_text)
 }
 
 /// Compose the provider input for a turn whose native session was restarted
@@ -284,6 +303,79 @@ pub(crate) fn with_prior_transcript_bootstrap(
     wrap_prior_transcript_context(&context, text)
 }
 
+/// Imported handoff messages replay into the first prompt of a handed-off
+/// thread while its bootstrap is still pending. Mirrors upstream
+/// `buildHandoffBootstrapText` + the reactor's `handoff_context` wrapping.
+pub(crate) fn handoff_bootstrap_input(
+    conn: &Connection,
+    thread_id: &str,
+    current_message_id: Option<&str>,
+    text: &str,
+) -> Option<(String, serde_json::Value)> {
+    let handoff_json: Option<String> = conn
+        .query_row(
+            "SELECT handoff_json FROM projection_threads WHERE thread_id = ?1",
+            params![thread_id],
+            |row| row.get(0),
+        )
+        .ok()
+        .flatten();
+    let handoff = handoff_json
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())?;
+    if handoff.get("bootstrapStatus").and_then(serde_json::Value::as_str) != Some("pending") {
+        return None;
+    }
+    // Upstream suppresses the imported-context replay once the provider has
+    // answered natively before this message: the session no longer needs it.
+    let native_before_boundary: i64 = if let Some(boundary) = current_message_id {
+        conn.query_row(
+            "SELECT COUNT(*) FROM projection_thread_messages AS outer_messages \
+             WHERE outer_messages.thread_id = ?1 AND outer_messages.role = 'assistant' \
+               AND outer_messages.is_streaming = 0 \
+               AND outer_messages.source IN ('native', 'async-user-input') \
+               AND EXISTS (
+                 SELECT 1 FROM projection_thread_messages AS boundary_row
+                 WHERE boundary_row.thread_id = ?1 AND boundary_row.message_id = ?2
+                   AND (outer_messages.created_at < boundary_row.created_at
+                     OR (outer_messages.created_at = boundary_row.created_at
+                       AND outer_messages.message_id < boundary_row.message_id))
+               )",
+            params![thread_id, boundary],
+            |row| row.get(0),
+        )
+        .unwrap_or(0)
+    } else {
+        conn.query_row(
+            "SELECT COUNT(*) FROM projection_thread_messages \
+             WHERE thread_id = ?1 AND role = 'assistant' AND is_streaming = 0 \
+               AND source IN ('native', 'async-user-input')",
+            params![thread_id],
+            |row| row.get(0),
+        )
+        .unwrap_or(0)
+    };
+    if native_before_boundary > 0 {
+        return None;
+    }
+    let source_provider = handoff
+        .get("sourceProvider")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("the previous provider");
+    let messages = list_bootstrap_messages(conn, thread_id, current_message_id, Some("handoff-import"));
+    let wrapped_empty_len = wrap_provider_context("handoff_context", "", "").len();
+    let available = crate::orchestration_engine::PROVIDER_SEND_TURN_MAX_INPUT_CHARS
+        .saturating_sub(wrapped_empty_len + text.len() + 1000);
+    if available == 0 {
+        return None;
+    }
+    let intro = format!("This conversation was handed off from {source_provider}.");
+    let context = build_imported_messages_bootstrap(conn, thread_id, &messages, &intro, available)?;
+    Some((
+        wrap_provider_context("handoff_context", &context, text),
+        handoff,
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -296,7 +388,7 @@ mod tests {
             );
             CREATE TABLE projection_thread_messages (
               thread_id TEXT, message_id TEXT, role TEXT, text TEXT,
-              is_streaming INTEGER, created_at TEXT
+              is_streaming INTEGER, created_at TEXT, source TEXT
             );",
         )
         .unwrap();
@@ -310,7 +402,7 @@ mod tests {
 
     fn insert_message(conn: &Connection, id: &str, role: &str, text: &str, created: &str) {
         conn.execute(
-            "INSERT INTO projection_thread_messages VALUES ('t', ?1, ?2, ?3, 0, ?4)",
+            "INSERT INTO projection_thread_messages VALUES ('t', ?1, ?2, ?3, 0, ?4, 'native')",
             params![id, role, text, created],
         )
         .unwrap();
@@ -374,6 +466,70 @@ mod tests {
         let conn = conn_with_messages();
         let input = with_prior_transcript_bootstrap(&conn, "t", None, "hello");
         assert_eq!(input, "hello");
+    }
+
+    fn conn_with_handoff_thread() -> Connection {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE projection_threads (
+              thread_id TEXT PRIMARY KEY, title TEXT, branch TEXT, worktree_path TEXT,
+              handoff_json TEXT
+            );
+            CREATE TABLE projection_thread_messages (
+              thread_id TEXT, message_id TEXT, role TEXT, text TEXT,
+              is_streaming INTEGER, created_at TEXT, source TEXT
+            );",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO projection_threads VALUES              ('t', 'Handed off thread', NULL, NULL,               '{\"sourceThreadId\":\"src\",\"sourceProvider\":\"claude\",\"bootstrapStatus\":\"pending\"}')",
+            [],
+        )
+        .unwrap();
+        conn
+    }
+
+    fn insert_sourced(conn: &Connection, id: &str, role: &str, text: &str, created: &str, source: &str) {
+        conn.execute(
+            "INSERT INTO projection_thread_messages VALUES ('t', ?1, ?2, ?3, 0, ?4, ?5)",
+            params![id, role, text, created, source],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn pending_handoff_wraps_imported_transcript() {
+        let conn = conn_with_handoff_thread();
+        insert_sourced(&conn, "h1", "user", "original ask", "t1", "handoff-import");
+        insert_sourced(&conn, "h2", "assistant", "original answer", "t2", "handoff-import");
+        let (wrapped, _) = handoff_bootstrap_input(&conn, "t", Some("new-1"), "continue here").unwrap();
+        assert!(wrapped.starts_with("<handoff_context>\n"));
+        assert!(wrapped.contains("This conversation was handed off from claude."));
+        assert!(wrapped.contains("original ask") && wrapped.contains("original answer"));
+        assert!(wrapped.contains("<latest_user_message>\ncontinue here\n</latest_user_message>"));
+    }
+
+    #[test]
+    fn native_assistant_before_boundary_suppresses_handoff_bootstrap() {
+        let conn = conn_with_handoff_thread();
+        insert_sourced(&conn, "h1", "user", "original ask", "t1", "handoff-import");
+        insert_sourced(&conn, "n1", "assistant", "native answer", "t2", "native");
+        insert_sourced(&conn, "new-1", "user", "continue", "t3", "native");
+        assert!(handoff_bootstrap_input(&conn, "t", Some("new-1"), "continue").is_none());
+    }
+
+    #[test]
+    fn completed_handoff_bootstrap_does_not_reapply() {
+        let conn = conn_with_handoff_thread();
+        conn.execute(
+            "UPDATE projection_threads SET handoff_json = \
+             '{\"sourceThreadId\":\"src\",\"sourceProvider\":\"claude\",\"bootstrapStatus\":\"completed\"}' \
+             WHERE thread_id = 't'",
+            [],
+        )
+        .unwrap();
+        insert_sourced(&conn, "h1", "user", "original ask", "t1", "handoff-import");
+        assert!(handoff_bootstrap_input(&conn, "t", None, "continue").is_none());
     }
 
     #[test]
