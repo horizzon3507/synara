@@ -3040,7 +3040,7 @@ fn fail_queued_turn_start_before_dispatch(
                     "providerName": provider,
                     "activeTurnId": null,
                     "runtimeMode": runtime_mode,
-                    "lastError": detail,
+                    "lastError": null,
                     "updatedAt": now,
                 }
             }),
@@ -11306,11 +11306,10 @@ pub fn recover_orphaned_turns() -> (Vec<String>, Vec<String>) {
             Ok(rows)
         })
         .unwrap_or_default();
-    let detail = "Synara restarted while this turn was running.";
     for (thread_id, runtime_mode, provider_name) in &stuck_sessions {
         let _ = conn.execute(
-            "UPDATE projection_thread_sessions              SET status = 'interrupted', active_turn_id = NULL, last_error = ?2, updated_at = ?3              WHERE thread_id = ?1",
-            params![thread_id, detail, now],
+            "UPDATE projection_thread_sessions              SET status = 'interrupted', active_turn_id = NULL, last_error = NULL, updated_at = ?2              WHERE thread_id = ?1",
+            params![thread_id, now],
         );
         affected_threads.insert(thread_id.clone());
         let _ = crate::acp_runner::append_event(
@@ -11326,12 +11325,42 @@ pub fn recover_orphaned_turns() -> (Vec<String>, Vec<String>) {
                     "providerName": provider_name,
                     "activeTurnId": null,
                     "runtimeMode": runtime_mode,
-                    "lastError": detail,
+                    "lastError": null,
                     "updatedAt": now,
                 },
             }),
         );
     }
+    for thread_id in &affected_threads {
+        let streaming_messages: Vec<(String, Option<String>)> = conn
+            .prepare(
+                "SELECT message_id, turn_id FROM projection_thread_messages \
+                 WHERE thread_id = ?1 AND role = 'assistant' AND is_streaming = 1",
+            )
+            .and_then(|mut stmt| {
+                let rows = stmt
+                    .query_map(params![thread_id], |row| {
+                        Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
+                    })?
+                    .filter_map(|row| row.ok())
+                    .collect::<Vec<_>>();
+                Ok(rows)
+            })
+            .unwrap_or_default();
+        for (message_id, turn_id) in streaming_messages {
+            let command_id = format!("restart-reconcile-message:{thread_id}:{message_id}:{now}");
+            let mut command = Map::new();
+            command.insert("commandId".into(), json!(command_id));
+            command.insert("threadId".into(), json!(thread_id));
+            command.insert("messageId".into(), json!(message_id));
+            if let Some(turn_id) = turn_id {
+                command.insert("turnId".into(), json!(turn_id));
+            }
+            command.insert("createdAt".into(), json!(now));
+            let _ = assistant_message_event(&command, false);
+        }
+    }
+
     let mut pending_decision_threads: std::collections::HashSet<String> =
         std::collections::HashSet::new();
     let mut stale_interactions: Vec<(String, String, String, Option<String>)> = Vec::new();
@@ -11414,7 +11443,7 @@ pub fn recover_orphaned_turns() -> (Vec<String>, Vec<String>) {
             json!({
                 "threadId": thread_id,
                 "reason": "server-restart",
-                "detail": detail,
+                "detail": "Synara restarted while this turn was running.",
             }),
         );
         // Upstream startupTurnReconciliation also settles the durable pending
