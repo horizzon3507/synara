@@ -28,7 +28,10 @@ fn err(message: impl Into<String>) -> WsErr {
 
 const REFS_PREFIX: &str = "refs/synara/checkpoints";
 const DIFF_MAX_OUTPUT_BYTES: usize = 10_000_000;
-const LIVE_TURN_DIFF_POLL: std::time::Duration = std::time::Duration::from_millis(2000);
+// Upstream throttles item-completion live captures to a 3s trailing window.
+// This port polls because provider item completion is not normalized across
+// runners yet; keep the same cadence instead of scanning large worktrees faster.
+const LIVE_TURN_DIFF_POLL: std::time::Duration = std::time::Duration::from_millis(3000);
 
 // Terminal captures are synchronous so they are ordered before queued work.
 // Live snapshots use the same process-wide mutex and re-check turn state after
