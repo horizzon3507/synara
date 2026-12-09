@@ -4744,17 +4744,11 @@ fn provider_input_for_thread_turn(
         current_message_id,
         base,
     ) {
-        Some((wrapped, mut handoff)) => {
-            // Upstream flips bootstrapStatus to completed through a journaled
-            // thread.meta.update once the bootstrapped input dispatches. This
-            // port flips the projection directly at assembly time: the native
-            // assistant gate is the authoritative suppressor on retries, so
-            // the deviation only matters when validation rejects the input.
-            handoff["bootstrapStatus"] = json!("completed");
-            let _ = conn.execute(
-                "UPDATE projection_threads SET handoff_json = ?2 WHERE thread_id = ?1",
-                params![thread_id, handoff.to_string()],
-            );
+        Some((wrapped, _handoff)) => {
+            // Unlike upstream this port does not flip bootstrapStatus at
+            // assembly time: validation failures after this point must not
+            // lose the imported transcript on retry. The native-assistant
+            // gate is the authoritative suppressor once the provider answers.
             wrapped
         }
         None => base.to_string(),

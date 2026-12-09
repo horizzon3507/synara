@@ -327,7 +327,47 @@ pub(crate) fn handoff_bootstrap_input(
     }
     // Upstream suppresses the imported-context replay once the provider has
     // answered natively before this message: the session no longer needs it.
-    let native_before_boundary: i64 = if let Some(boundary) = current_message_id {
+    if native_assistant_before_boundary(conn, thread_id, current_message_id) {
+        return None;
+    }
+    let source_provider = handoff
+        .get("sourceProvider")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("the previous provider");
+    let messages = list_bootstrap_messages(conn, thread_id, current_message_id, Some("handoff-import"));
+    let wrapped_empty_len = wrap_provider_context("handoff_context", "", "").len();
+    let available = crate::orchestration_engine::PROVIDER_SEND_TURN_MAX_INPUT_CHARS
+        .saturating_sub(wrapped_empty_len + text.len() + 1000);
+    if available == 0 {
+        return None;
+    }
+    let intro = format!("This conversation was handed off from {source_provider}.");
+    let context = build_imported_messages_bootstrap(conn, thread_id, &messages, &intro, available)?;
+    Some((
+        wrap_provider_context("handoff_context", &context, text),
+        handoff,
+    ))
+}
+
+fn native_assistant_before_boundary(
+    conn: &Connection,
+    thread_id: &str,
+    current_message_id: Option<&str>,
+) -> bool {
+    // Provider input is assembled before the dispatching message commits, so
+    // the boundary row usually does not exist yet; every stored row precedes
+    // it in that case, matching upstream's array-position comparison.
+    let boundary_exists = current_message_id.is_some_and(|boundary| {
+        conn.query_row(
+            "SELECT COUNT(*) FROM projection_thread_messages WHERE thread_id = ?1 AND message_id = ?2",
+            params![thread_id, boundary],
+            |row| row.get::<_, i64>(0),
+        )
+        .unwrap_or(0)
+            > 0
+    });
+    let count: i64 = if boundary_exists {
+        let boundary = current_message_id.unwrap();
         conn.query_row(
             "SELECT COUNT(*) FROM projection_thread_messages AS outer_messages \
              WHERE outer_messages.thread_id = ?1 AND outer_messages.role = 'assistant' \
@@ -354,26 +394,7 @@ pub(crate) fn handoff_bootstrap_input(
         )
         .unwrap_or(0)
     };
-    if native_before_boundary > 0 {
-        return None;
-    }
-    let source_provider = handoff
-        .get("sourceProvider")
-        .and_then(serde_json::Value::as_str)
-        .unwrap_or("the previous provider");
-    let messages = list_bootstrap_messages(conn, thread_id, current_message_id, Some("handoff-import"));
-    let wrapped_empty_len = wrap_provider_context("handoff_context", "", "").len();
-    let available = crate::orchestration_engine::PROVIDER_SEND_TURN_MAX_INPUT_CHARS
-        .saturating_sub(wrapped_empty_len + text.len() + 1000);
-    if available == 0 {
-        return None;
-    }
-    let intro = format!("This conversation was handed off from {source_provider}.");
-    let context = build_imported_messages_bootstrap(conn, thread_id, &messages, &intro, available)?;
-    Some((
-        wrap_provider_context("handoff_context", &context, text),
-        handoff,
-    ))
+    count > 0
 }
 
 #[cfg(test)]
