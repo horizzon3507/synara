@@ -273,12 +273,34 @@ fn load_checkpoints(turns: &[Value]) -> Vec<Value> {
         if get(t, "checkpointTurnCount").is_null() && get(t, "checkpointStatus").is_null() {
             continue;
         }
+        // Match upstream checkpoint hydration: live rows have no completion
+        // timestamp yet, so their summary falls back to start/request time.
+        // Rows without the required ref/id/time are incomplete projections and
+        // must not make the whole thread snapshot fail contract decoding.
+        let completed_at = ["completedAt", "startedAt", "requestedAt"]
+            .iter()
+            .map(|key| get(t, key))
+            .find(|value| !value.is_null());
+        let turn_id = get(t, "turnId");
+        let checkpoint_ref = get(t, "checkpointRef");
+        let status = get(t, "checkpointStatus");
+        let (Some(completed_at), false, false, false) = (
+            completed_at,
+            turn_id.is_null(),
+            checkpoint_ref.is_null(),
+            status.is_null(),
+        ) else {
+            continue;
+        };
+        let files = get(t, "checkpointFiles");
+        let files = if files.is_null() { json!([]) } else { files.clone() };
         out.push(json!({
-            "turnId": get(t, "turnId"),
-            "files": get(t, "checkpointFiles"),
+            "turnId": turn_id,
+            "checkpointRef": checkpoint_ref,
+            "files": files,
             "startedAt": get(t, "startedAt"),
-            "completedAt": get(t, "completedAt"),
-            "status": get(t, "checkpointStatus"),
+            "completedAt": completed_at,
+            "status": status,
             "assistantMessageId": get(t, "assistantMessageId"),
             "checkpointTurnCount": get(t, "checkpointTurnCount"),
         }));
@@ -1007,4 +1029,28 @@ pub fn search_threads(payload: &Value) -> Result<Value, WsErr> {
         }));
     }
     Ok(json!({ "matches": matches }))
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn live_checkpoint_summaries_include_ref_and_fallback_time() {
+        let checkpoints = load_checkpoints(&[json!({
+            "turnId": "turn-1",
+            "checkpointRef": "provider-diff:rev-1",
+            "checkpointFiles": [],
+            "requestedAt": "2026-01-01T00:00:00.000Z",
+            "startedAt": "2026-01-01T00:00:01.000Z",
+            "completedAt": null,
+            "checkpointStatus": "missing",
+            "assistantMessageId": null,
+            "checkpointTurnCount": 1,
+        })]);
+        assert_eq!(checkpoints.len(), 1);
+        assert_eq!(checkpoints[0]["checkpointRef"], "provider-diff:rev-1");
+        assert_eq!(checkpoints[0]["completedAt"], "2026-01-01T00:00:01.000Z");
+    }
 }
