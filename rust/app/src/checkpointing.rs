@@ -801,6 +801,25 @@ fn publish_live_turn_snapshot(
     let Some(current_tree) = write_worktree_tree(root)? else {
         return Ok(false);
     };
+    if let Some(previous) = previous_revision {
+        let previous_ref = ref_for_turn_live(thread_id, turn_id, previous);
+        let previous_tree = git_stdout(
+            root,
+            [
+                "rev-parse",
+                "--verify",
+                "--quiet",
+                &format!("{previous_ref}^{{tree}}"),
+            ]
+            .as_slice(),
+        );
+        if previous_tree.as_deref() == Some(current_tree.as_str()) {
+            // Polling is only the trigger, not a reason to emit a new event:
+            // an unchanged tree would otherwise spam subscribers and allocate
+            // fresh immutable refs for the same snapshot every interval.
+            return Ok(false);
+        }
+    }
     let baseline_tree = git_stdout(
         root,
         [
@@ -1423,6 +1442,35 @@ exit 0
         )
         .unwrap();
         assert!(diff.contains("live edit"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unchanged_live_tree_does_not_publish_duplicate_events() {
+        let dir = temp_repo();
+        let conn = live_projection_conn();
+        conn.execute(
+            "INSERT INTO projection_turns \
+             (thread_id, turn_id, state, checkpoint_files_json) \
+             VALUES ('t', 'turn', 'running', '[]')",
+            [],
+        )
+        .unwrap();
+        let baseline = ref_for_turn_start("t", "turn");
+        capture(&dir, &baseline).unwrap();
+        std::fs::write(dir.join("a.txt"), "live edit").unwrap();
+        assert!(publish_live_turn_snapshot(&conn, &dir, "t", "turn", "rev-1").unwrap());
+
+        assert!(!publish_live_turn_snapshot(&conn, &dir, "t", "turn", "rev-2").unwrap());
+
+        assert!(!checkpoint_ref_exists(
+            &dir,
+            &ref_for_turn_live("t", "turn", "rev-2")
+        ));
+        let events: i64 = conn
+            .query_row("SELECT COUNT(*) FROM orchestration_events", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(events, 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
