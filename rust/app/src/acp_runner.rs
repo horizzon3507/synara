@@ -5051,8 +5051,24 @@ fn run_turn(
         let t_id = turn_id.clone();
         let approval_tool_calls = rpc.approval_ctx.as_ref().map(|ctx| ctx.tool_calls.clone());
         let attachments = crate::provider_attachments::message_attachments(thread_id, message_id)?;
-        let prompt_text = crate::provider_attachments::append_file_attachments_prompt_block(
+    // A session id different from the stored cursor means session/load fell
+    // back to session/new: replay the prior transcript into the fresh session.
+    let native_resume_failed =
+        stored_session.as_deref().is_some_and(|sid| sid != session_id_out);
+    let text = if native_resume_failed
+        && !crate::transcript_bootstrap::is_native_command_candidate(text)
+    {
+        std::borrow::Cow::Owned(crate::transcript_bootstrap::with_prior_transcript_bootstrap(
+            &conn,
+            thread_id,
+            Some(message_id),
             text,
+        ))
+    } else {
+        std::borrow::Cow::Borrowed(text)
+    };
+        let prompt_text = crate::provider_attachments::append_file_attachments_prompt_block(
+            &text,
             &attachments,
             false,
         );
