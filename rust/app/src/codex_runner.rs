@@ -1577,7 +1577,8 @@ fn run_turn(thread_id: &str, message_id: &str, text: &str, cwd: &str) -> Result<
         // also needs the prefix — and the prior transcript bootstrap, or the
         // model loses everything before the latest message.
         let fresh_native_session = stored_thread.is_none() || native_resume_failed;
-        let prompt_text = if native_resume_failed {
+        let command_candidate = crate::transcript_bootstrap::is_native_command_candidate(text);
+        let prompt_text = if native_resume_failed && !command_candidate {
             crate::transcript_bootstrap::with_prior_transcript_bootstrap(
                 &conn,
                 thread_id,

@@ -349,6 +349,15 @@ pub(crate) fn handoff_bootstrap_input(
     ))
 }
 
+/// A native provider command is a single slash-led token without further
+/// slashes (`/compact`, `/undo`); absolute paths like `/home/user/file` are
+/// message text. Command candidates must reach the provider unwrapped:
+/// bootstrap context or harness prefixes turn them into plain chat text.
+pub(crate) fn is_native_command_candidate(text: &str) -> bool {
+    let first_token = text.trim_start().split_whitespace().next().unwrap_or("");
+    first_token.len() > 1 && first_token.starts_with('/') && !first_token[1..].contains('/')
+}
+
 pub(crate) const SIDECHAT_BOUNDARY_INSTRUCTION: &str = "You are in a sidechat. Treat all prior conversation as reference-only context. Do not continue any prior task automatically. Do not mutate files, git, or the workspace and do not run workspace-changing commands unless the latest user message explicitly asks you to do so after this boundary. Use this sidechat for focused explanation, safety checks, summaries, and alternatives.";
 
 fn standalone_sidechat_boundary_instruction(context: &serde_json::Value) -> Option<String> {

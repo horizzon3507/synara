@@ -1401,7 +1401,12 @@ fn run_turn(thread_id: &str, message_id: &str, text: &str, cwd: &str) -> Result<
     };
 
     let fresh_native_session = stored_session.is_none() || native_resume_failed;
-    let prompt_text = if native_resume_failed {
+    // Native slash commands must reach the CLI unwrapped even on a fresh or
+    // recovered session: any prefix turns them into plain chat text.
+    let command_candidate = crate::transcript_bootstrap::is_native_command_candidate(text);
+    let prompt_text = if command_candidate {
+        text.to_string()
+    } else if native_resume_failed {
         let bootstrapped = crate::transcript_bootstrap::with_prior_transcript_bootstrap(
             &conn,
             thread_id,
