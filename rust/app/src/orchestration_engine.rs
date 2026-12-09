@@ -11332,6 +11332,40 @@ pub fn recover_orphaned_turns() -> (Vec<String>, Vec<String>) {
         );
     }
     for thread_id in &affected_threads {
+        let latest_revert_lifecycle: Option<String> = conn
+            .query_row(
+                "SELECT kind FROM projection_thread_activities \
+                 WHERE thread_id = ?1 \
+                   AND kind IN ('checkpoint.revert.started', 'checkpoint.revert.succeeded', 'checkpoint.revert.failed') \
+                 ORDER BY COALESCE(sequence, -1) DESC, created_at DESC, activity_id DESC LIMIT 1",
+                params![thread_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .unwrap_or(None);
+        if latest_revert_lifecycle.as_deref() == Some("checkpoint.revert.started") {
+            let command_id = format!("restart-reconcile-checkpoint-revert:{thread_id}:{now}");
+            let mut command = Map::new();
+            command.insert("commandId".into(), json!(command_id.clone()));
+            command.insert("threadId".into(), json!(thread_id));
+            command.insert(
+                "activity".into(),
+                json!({
+                    "id": command_id,
+                    "tone": "error",
+                    "kind": "checkpoint.revert.failed",
+                    "summary": "Checkpoint revert failed",
+                    "payload": {"detail": "Checkpoint revert was interrupted by a server restart."},
+                    "turnId": null,
+                    "createdAt": now,
+                }),
+            );
+            command.insert("createdAt".into(), json!(now));
+            let _ = thread_activity_append(&command);
+        }
+    }
+
+    for thread_id in &affected_threads {
         let streaming_messages: Vec<(String, Option<String>)> = conn
             .prepare(
                 "SELECT message_id, turn_id FROM projection_thread_messages \
