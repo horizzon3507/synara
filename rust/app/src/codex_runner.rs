@@ -997,7 +997,19 @@ pub fn prewarm_thread(thread_id: &str) -> Result<bool, WsErr> {
             open_params["experimentalRawEvents"] = json!(false);
             ("thread/start", open_params)
         };
-        let open_res = rpc.call(open_method, open_params)?;
+        let open_res = match rpc.call(open_method, open_params.clone()) {
+            Ok(res) => res,
+            Err(e) if open_method == "thread/resume" && recoverable_thread_resume_error(&e) => {
+                let mut fresh = open_params;
+                if let Some(obj) = fresh.as_object_mut() {
+                    obj.remove("threadId");
+                    obj.remove("excludeTurns");
+                }
+                fresh["experimentalRawEvents"] = json!(false);
+                rpc.call("thread/start", fresh)?
+            }
+            Err(e) => return Err(e),
+        };
         open_res
             .pointer("/thread/id")
             .and_then(Value::as_str)
@@ -1077,6 +1089,27 @@ pub fn compact_thread(thread_id: &str) -> Result<bool, WsErr> {
         crate::parked_lru::register(thread_id, "codex");
     }
     result
+}
+
+/// Upstream `RECOVERABLE_THREAD_RESUME_ERROR_SNIPPETS`: the rollout is gone
+/// or never existed in this Codex home, so the manager starts a fresh native
+/// thread instead of failing the turn. The error text must name the failed
+/// resume call so unrelated provider failures do not silently fork history.
+fn recoverable_thread_resume_error(error: &WsErr) -> bool {
+    let normalized = error.0.to_lowercase();
+    if !normalized.contains("thread/resume") {
+        return false;
+    }
+    [
+        "not found",
+        "no rollout found",
+        "missing thread",
+        "no such thread",
+        "unknown thread",
+        "does not exist",
+    ]
+    .iter()
+    .any(|snippet| normalized.contains(snippet))
 }
 
 fn unsupported_codex_method(error: &WsErr, method: &str) -> bool {
@@ -1461,6 +1494,7 @@ fn run_turn(thread_id: &str, message_id: &str, text: &str, cwd: &str) -> Result<
     let mut final_usage: Option<Value> = None;
     let mut usage_limit_error = false;
     let mut provider_turn_accepted = false;
+    let mut native_resume_failed = false;
     let result = (|| -> Result<String, WsErr> {
         let provider_thread_id = if let Some(reused) = reused_thread.clone() {
             reused
@@ -1506,7 +1540,23 @@ fn run_turn(thread_id: &str, message_id: &str, text: &str, cwd: &str) -> Result<
                 open_params["experimentalRawEvents"] = json!(false);
                 ("thread/start", open_params)
             };
-            let open_res = rpc.call(open_method, open_params)?;
+            let open_res = match rpc.call(open_method, open_params.clone()) {
+                Ok(res) => res,
+                Err(e) if open_method == "thread/resume" && recoverable_thread_resume_error(&e) => {
+                    // The stored rollout no longer exists in this Codex home.
+                    // Upstream falls back to a fresh native thread and replays
+                    // the prior Synara transcript into the first new prompt.
+                    let mut fresh = open_params;
+                    if let Some(obj) = fresh.as_object_mut() {
+                        obj.remove("threadId");
+                        obj.remove("excludeTurns");
+                    }
+                    fresh["experimentalRawEvents"] = json!(false);
+                    native_resume_failed = true;
+                    rpc.call("thread/start", fresh)?
+                }
+                Err(e) => return Err(e),
+            };
             open_res
                 .pointer("/thread/id")
                 .and_then(Value::as_str)
@@ -1523,10 +1573,28 @@ fn run_turn(thread_id: &str, message_id: &str, text: &str, cwd: &str) -> Result<
 
         // Fresh sessions get the host policy + browser routing rules
         // prepended to the first prompt; resumed threads already carry it.
-        let prompt_text = if stored_thread.is_none() {
-            format!("{}{}", crate::harness_policy::first_prompt_prefix(), text)
+        // A fallback after a failed resume mints a fresh native thread, so it
+        // also needs the prefix — and the prior transcript bootstrap, or the
+        // model loses everything before the latest message.
+        let fresh_native_session = stored_thread.is_none() || native_resume_failed;
+        let prompt_text = if native_resume_failed {
+            crate::transcript_bootstrap::with_prior_transcript_bootstrap(
+                &conn,
+                thread_id,
+                Some(message_id),
+                text,
+            )
         } else {
             text.to_string()
+        };
+        let prompt_text = if fresh_native_session {
+            format!(
+                "{}{}",
+                crate::harness_policy::first_prompt_prefix(),
+                prompt_text
+            )
+        } else {
+            prompt_text
         };
         let attachments = crate::provider_attachments::message_attachments(thread_id, message_id)?;
         let prompt_text = crate::provider_attachments::append_file_attachments_prompt_block(

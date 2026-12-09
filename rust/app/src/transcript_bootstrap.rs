@@ -1,0 +1,385 @@
+//! Prior-transcript bootstrap for provider sessions restarted without native
+//! conversation state, ported from upstream `orchestration/handoff.ts` and
+//! `ProviderCommandReactor.ts`. When a native resume fails and a fresh provider
+//! thread is minted, the first new user message must carry the prior Synara
+//! transcript or the model loses all context.
+
+use rusqlite::{params, Connection};
+
+pub(crate) const RECENT_MESSAGE_COUNT: usize = 6;
+pub(crate) const EARLIER_MESSAGE_CHAR_LIMIT: usize = 320;
+pub(crate) const RECENT_MESSAGE_CHAR_LIMIT: usize = 2400;
+// Hard ceiling for any bootstrap transcript: it replays as one uncached user
+// message, so long threads must drop their oldest summaries rather than grow.
+pub(crate) const BOOTSTRAP_TRANSCRIPT_CHAR_BUDGET: usize = 32_000;
+
+pub(crate) const PRIOR_TRANSCRIPT_INTRO: &str = "This provider session may have been restarted without native conversation state. Use this prior Synara transcript as context for the latest user message.";
+
+fn normalize_message_text(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    let mut last_was_blank = false;
+    for line in value.lines() {
+        let trimmed_end = line.trim_end();
+        if trimmed_end.is_empty() {
+            if last_was_blank {
+                continue;
+            }
+            last_was_blank = true;
+        } else {
+            last_was_blank = false;
+        }
+        out.push_str(trimmed_end);
+        out.push('\n');
+    }
+    out.trim().to_string()
+}
+
+fn truncate_text(value: &str, max_chars: usize) -> String {
+    if value.chars().count() <= max_chars {
+        return value.to_string();
+    }
+    let mut byte_end = 0usize;
+    let mut count = 0usize;
+    for (index, ch) in value.char_indices() {
+        if count >= max_chars.saturating_sub(3) {
+            break;
+        }
+        byte_end = index + ch.len_utf8();
+        count += 1;
+    }
+    format!("{}...", value[..byte_end].trim_end())
+}
+
+fn role_label(role: &str) -> &'static str {
+    if role == "assistant" {
+        "Assistant"
+    } else {
+        "User"
+    }
+}
+
+fn earlier_summary_header(omitted_count: usize) -> String {
+    if omitted_count > 0 {
+        format!(
+            "Earlier conversation summary ({} older {} omitted to fit the context budget):",
+            omitted_count,
+            if omitted_count == 1 {
+                "message"
+            } else {
+                "messages"
+            }
+        )
+    } else {
+        "Earlier conversation summary:".to_string()
+    }
+}
+
+struct PriorMessage {
+    role: String,
+    text: String,
+}
+
+/// Messages before `current_message_id` eligible for replay into a restarted
+/// provider session: user/assistant, settled, non-empty, in chronological
+/// order. Matches upstream `listPriorTranscriptMessages`.
+fn list_prior_transcript_messages(
+    conn: &Connection,
+    thread_id: &str,
+    current_message_id: Option<&str>,
+) -> Vec<PriorMessage> {
+    let mut stmt = match conn.prepare(
+        "SELECT message_id, role, text FROM projection_thread_messages \
+         WHERE thread_id = ?1 AND is_streaming = 0 AND role IN ('user', 'assistant') \
+         ORDER BY created_at ASC, message_id ASC",
+    ) {
+        Ok(stmt) => stmt,
+        Err(_) => return Vec::new(),
+    };
+    let rows = stmt
+        .query_map(params![thread_id], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })
+        .map(|rows| rows.filter_map(Result::ok).collect::<Vec<_>>())
+        .unwrap_or_default();
+    let boundary = current_message_id
+        .and_then(|id| rows.iter().position(|(message_id, _, _)| message_id == id))
+        .unwrap_or(rows.len());
+    rows.into_iter()
+        .take(boundary)
+        .filter(|(_, _, text)| !text.trim().is_empty())
+        .map(|(_, role, text)| PriorMessage { role, text })
+        .collect()
+}
+
+fn thread_bootstrap_header(
+    conn: &Connection,
+    thread_id: &str,
+) -> (String, Option<String>, Option<String>) {
+    conn.query_row(
+        "SELECT title, branch, worktree_path FROM projection_threads WHERE thread_id = ?1",
+        params![thread_id],
+        |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, Option<String>>(1)?,
+                row.get::<_, Option<String>>(2)?,
+            ))
+        },
+    )
+    .unwrap_or_else(|_| (String::new(), None, None))
+}
+
+struct RenderedMessage {
+    text: String,
+}
+
+fn render_message(message: &PriorMessage, limit: usize, earlier: bool) -> RenderedMessage {
+    let normalized = normalize_message_text(&message.text);
+    let prefix = if earlier {
+        format!("- {}: ", role_label(&message.role))
+    } else {
+        format!("{}:\n", role_label(&message.role))
+    };
+    RenderedMessage {
+        text: format!("{}{}", prefix, truncate_text(&normalized, limit)),
+    }
+}
+
+/// Port of upstream `buildImportedMessagesBootstrap` for prior transcripts:
+/// newest earlier-message summaries that fit the remaining budget, then the
+/// most recent messages in full-ish form.
+pub(crate) fn build_prior_transcript_bootstrap(
+    conn: &Connection,
+    thread_id: &str,
+    current_message_id: Option<&str>,
+    max_chars: usize,
+) -> Option<String> {
+    let messages = list_prior_transcript_messages(conn, thread_id, current_message_id);
+    if messages.is_empty() {
+        return None;
+    }
+
+    let max_chars = max_chars.min(BOOTSTRAP_TRANSCRIPT_CHAR_BUDGET);
+    let split = messages.len().saturating_sub(RECENT_MESSAGE_COUNT);
+    let earlier_messages = &messages[..split];
+    let recent_messages = &messages[split..];
+    let (title, branch, worktree_path) = thread_bootstrap_header(conn, thread_id);
+    let mut sections: Vec<String> = vec![
+        PRIOR_TRANSCRIPT_INTRO.to_string(),
+        format!("Original conversation title: {title}"),
+    ];
+    if let Some(branch) = branch.filter(|value| !value.is_empty()) {
+        sections.push(format!("Git branch: {branch}"));
+    }
+    if let Some(worktree) = worktree_path.filter(|value| !value.is_empty()) {
+        sections.push(format!("Worktree path: {worktree}"));
+    }
+
+    let recent: Vec<RenderedMessage> = recent_messages
+        .iter()
+        .map(|message| render_message(message, RECENT_MESSAGE_CHAR_LIMIT, false))
+        .collect();
+    let recent_header = "Most recent imported messages:";
+    let recent_section_length = recent_header.len()
+        + 1
+        + recent
+            .iter()
+            .enumerate()
+            .map(|(index, message)| message.text.len() + usize::from(index > 0) * 2)
+            .sum::<usize>();
+
+    let mut assembled = sections.join("\n\n");
+    if !earlier_messages.is_empty() {
+        let mut remaining = max_chars
+            .saturating_sub(sections.iter().map(|section| section.len() + 2).sum::<usize>())
+            .saturating_sub(recent_section_length + 2);
+        // Reserve space for the omission header up front so accepted summary
+        // lines can never push the assembled section past `remaining`.
+        remaining = remaining.saturating_sub(earlier_summary_header(earlier_messages.len()).len() + 1);
+        let mut summary_lines: Vec<RenderedMessage> = Vec::new();
+        for message in earlier_messages.iter().rev() {
+            let line = render_message(message, EARLIER_MESSAGE_CHAR_LIMIT, true);
+            if remaining < line.text.len() + 1 {
+                break;
+            }
+            remaining -= line.text.len() + 1;
+            summary_lines.push(line);
+        }
+        summary_lines.reverse();
+        let omitted_count = earlier_messages.len() - summary_lines.len();
+        let header = earlier_summary_header(omitted_count);
+        if summary_lines.is_empty() {
+            assembled.push_str(&format!("\n\n{header}"));
+        } else {
+            let lines = summary_lines
+                .iter()
+                .map(|line| line.text.as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
+            assembled.push_str(&format!("\n\n{header}\n{lines}"));
+        }
+    }
+
+    if recent.is_empty() {
+        assembled.push_str(&format!("\n\n{recent_header}"));
+    } else {
+        let recent_text = recent
+            .iter()
+            .map(|message| message.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        assembled.push_str(&format!("\n\n{recent_header}\n{recent_text}"));
+    }
+
+    let joined = assembled.trim().to_string();
+    Some(truncate_text(&joined, max_chars))
+}
+
+/// Upstream `wrapProviderContext` for prior transcripts uses the
+/// `thread_context` tag and always wraps the latest user message.
+pub(crate) fn wrap_prior_transcript_context(context_text: &str, message_text: &str) -> String {
+    format!(
+        "<thread_context>\n{context_text}\n</thread_context>\n\n<latest_user_message>\n{message_text}\n</latest_user_message>"
+    )
+}
+
+/// Compose the provider input for a turn whose native session was restarted
+/// without conversation state. The goal/debug prompt prefix, when present,
+/// must stay outside `<latest_user_message>`, so it is split off and
+/// re-prepended after wrapping.
+pub(crate) fn with_prior_transcript_bootstrap(
+    conn: &Connection,
+    thread_id: &str,
+    current_message_id: Option<&str>,
+    text: &str,
+) -> String {
+    let wrapped_empty_len = wrap_prior_transcript_context("", "").len();
+    let available = crate::orchestration_engine::PROVIDER_SEND_TURN_MAX_INPUT_CHARS
+        .saturating_sub(wrapped_empty_len + text.len() + 1000);
+    if available == 0 {
+        return text.to_string();
+    }
+    let Some(context) =
+        build_prior_transcript_bootstrap(conn, thread_id, current_message_id, available)
+    else {
+        return text.to_string();
+    };
+    // `with_provider_goal_prompt` emits `<synara_goal>...</synara_goal>\n\n`
+    // ahead of the user text; upstream injects goal prompts around the whole
+    // bootstrapped input instead, so split the prefix off and re-apply it.
+    if text.starts_with("<synara_goal>") {
+        if let Some(end) = text.find("</synara_goal>\n\n") {
+            let split = end + "</synara_goal>\n\n".len();
+            let (goal_prefix, body) = text.split_at(split);
+            return format!(
+                "{goal_prefix}{}",
+                wrap_prior_transcript_context(&context, body)
+            );
+        }
+    }
+    wrap_prior_transcript_context(&context, text)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn conn_with_messages() -> Connection {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE projection_threads (
+              thread_id TEXT PRIMARY KEY, title TEXT, branch TEXT, worktree_path TEXT
+            );
+            CREATE TABLE projection_thread_messages (
+              thread_id TEXT, message_id TEXT, role TEXT, text TEXT,
+              is_streaming INTEGER, created_at TEXT
+            );",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO projection_threads VALUES ('t', 'Fix the parser', 'main', '/wt/parser')",
+            [],
+        )
+        .unwrap();
+        conn
+    }
+
+    fn insert_message(conn: &Connection, id: &str, role: &str, text: &str, created: &str) {
+        conn.execute(
+            "INSERT INTO projection_thread_messages VALUES ('t', ?1, ?2, ?3, 0, ?4)",
+            params![id, role, text, created],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn bootstrap_replays_recent_messages_before_the_boundary() {
+        let conn = conn_with_messages();
+        insert_message(&conn, "m1", "user", "first request", "t1");
+        insert_message(&conn, "m2", "assistant", "first answer", "t2");
+        insert_message(&conn, "m3", "user", "latest request", "t3");
+
+        let text = build_prior_transcript_bootstrap(&conn, "t", Some("m3"), 32_000).unwrap();
+        assert!(text.contains(PRIOR_TRANSCRIPT_INTRO));
+        assert!(text.contains("Original conversation title: Fix the parser"));
+        assert!(text.contains("Git branch: main"));
+        assert!(text.contains("Worktree path: /wt/parser"));
+        assert!(text.contains("User:\nfirst request"));
+        assert!(text.contains("Assistant:\nfirst answer"));
+        assert!(!text.contains("latest request"));
+    }
+
+    #[test]
+    fn bootstrap_summarizes_earlier_messages_and_omits_oldest_on_budget() {
+        let conn = conn_with_messages();
+        for index in 0..20 {
+            insert_message(
+                &conn,
+                &format!("m{index}"),
+                if index % 2 == 0 { "user" } else { "assistant" },
+                &format!("content {index}"),
+                &format!("t{index:02}"),
+            );
+        }
+        let full = build_prior_transcript_bootstrap(&conn, "t", None, 32_000).unwrap();
+        assert!(full.contains("Earlier conversation summary:"));
+        assert!(full.contains("- Assistant: content 13"));
+        assert!(full.contains("Most recent imported messages:"));
+
+        let tight = build_prior_transcript_bootstrap(&conn, "t", None, 700).unwrap();
+        assert!(tight.len() <= 700 + 3);
+        assert!(tight.contains("omitted to fit the context budget"));
+    }
+
+    #[test]
+    fn wrap_keeps_goal_prefix_outside_the_latest_user_message() {
+        let conn = conn_with_messages();
+        insert_message(&conn, "m1", "user", "earlier work", "t1");
+        let input = with_prior_transcript_bootstrap(
+            &conn,
+            "t",
+            Some("m2"),
+            "<synara_goal>\nship it\n</synara_goal>\n\ndo the next step",
+        );
+        assert!(input.starts_with("<synara_goal>\nship it\n</synara_goal>\n\n<thread_context>"));
+        assert!(input.contains("<latest_user_message>\ndo the next step\n</latest_user_message>"));
+    }
+
+    #[test]
+    fn no_prior_messages_returns_input_unchanged() {
+        let conn = conn_with_messages();
+        let input = with_prior_transcript_bootstrap(&conn, "t", None, "hello");
+        assert_eq!(input, "hello");
+    }
+
+    #[test]
+    fn truncation_is_unicode_safe() {
+        let truncated = truncate_text(&"é".repeat(100), 10);
+        assert!(truncated.ends_with("..."));
+        assert!(truncated.chars().count() <= 10);
+    }
+}

@@ -2904,7 +2904,7 @@ pub(crate) fn thread_create(command: &Map<String, Value>) -> Result<Value, WsErr
     Ok(json!({ "sequence": sequence }))
 }
 
-const PROVIDER_SEND_TURN_MAX_INPUT_CHARS: usize = 120_000;
+pub(crate) const PROVIDER_SEND_TURN_MAX_INPUT_CHARS: usize = 120_000;
 
 fn project_thread_created(conn: &Connection, p: &Map<String, Value>) -> Result<(), WsErr> {
     let g = |k: &str| p.get(k).cloned().unwrap_or(Value::Null);
