@@ -1743,7 +1743,16 @@ fn run_turn(thread_id: &str, message_id: &str, text: &str, cwd: &str) -> Result<
                     ) {
                         expired_login_seen = true;
                     }
-                    if !text_out.is_empty() {
+                    // The expired-login error text is an internal transport
+                    // failure, not reply content: a recovered turn must not
+                    // keep "API Error: 401" in the transcript, and upstream
+                    // treats the message as a retry signal only.
+                    let expired_error = expired_login_seen
+                        && is_expired_login_error(
+                            v.get("error").and_then(Value::as_str),
+                            &text_out,
+                        );
+                    if !text_out.is_empty() && !expired_error {
                         if let Ok(c) = open_state_rw() {
                             let _ = append_assistant_text(
                                 &c,
