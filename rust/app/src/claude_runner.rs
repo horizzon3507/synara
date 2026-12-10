@@ -186,7 +186,34 @@ fn claude_login_refreshable() -> bool {
 /// CLI validates and rotates its own stored token through its own ACL, so
 /// Synara never reads, copies, or replays any credential; Claude Code re-reads
 /// the stored token after a 401, which is what makes the in-place retry work.
-fn refresh_claude_login() {
+/// Shared instance environment application, matching spawn_claude: an
+/// isolated profile owns a separate credential store, so anything validating
+/// the login on the thread's behalf must target the same store.
+fn apply_claude_instance_env(command: &mut Command, instance_id: Option<&str>) {
+    let settings = crate::server_settings::current();
+    if let Some(instance) =
+        crate::provider_instances::resolve_instance(&settings, instance_id, Some("claudeAgent"))
+    {
+        for (key, value) in crate::provider_instances::instance_start_environment(&instance) {
+            command.env(key, value);
+        }
+        if !instance.is_default
+            && crate::provider_instances::instance_home_path(&instance).is_none()
+        {
+            let userdata = crate::todo::state_dir();
+            let home = crate::claude_environment::isolated_home_path(
+                &userdata,
+                Some(&instance.instance_id),
+            );
+            let _ = std::fs::create_dir_all(&home);
+            for (key, value) in crate::claude_environment::home_environment(&home) {
+                command.env(key, value);
+            }
+        }
+    }
+}
+
+fn refresh_claude_login(instance_id: Option<&str>) {
     let binary = claude_binary();
     let mut command = Command::new(&binary);
     command
@@ -195,6 +222,7 @@ fn refresh_claude_login() {
         .stdout(Stdio::null())
         .stderr(Stdio::null());
     crate::provider_env::sanitize_claude_child(&mut command);
+    apply_claude_instance_env(&mut command, instance_id);
     let Ok(mut child) = command.spawn() else {
         return;
     };
@@ -952,27 +980,7 @@ fn spawn_claude(
     // per-account configuration always wins over ambient filtering. A
     // non-default instance without an explicit home is forced into its
     // isolated provider home, upstream `buildClaudeInstanceProcessEnv`.
-    let settings = crate::server_settings::current();
-    if let Some(instance) =
-        crate::provider_instances::resolve_instance(&settings, instance_id, Some("claudeAgent"))
-    {
-        for (key, value) in crate::provider_instances::instance_start_environment(&instance) {
-            command.env(key, value);
-        }
-        if !instance.is_default
-            && crate::provider_instances::instance_home_path(&instance).is_none()
-        {
-            let userdata = crate::todo::state_dir();
-            let home = crate::claude_environment::isolated_home_path(
-                &userdata,
-                Some(&instance.instance_id),
-            );
-            let _ = std::fs::create_dir_all(&home);
-            for (key, value) in crate::claude_environment::home_environment(&home) {
-                command.env(key, value);
-            }
-        }
-    }
+    apply_claude_instance_env(&mut command, instance_id);
     let mut child = command
         .spawn()
         .map_err(|e| err(format!("could not launch `claude` CLI: {e}")))?;
@@ -2025,7 +2033,9 @@ fn run_turn(thread_id: &str, message_id: &str, text: &str, cwd: &str) -> Result<
                         && claude_login_refreshable()
                     {
                         auth_refresh_retried = true;
-                        refresh_claude_login();
+                        refresh_claude_login(
+                            model_selection.get("instanceId").and_then(Value::as_str),
+                        );
                         if write_line(
                             &stdin,
                             &user_message(vec![json!({
