@@ -1451,9 +1451,11 @@ fn run_turn(thread_id: &str, message_id: &str, text: &str, cwd: &str) -> Result<
     let attachments = crate::provider_attachments::message_attachments(thread_id, message_id)?;
     let content = claude_content_blocks(&prompt_text, &attachments)?;
     write_line(&stdin, &user_message(content.clone()))?;
-    if rollback_bootstrap_pending {
+    if rollback_bootstrap_pending && replay_transcript {
         // The replayed transcript is now part of the provider's native state,
         // so the rollback bootstrap is complete even if the turn later fails.
+        // A slash command skips the replay and must keep the flag pending so
+        // the next ordinary message still receives the retained context.
         crate::orchestration_engine::complete_prior_transcript_bootstrap(thread_id);
     }
     let cancelled = Arc::new(AtomicBool::new(false));

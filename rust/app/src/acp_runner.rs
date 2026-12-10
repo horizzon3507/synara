@@ -5428,10 +5428,13 @@ fn run_turn(
             .to_string())
     })();
 
-    if rollback_bootstrap_pending && matches!(&result, Ok(_)) {
+    let rollback_replay_delivered = rollback_bootstrap_pending
+        && !crate::transcript_bootstrap::is_native_command_candidate(text);
+    if rollback_replay_delivered && matches!(&result, Ok(_)) {
         // The replayed transcript was delivered inside the prompt, so the
-        // rollback bootstrap is complete; a failed turn keeps the flag and
-        // the retry replays it again.
+        // rollback bootstrap is complete; a failed turn — or a slash command
+        // that skipped the replay — keeps the flag so the next ordinary
+        // message still receives the retained context.
         crate::orchestration_engine::complete_prior_transcript_bootstrap(thread_id);
     }
 
