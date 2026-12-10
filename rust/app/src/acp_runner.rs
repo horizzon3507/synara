@@ -4498,6 +4498,8 @@ fn run_turn(
     conn.execute_batch("PRAGMA busy_timeout = 5000;")
         .map_err(|e| err(e.to_string()))?;
 
+    let rollback_bootstrap_pending =
+        crate::orchestration_engine::prior_transcript_bootstrap_pending(&conn, thread_id);
     let stored_session: Option<String> = conn
         .query_row(
             "SELECT provider_thread_id FROM projection_thread_sessions WHERE thread_id = ?1",
@@ -4507,6 +4509,13 @@ fn run_turn(
         .ok()
         .flatten()
         .or_else(|| crate::provider_resume::imported_session_id(&conn, thread_id, provider));
+    // A restart-session rollback invalidated the native transcript: loading it
+    // would resurrect the reverted history, so the session must start fresh.
+    let stored_session = if rollback_bootstrap_pending {
+        None
+    } else {
+        stored_session
+    };
 
     let turn_id = uuid_v4();
     let assistant_msg_id = uuid_v4();
@@ -5057,7 +5066,7 @@ fn run_turn(
         stored_session.as_deref().is_some_and(|sid| sid != session_id_out);
     let fresh_native_session = stored_session.is_none() || native_resume_failed;
     let command_candidate = crate::transcript_bootstrap::is_native_command_candidate(text);
-    let text = if native_resume_failed && !command_candidate {
+    let text = if (native_resume_failed || rollback_bootstrap_pending) && !command_candidate {
         std::borrow::Cow::Owned(crate::transcript_bootstrap::with_prior_transcript_bootstrap(
             &conn,
             thread_id,
@@ -5411,6 +5420,13 @@ fn run_turn(
             .unwrap_or("end_turn")
             .to_string())
     })();
+
+    if rollback_bootstrap_pending && matches!(&result, Ok(_)) {
+        // The replayed transcript was delivered inside the prompt, so the
+        // rollback bootstrap is complete; a failed turn keeps the flag and
+        // the retry replays it again.
+        crate::orchestration_engine::complete_prior_transcript_bootstrap(thread_id);
+    }
 
     if let Some(ctx) = rpc.approval_ctx.as_ref() {
         finish_turn_history(ctx);

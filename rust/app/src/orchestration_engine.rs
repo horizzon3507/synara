@@ -8213,6 +8213,13 @@ fn message_edit_resend(command: &Map<String, Value>) -> Result<Value, WsErr> {
                     .and_then(Value::as_str)
                     .map(String::from)
             });
+        // Edit-and-resend rolls the conversation back to the edited message;
+        // restart-session providers must not resume the stale native transcript
+        // past that point, so their cursor is cleared before the continuation
+        // lookup and the next fresh start replays the retained transcript.
+        if rollback_count > 0 {
+            clear_native_session_for_restart_rollback(&conn, &thread_id);
+        }
         let session_continuation = continued_provider_session_for_start(
             &conn,
             &thread_id,
@@ -9803,10 +9810,107 @@ fn conversation_rollback_complete(command: &Map<String, Value>) -> Result<Value,
             &created_at,
         )?;
     }
+    // Restart-session providers cannot rewind natively: clear the stale cursor
+    // and mark the transcript bootstrap pending, exactly like the checkpoint
+    // revert path (upstream rollbackConversation).
+    if !removed_turn_ids.is_empty() {
+        clear_native_session_for_restart_rollback(&conn, &thread_id);
+    }
     Ok(json!({ "sequence": seq }))
 }
 
 // ---- thread.usage-limit.* ----
+
+// ---- restart-session rollback: pending transcript bootstrap ----
+
+/// Whether a restart-session rollback (checkpoint revert / conversation
+/// rollback) cleared this thread's native cursor and the next fresh session
+/// start must replay the retained transcript (upstream #2426).
+pub(crate) fn prior_transcript_bootstrap_pending(conn: &Connection, thread_id: &str) -> bool {
+    conn.query_row(
+        "SELECT runtime_payload_json FROM provider_session_runtime WHERE thread_id = ?1",
+        params![thread_id],
+        |r| r.get::<_, Option<String>>(0),
+    )
+    .ok()
+    .flatten()
+    .and_then(|j| serde_json::from_str::<Value>(&j).ok())
+    .and_then(|v| {
+        v.get("priorTranscriptBootstrapPending")
+            .and_then(Value::as_bool)
+    })
+    .unwrap_or(false)
+}
+
+/// The fresh session start delivered the replayed transcript to the provider,
+/// so the pending flag is complete (upstream completePriorTranscriptBootstrap).
+pub(crate) fn complete_prior_transcript_bootstrap(thread_id: &str) {
+    let Ok(conn) = open_state_rw() else { return };
+    let existing: Option<String> = conn
+        .query_row(
+            "SELECT runtime_payload_json FROM provider_session_runtime WHERE thread_id = ?1",
+            params![thread_id],
+            |r| r.get(0),
+        )
+        .ok()
+        .flatten();
+    let Some(mut payload) = existing.and_then(|j| serde_json::from_str::<Value>(&j).ok()) else {
+        return;
+    };
+    if payload.get("priorTranscriptBootstrapPending") != Some(&json!(true)) {
+        return;
+    }
+    payload["priorTranscriptBootstrapPending"] = json!(false);
+    let _ = conn.execute(
+        "UPDATE provider_session_runtime SET runtime_payload_json = ?2 WHERE thread_id = ?1",
+        params![thread_id, payload.to_string()],
+    );
+}
+
+/// Upstream restart-session conversation rollback: providers that can resume
+/// but cannot rewind (claude, omp, droid) lose their native cursor so the next
+/// turn cannot continue from stale pre-rollback history, and the persisted
+/// pending flag makes the next fresh session start replay the retained
+/// transcript instead of starting blank. Returns true when the provider is a
+/// restart-session kind and the clearing was applied.
+pub(crate) fn clear_native_session_for_restart_rollback(conn: &Connection, thread_id: &str) -> bool {
+    let provider: Option<String> = conn
+        .query_row(
+            "SELECT provider_name FROM projection_thread_sessions WHERE thread_id = ?1",
+            params![thread_id],
+            |r| r.get(0),
+        )
+        .ok()
+        .flatten();
+    if !matches!(
+        provider.as_deref(),
+        Some("claudeAgent") | Some("claude") | Some("omp") | Some("droid")
+    ) {
+        return false;
+    }
+    let now = iso_now_ms();
+    let _ = conn.execute(
+        "UPDATE projection_thread_sessions SET provider_thread_id = NULL, provider_session_id = NULL, updated_at = ?2 WHERE thread_id = ?1",
+        params![thread_id, now],
+    );
+    let existing: Option<String> = conn
+        .query_row(
+            "SELECT runtime_payload_json FROM provider_session_runtime WHERE thread_id = ?1",
+            params![thread_id],
+            |r| r.get(0),
+        )
+        .ok()
+        .flatten();
+    let mut payload = existing
+        .and_then(|j| serde_json::from_str::<Value>(&j).ok())
+        .unwrap_or_else(|| json!({}));
+    payload["priorTranscriptBootstrapPending"] = json!(true);
+    let _ = conn.execute(
+        "INSERT INTO provider_session_runtime (thread_id, provider_name, adapter_key, status, last_seen_at, resume_cursor_json, provider_instance_id, runtime_payload_json) VALUES (?1, ?2, ?2, 'stopped', ?3, NULL, NULL, ?4) ON CONFLICT(thread_id) DO UPDATE SET resume_cursor_json = NULL, runtime_payload_json = excluded.runtime_payload_json",
+        params![thread_id, provider, now, payload.to_string()],
+    );
+    true
+}
 
 pub(crate) fn iso_ms(s: &str) -> Option<i64> {
     // "YYYY-MM-DDTHH:MM:SS.mmm(Z|+hh:mm)" → epoch ms; enough for comparisons.

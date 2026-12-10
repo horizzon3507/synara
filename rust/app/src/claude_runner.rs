@@ -1175,6 +1175,13 @@ pub fn prewarm_thread(thread_id: &str) -> Result<bool, WsErr> {
         .ok()
         .flatten()
         .or_else(|| crate::provider_resume::imported_session_id(&conn, thread_id, "claudeAgent"));
+    // Prewarming a resume of the pre-rollback transcript would resurrect
+    // reverted history; a pending rollback bootstrap forces a fresh spawn.
+    let stored_session = if crate::orchestration_engine::prior_transcript_bootstrap_pending(&conn, thread_id) {
+        None
+    } else {
+        stored_session
+    };
     let cwd = crate::orchestration_engine::resolve_thread_provider_cwd(&conn, thread_id)
         .ok_or_else(|| err("thread has no usable provider workspace"))?;
     let model_selection = model_selection_json
@@ -1290,6 +1297,8 @@ fn run_turn(thread_id: &str, message_id: &str, text: &str, cwd: &str) -> Result<
     let conn = open_state_rw()?;
     conn.execute_batch("PRAGMA busy_timeout = 5000;")
         .map_err(|e| err(e.to_string()))?;
+    let rollback_bootstrap_pending =
+        crate::orchestration_engine::prior_transcript_bootstrap_pending(&conn, thread_id);
     let stored_session: Option<String> = conn
         .query_row(
             "SELECT provider_thread_id FROM projection_thread_sessions WHERE thread_id = ?1",
@@ -1299,6 +1308,13 @@ fn run_turn(thread_id: &str, message_id: &str, text: &str, cwd: &str) -> Result<
         .ok()
         .flatten()
         .or_else(|| crate::provider_resume::imported_session_id(&conn, thread_id, "claudeAgent"));
+    // A restart-session rollback invalidated the native transcript: resuming it
+    // would resurrect the reverted history, so the session must start fresh.
+    let stored_session = if rollback_bootstrap_pending {
+        None
+    } else {
+        stored_session
+    };
     let turn_runtime_mode: String = conn
         .query_row(
             "SELECT runtime_mode FROM projection_thread_sessions WHERE thread_id = ?1",
@@ -1353,6 +1369,18 @@ fn run_turn(thread_id: &str, message_id: &str, text: &str, cwd: &str) -> Result<
     )?;
 
     let parked = take_parked(thread_id, &launch_key);
+    // A process parked before the revert still holds the pre-rollback native
+    // transcript in memory; adopting it would undo the rollback, so it is
+    // discarded and a fresh session spawns instead.
+    let parked = if rollback_bootstrap_pending {
+        parked.map(|mut p| {
+            let _ = p.child.kill();
+            p
+        });
+        None
+    } else {
+        parked
+    };
     let fresh = parked.is_none();
     let mut monitor_cursor = crate::claude_monitor::MonitorCursor::default();
     let turn_started_at = {
@@ -1410,7 +1438,8 @@ fn run_turn(thread_id: &str, message_id: &str, text: &str, cwd: &str) -> Result<
     // session: bootstrap framing turns them into plain chat text. The harness
     // policy itself rides the native system channel on every spawn instead.
     let command_candidate = crate::transcript_bootstrap::is_native_command_candidate(text);
-    let prompt_text = if native_resume_failed && !command_candidate {
+    let replay_transcript = (native_resume_failed || rollback_bootstrap_pending) && !command_candidate;
+    let prompt_text = if replay_transcript {
         crate::transcript_bootstrap::with_prior_transcript_bootstrap(
             &conn,
             thread_id,
@@ -1423,6 +1452,11 @@ fn run_turn(thread_id: &str, message_id: &str, text: &str, cwd: &str) -> Result<
     let attachments = crate::provider_attachments::message_attachments(thread_id, message_id)?;
     let content = claude_content_blocks(&prompt_text, &attachments)?;
     write_line(&stdin, &user_message(content.clone()))?;
+    if rollback_bootstrap_pending {
+        // The replayed transcript is now part of the provider's native state,
+        // so the rollback bootstrap is complete even if the turn later fails.
+        crate::orchestration_engine::complete_prior_transcript_bootstrap(thread_id);
+    }
     let cancelled = Arc::new(AtomicBool::new(false));
     let pending_steers = Arc::new(Mutex::new(std::collections::HashSet::<String>::new()));
     {
@@ -2456,6 +2490,203 @@ for line in sys.stdin:
             !spawns.last().unwrap().contains("--resume"),
             "final spawn must be fresh: {spawns:?}"
         );
+        unsafe {
+            std::env::remove_var("SYNARA_CLAUDE_CLI");
+        }
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn restart_session_rollback_starts_fresh_with_transcript_bootstrap() {
+        if std::process::Command::new("python3")
+            .arg("--version")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_err()
+        {
+            eprintln!("skipping: python3 unavailable");
+            return;
+        }
+        let _env_guard = crate::subagent_threads::INTEGRATION_ENV_LOCK
+            .lock()
+            .unwrap();
+        let unique = format!(
+            "synara-claude-rollback-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_millis()
+        );
+        let home = std::env::temp_dir().join(&unique);
+        std::fs::create_dir_all(home.join("userdata")).unwrap();
+        let log_path = home.join("claude-log.txt");
+        let fake = home.join("fake-claude.py");
+        std::fs::write(
+            &fake,
+            format!(
+                r#"#!/usr/bin/env python3
+import json, sys
+
+with open({log:?}, "a") as log:
+    log.write("argv=" + json.dumps(sys.argv[1:]) + "\n")
+
+def emit(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    try:
+        msg = json.loads(line)
+    except json.JSONDecodeError:
+        continue
+    if msg.get("type") == "control_request":
+        emit({{"type": "control_response", "response": {{
+            "request_id": msg.get("request_id"), "subtype": "success",
+            "response": {{"commands": [], "models": []}}}}}})
+        continue
+    if msg.get("type") == "user":
+        text = json.dumps(msg)
+        with open({log:?}, "a") as log:
+            log.write("user=" + text + "\n")
+        emit({{"type": "system", "subtype": "init", "session_id": "claude-fresh-rb"}})
+        emit({{"type": "assistant", "message": {{"content": [
+            {{"type": "text", "text": "done"}}]}}}})
+        emit({{"type": "result", "subtype": "success", "session_id": "claude-fresh-rb"}})
+"#,
+                log = log_path.display().to_string()
+            ),
+        )
+        .unwrap();
+        let wrapper = home.join("claude");
+        std::fs::write(
+            &wrapper,
+            format!("#!/bin/sh\nexec python3 '{}' \"$@\"\n", fake.display()),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        unsafe {
+            std::env::set_var("SYNARA_HOME", &home);
+            std::env::set_var("SYNARA_CLAUDE_CLI", &wrapper);
+        }
+
+        let conn = crate::orchestration_engine::open_state_rw().unwrap();
+        crate::migrations::run_pending(&conn).unwrap();
+        conn.execute(
+            "INSERT INTO projection_projects              (project_id, kind, title, workspace_root, scripts_json, created_at, updated_at)              VALUES ('proj-rb', 'project', 'Rollback Project', '/tmp', '[]', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+
+        let mut cmd = serde_json::Map::new();
+        cmd.insert("type".into(), serde_json::json!("thread.create"));
+        cmd.insert(
+            "commandId".into(),
+            serde_json::json!(crate::orchestration_engine::uuid_v4()),
+        );
+        cmd.insert("threadId".into(), serde_json::json!("claude-rollback-t"));
+        cmd.insert("projectId".into(), serde_json::json!("proj-rb"));
+        cmd.insert("title".into(), serde_json::json!("Claude rollback"));
+        cmd.insert(
+            "createdAt".into(),
+            serde_json::json!("2026-01-01T00:00:01.000Z"),
+        );
+        crate::orchestration_engine::thread_create(&cmd).unwrap();
+
+        let conn = crate::orchestration_engine::open_state_rw().unwrap();
+        // Post-revert state: a live-looking binding whose native transcript is
+        // stale, plus the pending bootstrap flag the revert marked.
+        conn.execute(
+            "INSERT INTO projection_thread_sessions              (thread_id, status, provider_name, provider_session_id, provider_thread_id, updated_at)              VALUES ('claude-rollback-t', 'stopped', 'claudeAgent', NULL, 'claude-stale-session', '2026-01-01T00:00:02.000Z')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO provider_session_runtime              (thread_id, provider_name, adapter_key, status, last_seen_at, resume_cursor_json, provider_instance_id, runtime_payload_json)              VALUES ('claude-rollback-t', 'claudeAgent', 'claudeAgent', 'stopped', '2026-01-01T00:00:02.000Z', NULL, NULL, '{\"priorTranscriptBootstrapPending\":true}')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO projection_thread_messages              (message_id, thread_id, role, text, created_at, updated_at, is_streaming, source)              VALUES ('rb-prior-u', 'claude-rollback-t', 'user', 'retained pre-revert investigation',                      '2026-01-01T00:00:03.000Z', '2026-01-01T00:00:03.000Z', 0, 'native')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO projection_thread_messages              (message_id, thread_id, role, text, created_at, updated_at, is_streaming, source)              VALUES ('rb-prior-a', 'claude-rollback-t', 'assistant', 'retained findings',                      '2026-01-01T00:00:04.000Z', '2026-01-01T00:00:04.000Z', 0, 'native')",
+            [],
+        )
+        .unwrap();
+        assert!(crate::orchestration_engine::prior_transcript_bootstrap_pending(
+            &conn,
+            "claude-rollback-t"
+        ));
+        drop(conn);
+
+        super::start_turn(
+            "claude-rollback-t".to_string(),
+            crate::orchestration_engine::uuid_v4(),
+            "continue after the revert".to_string(),
+            "/tmp".to_string(),
+        );
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        let mut log = String::new();
+        while std::time::Instant::now() < deadline {
+            if let Ok(contents) = std::fs::read_to_string(&log_path) {
+                if contents.contains("user=") {
+                    log = contents;
+                    break;
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        }
+        let user_line = log
+            .split("user=")
+            .nth(1)
+            .unwrap_or_else(|| panic!("fake claude never got a user message: {log:?}"));
+        assert!(
+            user_line.contains("<thread_context>"),
+            "missing transcript bootstrap: {}",
+            &user_line[..user_line.len().min(400)]
+        );
+        assert!(user_line.contains("retained pre-revert investigation"));
+        assert!(user_line.contains("continue after the revert"));
+        let spawns: Vec<&str> = log.lines().filter(|l| l.starts_with("argv=")).collect();
+        assert_eq!(
+            spawns.len(),
+            1,
+            "rollback must spawn exactly one fresh session, never a resume attempt: {spawns:?}"
+        );
+        assert!(
+            !spawns[0].contains("--resume"),
+            "stale native session must not be resumed: {spawns:?}"
+        );
+
+        // The bootstrap completed once the replayed transcript was delivered.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let conn = crate::orchestration_engine::open_state_rw().unwrap();
+            let pending =
+                crate::orchestration_engine::prior_transcript_bootstrap_pending(&conn, "claude-rollback-t");
+            drop(conn);
+            if !pending {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "bootstrap pending flag was never completed"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        }
         unsafe {
             std::env::remove_var("SYNARA_CLAUDE_CLI");
         }
