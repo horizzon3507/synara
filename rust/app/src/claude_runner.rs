@@ -908,6 +908,33 @@ fn selected_claude_effort(model_selection: &Value) -> Option<String> {
     }
 }
 
+/// Identity of everything that changes how the CLI boots: the binary, the
+/// workspace, the permission mode, the model/effort/settings triple and the
+/// provider instance (which owns the credential store and home). A parked
+/// process is adopted only when the turn recomputes the identical key.
+fn claude_launch_key(
+    cwd: &str,
+    runtime_mode: &str,
+    model: Option<&str>,
+    effort: Option<&str>,
+    settings: &Value,
+    model_selection: &Value,
+) -> String {
+    format!(
+        "{}|{}|{}|{}|{}|{}|{}",
+        claude_binary(),
+        cwd,
+        runtime_mode,
+        model.unwrap_or(""),
+        effort.unwrap_or(""),
+        settings,
+        model_selection
+            .get("instanceId")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+    )
+}
+
 fn spawn_claude(
     cwd: &str,
     runtime_mode: &str,
@@ -1284,25 +1311,35 @@ pub fn prewarm_thread(thread_id: &str) -> Result<bool, WsErr> {
     let model_selection = model_selection_json
         .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
         .unwrap_or(Value::Null);
-    let selected_model = selected_claude_model(&model_selection);
+    prewarm_with_input(thread_id, &cwd, &runtime_mode, &model_selection, stored_session)
+}
+
+/// Shared tail of prewarm_thread/prewarm_draft: spawn the streaming-input CLI
+/// with the exact launch inputs a turn would compute, run the control
+/// initialize handshake and park the process under the thread id. A later
+/// turn adopts it through take_parked only when its launch key is identical,
+/// so a mismatched draft still starts cold, exactly like upstream.
+fn prewarm_with_input(
+    thread_id: &str,
+    cwd: &str,
+    runtime_mode: &str,
+    model_selection: &Value,
+    stored_session: Option<String>,
+) -> Result<bool, WsErr> {
+    let selected_model = selected_claude_model(model_selection);
     let selected_effort = selected_claude_effort(&model_selection);
     let selected_settings = selected_claude_settings(&model_selection);
-    let launch_key = format!(
-        "{}|{}|{}|{}|{}|{}|{}",
-        claude_binary(),
+    let launch_key = claude_launch_key(
         cwd,
         runtime_mode,
-        selected_model.as_deref().unwrap_or(""),
-        selected_effort.as_deref().unwrap_or(""),
-        selected_settings,
-        model_selection
-            .get("instanceId")
-            .and_then(Value::as_str)
-            .unwrap_or("")
+        selected_model.as_deref(),
+        selected_effort.as_deref(),
+        &selected_settings,
+        model_selection,
     );
     let (mut child, stdin_raw, stdout) = spawn_claude(
-        &cwd,
-        &runtime_mode,
+        cwd,
+        runtime_mode,
         selected_model.as_deref(),
         selected_effort.as_deref(),
         Some(&selected_settings),
@@ -1433,14 +1470,13 @@ fn run_turn(thread_id: &str, message_id: &str, text: &str, cwd: &str) -> Result<
     let selected_effort = selected_claude_effort(&model_selection);
     let selected_settings = selected_claude_settings(&model_selection);
     let cwd = cwd.to_string();
-    let launch_key = format!(
-        "{}|{}|{}|{}|{}|{}",
-        claude_binary(),
-        cwd,
-        turn_runtime_mode,
-        selected_model.as_deref().unwrap_or(""),
-        selected_effort.as_deref().unwrap_or(""),
-        selected_settings
+    let launch_key = claude_launch_key(
+        &cwd,
+        &turn_runtime_mode,
+        selected_model.as_deref(),
+        selected_effort.as_deref(),
+        &selected_settings,
+        &model_selection,
     );
 
     let turn_id = uuid_v4();
@@ -3027,4 +3063,5 @@ for line in sys.stdin:
         }
         let _ = std::fs::remove_dir_all(&home);
     }
+
 }
