@@ -5108,6 +5108,20 @@ fn run_turn(
         if prompt_parts.is_empty() {
             return Err(err("turn requires non-empty text or attachments"));
         }
+        // Upstream turn idle watchdog (#2518): an ACP child that stays alive
+        // but goes silent never settles session/prompt, so the turn is
+        // abandoned after the configured inactivity budget. Only real
+        // progress kinds reset the clock — usage/mode/config heartbeats must
+        // not keep a hung prompt alive (upstream isAcpTurnProgressEventTag).
+        let idle_budget = crate::turn_idle_watchdog::budget_ms(provider, 600_000);
+        let watchdog = crate::turn_idle_watchdog::arm(
+            thread_id,
+            &turn_id,
+            provider,
+            idle_budget,
+            child.id(),
+        );
+        let watchdog_progress = watchdog.clone();
         let result = rpc.call_streaming(
             "session/prompt",
             json!({
@@ -5118,6 +5132,20 @@ fn run_turn(
             |v| {
                 if v.get("method").and_then(Value::as_str) != Some("session/update") {
                     return;
+                }
+                let progress_kind = v
+                    .pointer("/params/update/sessionUpdate")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                if matches!(
+                    progress_kind,
+                    "agent_message_chunk"
+                        | "agent_thought_chunk"
+                        | "tool_call"
+                        | "tool_call_update"
+                        | "plan"
+                ) {
+                    watchdog_progress.touch();
                 }
                 let mut update = v.pointer("/params/update").cloned().unwrap_or(Value::Null);
                 normalize_devin_fast_context_update(provider, &mut update);
@@ -5544,6 +5572,10 @@ fn run_turn(
             Ok(())
         }
         Err(e) => {
+            // A watchdog-tripped child dies mid-prompt; surface the upstream
+            // abandon message instead of the bare transport error.
+            let idle_trip = crate::turn_idle_watchdog::take_idle_trip(thread_id);
+            let error_detail = idle_trip.unwrap_or_else(|| e.0.clone());
             let (state, status) = if cancelled_flag {
                 ("interrupted", "interrupted")
             } else {
@@ -5560,7 +5592,7 @@ fn run_turn(
             );
             set_turn_state(&conn, thread_id, &turn_id, state, true)?;
             crate::orchestration_engine::pause_goal_for_terminal_state(thread_id, state);
-            set_session(&conn, thread_id, status, Some(""), Some(&e.0), None)?;
+            set_session(&conn, thread_id, status, Some(""), Some(&error_detail), None)?;
             session_set_event(
                 &conn,
                 thread_id,
@@ -5570,7 +5602,7 @@ fn run_turn(
                     "providerName": provider,
                     "activeTurnId": null,
                     "runtimeMode": turn_runtime_mode,
-                    "lastError": sanitize_session_error_detail(&e.0),
+                    "lastError": sanitize_session_error_detail(&error_detail),
                     "updatedAt": iso_now_ms(),
                 }),
             )?;

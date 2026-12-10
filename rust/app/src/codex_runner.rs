@@ -1678,6 +1678,18 @@ fn run_turn(thread_id: &str, message_id: &str, text: &str, cwd: &str) -> Result<
             Some(&provider_thread_id),
         )?;
 
+        // Upstream turn idle watchdog (#2518): a codex child that stays alive
+        // but goes silent never settles the turn, so the turn is abandoned
+        // after the configured inactivity budget. Any inbound app-server
+        // message is progress; the watchdog pauses while approvals wait.
+        let idle_budget = crate::turn_idle_watchdog::budget_ms("codex", 900_000);
+        let watchdog = crate::turn_idle_watchdog::arm(
+            thread_id,
+            &turn_id,
+            "Codex",
+            idle_budget,
+            child.id(),
+        );
         let mut text_buf = String::new();
         let mut last_flush = std::time::Instant::now();
         // codex multi-agent v2: agentThreadId -> (child thread id, child message id)
@@ -1689,6 +1701,7 @@ fn run_turn(thread_id: &str, message_id: &str, text: &str, cwd: &str) -> Result<
             std::collections::HashMap::new();
         let terminal = loop {
             let v = rpc.read_msg()?;
+            watchdog.touch();
             let method = v.get("method").and_then(Value::as_str).unwrap_or("");
             if !method.is_empty() {
                 crate::orchestration_engine::persist_runtime_event(
@@ -1952,6 +1965,10 @@ fn run_turn(thread_id: &str, message_id: &str, text: &str, cwd: &str) -> Result<
             Ok(())
         }
         Err(e) => {
+            // A watchdog-tripped child dies mid-read; surface the upstream
+            // abandon message instead of the bare transport error.
+            let idle_trip = crate::turn_idle_watchdog::take_idle_trip(thread_id);
+            let error_detail = idle_trip.unwrap_or_else(|| format!("{:?}", e));
             let (state, status) = if cancelled_flag {
                 ("interrupted", "interrupted")
             } else {
@@ -1964,7 +1981,7 @@ fn run_turn(thread_id: &str, message_id: &str, text: &str, cwd: &str) -> Result<
                 state,
                 "codex",
                 final_usage.as_ref(),
-                Some(&format!("{:?}", e)),
+                Some(&error_detail),
             );
             if provider_turn_accepted {
                 set_turn_state(&conn, thread_id, &turn_id, state, true)?;
@@ -2047,7 +2064,7 @@ fn run_turn(thread_id: &str, message_id: &str, text: &str, cwd: &str) -> Result<
                 }
             }
             crate::orchestration_engine::pause_goal_for_terminal_state(thread_id, state);
-            set_session(&conn, thread_id, status, Some(""), Some(&e.0), None)?;
+            set_session(&conn, thread_id, status, Some(""), Some(&error_detail), None)?;
             session_set_event(
                 &conn,
                 thread_id,
@@ -2057,7 +2074,7 @@ fn run_turn(thread_id: &str, message_id: &str, text: &str, cwd: &str) -> Result<
                     "providerName": "codex",
                     "activeTurnId": null,
                     "runtimeMode": turn_runtime_mode,
-                    "lastError": e.0,
+                    "lastError": error_detail,
                     "updatedAt": iso_now_ms(),
                 }),
             )?;
@@ -2313,6 +2330,154 @@ exec python3 '{}' \"$@\"
         );
         unsafe {
             std::env::remove_var("SYNARA_CODEX_CLI");
+        }
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// Upstream #2518 end-to-end: a Codex child that accepts turn/start and
+    /// then goes completely silent is force-abandoned after the idle budget,
+    /// and the turn settles with the upstream abort message instead of
+    /// hanging in "Working" forever.
+    #[test]
+    fn silent_codex_turn_is_abandoned_by_idle_watchdog() {
+        if std::process::Command::new("python3")
+            .arg("--version")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map(|st| !st.success())
+            .unwrap_or(true)
+        {
+            return;
+        }
+        let home = std::env::temp_dir().join(format!(
+            "synara-codex-idle-test-{}",
+            crate::orchestration_engine::uuid_v4()
+        ));
+        std::fs::create_dir_all(home.join("userdata")).unwrap();
+        let fake = home.join("fake-codex-silent.py");
+        std::fs::write(
+            &fake,
+            r#"#!/usr/bin/env python3
+import json, sys
+
+def emit(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    try:
+        msg = json.loads(line)
+    except json.JSONDecodeError:
+        continue
+    method = msg.get("method")
+    rid = msg.get("id")
+    if method == "initialize" and rid is not None:
+        emit({"jsonrpc": "2.0", "id": rid, "result": {"userAgent": "fake"}})
+    elif method == "model/list" and rid is not None:
+        emit({"jsonrpc": "2.0", "id": rid, "result": {"data": []}})
+    elif method in ("thread/start", "thread/resume") and rid is not None:
+        emit({"jsonrpc": "2.0", "id": rid, "result": {"thread": {"id": "codex-thread-idle"}}})
+    elif method == "turn/start" and rid is not None:
+        # Accept the turn, then go completely silent: no deltas, no
+        # completion, nothing. This is the upstream stuck-turn shape.
+        emit({"jsonrpc": "2.0", "id": rid, "result": {"turn": {"id": "turn-idle-1"}}})
+    elif rid is not None:
+        emit({"jsonrpc": "2.0", "id": rid, "result": {}})
+"#,
+        )
+        .unwrap();
+        let wrapper = home.join("codex");
+        std::fs::write(
+            &wrapper,
+            format!(
+                "#!/bin/sh
+exec python3 '{}' \"$@\"
+",
+                fake.display()
+            ),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        unsafe {
+            std::env::set_var("SYNARA_HOME", &home);
+            std::env::set_var("SYNARA_CODEX_CLI", &wrapper);
+            std::env::set_var("SYNARA_CODEX_TURN_IDLE_TIMEOUT_MS", "1500");
+        }
+
+        let conn = crate::orchestration_engine::open_state_rw().unwrap();
+        crate::migrations::run_pending(&conn).unwrap();
+        conn.execute(
+            "INSERT INTO projection_projects              (project_id, kind, title, workspace_root, scripts_json, created_at, updated_at)              VALUES ('proj-idle', 'project', 'Idle Project', '/tmp', '[]', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+
+        let mut cmd = serde_json::Map::new();
+        cmd.insert("type".into(), serde_json::json!("thread.create"));
+        cmd.insert(
+            "commandId".into(),
+            serde_json::json!(crate::orchestration_engine::uuid_v4()),
+        );
+        cmd.insert("threadId".into(), serde_json::json!("codex-idle-1"));
+        cmd.insert("projectId".into(), serde_json::json!("proj-idle"));
+        cmd.insert("title".into(), serde_json::json!("Codex idle"));
+        cmd.insert(
+            "createdAt".into(),
+            serde_json::json!("2026-01-01T00:00:01.000Z"),
+        );
+        crate::orchestration_engine::thread_create(&cmd).unwrap();
+
+        super::start_turn(
+            "codex-idle-1".to_string(),
+            crate::orchestration_engine::uuid_v4(),
+            "hang forever".to_string(),
+            "/tmp".to_string(),
+        );
+
+        // The watchdog budget is 1.5s with a 1s tick; give the kill and the
+        // runner unwind generous room.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let mut last_error = String::new();
+        while std::time::Instant::now() < deadline {
+            if let Ok(c) = crate::orchestration_engine::open_state_rw() {
+                if let Ok(err) = c.query_row(
+                    "SELECT COALESCE(last_error, '') FROM projection_thread_sessions WHERE thread_id = 'codex-idle-1'",
+                    [],
+                    |r| r.get::<_, String>(0),
+                ) {
+                    if err.contains("stopped responding") {
+                        last_error = err;
+                        break;
+                    }
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(250));
+        }
+        assert!(
+            last_error.contains("Codex stopped responding"),
+            "silent Codex turn was not abandoned with the upstream message: {last_error:?}"
+        );
+        assert!(
+            last_error.contains("the turn was aborted"),
+            "abort detail missing: {last_error:?}"
+        );
+        // No trip marker may leak into a later turn on the same thread.
+        assert!(
+            crate::turn_idle_watchdog::take_idle_trip("codex-idle-1").is_none(),
+            "idle trip marker was not consumed by the runner"
+        );
+        unsafe {
+            std::env::remove_var("SYNARA_CODEX_CLI");
+            std::env::remove_var("SYNARA_CODEX_TURN_IDLE_TIMEOUT_MS");
         }
         let _ = std::fs::remove_dir_all(&home);
     }

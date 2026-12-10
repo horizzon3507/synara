@@ -147,6 +147,7 @@ mod textgen;
 mod thread_export;
 mod thread_git_metadata;
 mod transcript_bootstrap;
+mod turn_idle_watchdog;
 mod todo;
 mod turn_format;
 mod units;
