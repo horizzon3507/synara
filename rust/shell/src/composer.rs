@@ -396,6 +396,9 @@ fn input_editor(s: &ShellState, t: &Synara, placeholder: &str, min_lines: usize,
             attach_clipboard_image(s, content);
             false
         })
+        .on_input_change(|s: &mut ShellState, _tx| {
+            maybe_prewarm_draft(s);
+        })
         .on_submit(|s: &mut ShellState, _tx| {
             let text = s.prompt.text.clone();
             if !text.trim().is_empty() || has_sendable_attachment(s) {
@@ -478,6 +481,48 @@ fn thread_uses_single_row(s: &ShellState, composer_width: f32) -> bool {
         model_w += 50.0;
     }
     composer_width >= fixed + runtime_w + model_w + 160.0
+}
+
+/// Upstream #2505: the first typed character of a new-chat draft boots the
+/// Claude runtime in the background, keyed by a client-generated thread id
+/// that thread.create later reuses, so the first turn skips process start,
+/// init and the MCP handshake. Clearing the draft releases the warm process.
+pub fn maybe_prewarm_draft(s: &mut ShellState) {
+    // Only the home composer is a draft for a chat that does not exist yet.
+    if s.selected_thread.is_some() {
+        return;
+    }
+    if s.prompt.text.trim().is_empty() {
+        if let Some(tid) = s.draft_prewarm_id.take() {
+            crate::commands::send(crate::commands::ShellCommand::ReleaseDraft(tid));
+        }
+        return;
+    }
+    if s.draft_prewarm_id.is_some() {
+        return;
+    }
+    let Some(project) = s.projects.first() else {
+        return;
+    };
+    let thread_id = crate::commands::uuid_pub();
+    let found = s
+        .models
+        .iter()
+        .find(|m| m.slug == s.model_slug)
+        .or_else(|| s.models.first());
+    let model_selection = match found {
+        Some(m) if !m.slug.is_empty() => {
+            serde_json::json!({"provider": m.provider, "model": m.slug})
+        }
+        _ => serde_json::json!({"provider": "commandcode", "model": "deepseek/deepseek-v4.1-flash"}),
+    };
+    s.draft_prewarm_id = Some(thread_id.clone());
+    crate::commands::send(crate::commands::ShellCommand::PrewarmDraft {
+        thread_id,
+        project_id: project.id.clone(),
+        runtime_mode: s.runtime_mode.clone(),
+        model_selection,
+    });
 }
 
 fn single_row_composer(s: &ShellState, t: &Synara) -> El {

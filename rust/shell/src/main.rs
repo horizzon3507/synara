@@ -100,6 +100,10 @@ mod state {
         pub collapsed_projects: Vec<String>,
         pub projects_sort_alpha: bool,
         pub composer_thread_mode: String,
+        /// Client-generated id of the new-chat draft prewarmed behind the
+        /// composer's first keystroke (upstream #2505); thread.create reuses
+        /// it so the first turn can adopt the warm runtime.
+        pub draft_prewarm_id: Option<String>,
         pub plugins_tab: String,
         pub plugins_provider_filter: String,
         pub plugins_search_input: rune::TextEdit,
@@ -424,6 +428,7 @@ mod state {
                 collapsed_projects: Vec::new(),
                 projects_sort_alpha: false,
                 composer_thread_mode: "worktree".into(),
+                draft_prewarm_id: None,
                 plugins_tab: "plugins".into(),
                 plugins_provider_filter: "all".into(),
                 plugins_search_input: rune::TextEdit::new(""),

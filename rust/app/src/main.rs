@@ -8,6 +8,7 @@ mod agent_gateway_mcp;
 mod agent_gateway_synara;
 mod secret_requests;
 mod attachments_http;
+mod provider_prewarm_http;
 mod auth_connections;
 mod auth_http;
 mod auth_sessions;
@@ -407,6 +408,14 @@ async fn main() {
         .route(
             "/api/attachments/cancel",
             axum::routing::post(attachments_http::cancel),
+        )
+        .route(
+            "/api/provider/prewarm-draft",
+            axum::routing::post(provider_prewarm_http::prewarm_draft),
+        )
+        .route(
+            "/api/provider/release-draft",
+            axum::routing::post(provider_prewarm_http::release_draft),
         )
         .route(
             "/attachments/{id}",

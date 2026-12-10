@@ -1216,6 +1216,88 @@ pub fn discover_catalog(cwd: &str) -> Result<Value, WsErr> {
     result
 }
 
+/// Upstream #2505 draft prewarm: the first typed character of a new-chat
+/// draft boots the Claude runtime before the thread even exists, keyed by the
+/// client-generated draft thread id. thread.create reuses that id, and the
+/// first turn adopts the warm process when its launch inputs are identical.
+pub fn prewarm_draft(
+    thread_id: &str,
+    cwd: &str,
+    runtime_mode: &str,
+    model_selection: &Value,
+) -> Result<bool, WsErr> {
+    if has_running_turn(thread_id) {
+        return Ok(false);
+    }
+    if let Ok(parked_map) = PARKED.lock() {
+        if parked_map.contains_key(thread_id) {
+            return Ok(false);
+        }
+    }
+    // A draft has no stored session by construction: the thread does not
+    // exist yet, so the spawn is always fresh.
+    let started = prewarm_with_input(thread_id, cwd, runtime_mode, model_selection, None)?;
+    if started {
+        // Upstream reaps an unused draft slot after 25s; adoption or an
+        // explicit release makes this a no-op, and the pid guard plus the
+        // thread-existence check keep it from touching anything else.
+        let pid = PARKED
+            .lock()
+            .ok()
+            .and_then(|m| m.get(thread_id).map(|p| p.child.id()));
+        let tid = thread_id.to_string();
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_secs(25));
+            release_draft_if(&tid, pid);
+        });
+    }
+    Ok(started)
+}
+
+/// Release a draft's warm process when the draft is abandoned without ever
+/// becoming a thread. A no-op when the turn already adopted it, when a turn
+/// is running, or when the thread exists by then — a consumed draft id must
+/// never kill the live thread's legitimately parked session.
+pub fn release_draft(thread_id: &str) {
+    release_draft_if(thread_id, None);
+}
+
+/// Upstream reaps the draft slot 25s after the prewarm. The child-pid guard
+/// keeps the timer from killing a different session later parked under the
+/// same thread id once the draft became a real thread.
+pub fn release_draft_if(thread_id: &str, child_id: Option<u32>) {
+    if has_running_turn(thread_id) {
+        return;
+    }
+    if let Ok(conn) = open_state_rw() {
+        let exists: bool = conn
+            .query_row(
+                "SELECT COUNT(*) FROM projection_threads WHERE thread_id=?1",
+                params![thread_id],
+                |r| r.get::<_, i64>(0),
+            )
+            .map(|n| n > 0)
+            .unwrap_or(false);
+        if exists {
+            return;
+        }
+    }
+    let parked = PARKED.lock().ok().and_then(|mut m| {
+        let matches = m
+            .get(thread_id)
+            .map(|p| child_id.is_none() || child_id == Some(p.child.id()))
+            .unwrap_or(false);
+        if matches {
+            m.remove(thread_id)
+        } else {
+            None
+        }
+    });
+    if let Some(parked) = parked {
+        drop_parked(parked);
+    }
+}
+
 /// Compact a warm Claude session with the CLI's native `/compact` command.
 /// This is intentionally limited to idle parked sessions: compaction is a
 /// session mutation, not something to multiplex with a live turn.
@@ -3064,4 +3146,163 @@ for line in sys.stdin:
         let _ = std::fs::remove_dir_all(&home);
     }
 
+    /// Upstream #2505 end to end: a draft prewarmed while typing is adopted
+    /// by the first turn of the thread created with the draft id, so the CLI
+    /// boots exactly once instead of once for prewarm and once for the turn.
+    #[test]
+    fn draft_prewarm_is_adopted_by_first_turn() {
+        if std::process::Command::new("python3")
+            .arg("--version")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_err()
+        {
+            eprintln!("skipping: python3 unavailable");
+            return;
+        }
+        let _env_guard = crate::subagent_threads::INTEGRATION_ENV_LOCK
+            .lock()
+            .unwrap();
+        let unique = format!(
+            "synara-claude-prewarm-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_millis()
+        );
+        let home = std::env::temp_dir().join(&unique);
+        std::fs::create_dir_all(home.join("userdata")).unwrap();
+        let boot_log = home.join("boots.txt");
+        let fake = home.join("fake-claude.py");
+        std::fs::write(
+            &fake,
+            format!(
+                r#"#!/usr/bin/env python3
+import json, sys, os
+
+with open(r"{boots}", "a") as f:
+    f.write("boot" + chr(10))
+
+def emit(obj):
+    sys.stdout.write(json.dumps(obj) + chr(10))
+    sys.stdout.flush()
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    try:
+        msg = json.loads(line)
+    except json.JSONDecodeError:
+        continue
+    if msg.get("type") == "control_request":
+        emit({{"type": "control_response", "response": {{
+            "request_id": msg.get("request_id"),
+            "subtype": "success",
+            "response": {{"commands": [], "models": []}},
+        }}}})
+        continue
+    if msg.get("type") == "user":
+        emit({{"type": "system", "subtype": "init", "session_id": "claude-pw-1"}})
+        emit({{"type": "assistant", "message": {{"content": [
+            {{"type": "text", "text": "warm answer"}}]}}}})
+        emit({{"type": "result", "subtype": "success", "session_id": "claude-pw-1"}})
+"#,
+                boots = boot_log.display().to_string()
+            ),
+        )
+        .unwrap();
+        let wrapper = home.join("claude");
+        std::fs::write(
+            &wrapper,
+            format!("#!/bin/sh\nexec python3 '{}' \"$@\"\n", fake.display()),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        unsafe {
+            std::env::set_var("SYNARA_HOME", &home);
+            std::env::set_var("SYNARA_CLAUDE_CLI", &wrapper);
+        }
+
+        let conn = crate::orchestration_engine::open_state_rw().unwrap();
+        crate::migrations::run_pending(&conn).unwrap();
+        conn.execute(
+            "INSERT INTO projection_projects              (project_id, kind, title, workspace_root, scripts_json, created_at, updated_at)              VALUES ('proj-pw', 'project', 'Prewarm Project', '/tmp', '[]', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+
+        let model_selection = serde_json::json!({"provider": "claudeAgent", "model": ""});
+        let started = super::prewarm_draft("claude-pw-t", "/tmp", "full-access", &model_selection)
+            .expect("prewarm should not error");
+        assert!(started, "prewarm should start the warm runtime");
+
+        // The draft becomes a real thread with the same id, like the shell's
+        // create_thread reusing draft_prewarm_id.
+        let mut cmd = serde_json::Map::new();
+        cmd.insert("type".into(), serde_json::json!("thread.create"));
+        cmd.insert(
+            "commandId".into(),
+            serde_json::json!(crate::orchestration_engine::uuid_v4()),
+        );
+        cmd.insert("threadId".into(), serde_json::json!("claude-pw-t"));
+        cmd.insert("projectId".into(), serde_json::json!("proj-pw"));
+        cmd.insert("title".into(), serde_json::json!("Prewarm thread"));
+        cmd.insert(
+            "createdAt".into(),
+            serde_json::json!("2026-01-01T00:00:01.000Z"),
+        );
+        crate::orchestration_engine::thread_create(&cmd).unwrap();
+        let conn = crate::orchestration_engine::open_state_rw().unwrap();
+        conn.execute(
+            "UPDATE projection_threads SET model_selection_json=?1 WHERE thread_id='claude-pw-t'",
+            rusqlite::params![model_selection.to_string()],
+        )
+        .unwrap();
+        drop(conn);
+
+        super::start_turn(
+            "claude-pw-t".to_string(),
+            crate::orchestration_engine::uuid_v4(),
+            "hello warm runtime".to_string(),
+            "/tmp".to_string(),
+        );
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        let mut done = false;
+        while std::time::Instant::now() < deadline {
+            if let Ok(conn) = crate::orchestration_engine::open_state_rw() {
+                let status: Option<String> = conn
+                    .query_row(
+                        "SELECT status FROM projection_thread_sessions WHERE thread_id='claude-pw-t'",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .ok();
+                if status.as_deref() == Some("ready") {
+                    done = true;
+                    break;
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        }
+        assert!(done, "turn should complete on the warm runtime");
+        let boots = std::fs::read_to_string(&boot_log).unwrap_or_default();
+        assert_eq!(
+            boots.lines().count(),
+            1,
+            "the turn must adopt the prewarmed process, boots: {boots:?}"
+        );
+        unsafe {
+            std::env::remove_var("SYNARA_CLAUDE_CLI");
+        }
+        let _ = std::fs::remove_dir_all(&home);
+    }
 }

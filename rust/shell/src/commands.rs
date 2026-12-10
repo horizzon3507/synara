@@ -57,6 +57,16 @@ pub enum ShellCommand {
     BrowserNavigate(String),
     BrowserOpenNative(String),
     FetchProviderUsage,
+    /// Upstream #2505: the first typed character of a new-chat draft prewarms
+    /// the Claude runtime behind the scenes. Carries the client-generated
+    /// draft thread id that thread.create later reuses.
+    PrewarmDraft {
+        thread_id: String,
+        project_id: String,
+        runtime_mode: String,
+        model_selection: serde_json::Value,
+    },
+    ReleaseDraft(String),
 }
 
 static CMD_TX: OnceLock<Sender<ShellCommand>> = OnceLock::new();
@@ -80,6 +90,10 @@ pub fn send(cmd: ShellCommand) {
 
 fn now_iso() -> String {
     chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+}
+
+pub fn uuid_pub() -> String {
+    uuid()
 }
 
 fn uuid() -> String {
@@ -804,6 +818,23 @@ pub fn start_executor(handle: AppHandle<ShellState>) {
                     });
                 }
                 ShellCommand::SendMessage(text, attachments) => send_message(&client, &handle, text, attachments),
+                ShellCommand::PrewarmDraft { thread_id, project_id, runtime_mode, model_selection } => {
+                    let body = json!({
+                        "threadId": thread_id,
+                        "projectId": project_id,
+                        "runtimeMode": runtime_mode,
+                        "modelSelection": model_selection,
+                    });
+                    std::thread::spawn(move || {
+                        let _ = client.post_json("/api/provider/prewarm-draft", body);
+                    });
+                }
+                ShellCommand::ReleaseDraft(thread_id) => {
+                    let body = json!({"threadId": thread_id});
+                    std::thread::spawn(move || {
+                        let _ = client.post_json("/api/provider/release-draft", body);
+                    });
+                }
                 ShellCommand::StopTurn => stop_turn(&client, &handle),
                 ShellCommand::RenameThread(tid, title) => {
                     let cmd = json!({
@@ -1593,7 +1624,13 @@ fn create_thread(client: &Arc<Client>, handle: &AppHandle<ShellState>, text: &st
     let Some(pid) = rx.recv().ok().flatten() else {
         return Err("no project".into());
     };
-    let tid = uuid();
+    // A draft prewarmed while typing carries its client-generated id;
+    // reusing it lets the first turn adopt the warm runtime (#2505).
+    let (tx2, rx2) = channel();
+    handle.update(move |s, _tx| {
+        let _ = tx2.send(s.draft_prewarm_id.take());
+    });
+    let tid = rx2.recv().ok().flatten().unwrap_or_else(uuid);
     let title: String = text.chars().take(40).collect();
     let mut create = json!({
         "type": "thread.create",
