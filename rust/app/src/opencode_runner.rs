@@ -1023,7 +1023,14 @@ pub fn rollback_thread(thread_id: &str, num_turns: i64) -> Result<bool, WsErr> {
         for entry in &page_entries {
             let info = entry.get("info").cloned().unwrap_or_else(|| entry.clone());
             let id = info.get("id").and_then(Value::as_str).unwrap_or("");
-            let role = info.get("role").and_then(Value::as_str).unwrap_or("");
+            // Native V2 session messages form a union discriminated by `type`
+            // ("user"/"assistant"/"compaction"/...); the legacy V1 shape and
+            // the adapter bridge carry `role` on the info envelope instead.
+            let role = info
+                .get("role")
+                .and_then(Value::as_str)
+                .or_else(|| info.get("type").and_then(Value::as_str))
+                .unwrap_or("");
             if !id.is_empty() {
                 entries.push((id.to_string(), role.to_string()));
             }
