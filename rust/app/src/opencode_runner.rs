@@ -2073,7 +2073,15 @@ pub fn prewarm_thread(thread_id: &str) -> Result<bool, WsErr> {
     let password = random_token();
     let mut command = Command::new(opencode_binary());
     crate::provider_env::sanitize_provider_child(&mut command);
-    crate::provider_instances::apply_instance_environment(&mut command, "opencode");
+    // The thread's isolated provider instance owns its own sessions and
+    // credentials; a server booted with the default profile cannot find
+    // them, which made cold rollbacks (and prewarmed turns) on non-default
+    // instances fail to resume.
+    crate::provider_instances::apply_instance_environment_for(
+        &mut command,
+        "opencode",
+        model_selection.get("instanceId").and_then(Value::as_str),
+    );
     command
         .args([
             "serve",
