@@ -2036,6 +2036,12 @@ fn run_turn(thread_id: &str, message_id: &str, text: &str, cwd: &str) -> Result<
                         refresh_claude_login(
                             model_selection.get("instanceId").and_then(Value::as_str),
                         );
+                        // The stop may have landed while the bounded refresh
+                        // blocked this thread; the interrupt already tore the
+                        // CLI down, so a late prompt must not resurrect it.
+                        if cancelled.load(Ordering::SeqCst) {
+                            continue;
+                        }
                         if write_line(
                             &stdin,
                             &user_message(vec![json!({
