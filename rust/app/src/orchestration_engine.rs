@@ -8213,13 +8213,6 @@ fn message_edit_resend(command: &Map<String, Value>) -> Result<Value, WsErr> {
                     .and_then(Value::as_str)
                     .map(String::from)
             });
-        // Edit-and-resend rolls the conversation back to the edited message;
-        // restart-session providers must not resume the stale native transcript
-        // past that point, so their cursor is cleared before the continuation
-        // lookup and the next fresh start replays the retained transcript.
-        if rollback_count > 0 {
-            clear_native_session_for_restart_rollback(&conn, &thread_id);
-        }
         let session_continuation = continued_provider_session_for_start(
             &conn,
             &thread_id,
