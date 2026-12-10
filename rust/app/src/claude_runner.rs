@@ -135,6 +135,95 @@ fn edge_block_retry_delays_ms() -> Vec<u64> {
     vec![5_000, 15_000, 45_000]
 }
 
+/// Upstream CLAUDE_AUTH_REFRESH_CONTINUATION_PROMPT: Claude Code drops its
+/// API-error message from the model's history, so the conversation resumes
+/// after the last real exchange when the same CLI is re-prompted with it.
+pub(crate) const AUTH_REFRESH_CONTINUATION_PROMPT: &str =
+    "Your previous request failed because the Claude login token had expired before a response arrived. The login has been refreshed. Continue the task from where you left off.";
+
+/// Upstream isClaudeExpiredLoginError: an `authentication_failed` assistant
+/// error whose text carries the HTTP 401 status. Anything else (a direct
+/// credential failing, a 403 edge page, a rate limit) is not refreshable.
+fn is_expired_login_error(error: Option<&str>, text: &str) -> bool {
+    error == Some("authentication_failed") && text.contains("API Error: 401")
+}
+
+/// Upstream claudeLoginIsRefreshable, adapted to the Rust sanitize contract:
+/// a direct credential only reaches the child when external auth passthrough
+/// is active (otherwise sanitize strips it), and a retry against a direct
+/// credential fails the same way, so it is not worth attempting.
+fn claude_login_refreshable() -> bool {
+    let external = [
+        "ANTHROPIC_BASE_URL",
+        "CLAUDE_CODE_USE_BEDROCK",
+        "CLAUDE_CODE_USE_VERTEX",
+        "CLAUDE_CODE_USE_FOUNDRY",
+        "CLAUDE_CODE_USE_MANTLE",
+        "CLAUDE_CODE_USE_ANTHROPIC_AWS",
+    ]
+    .iter()
+    .any(|k| {
+        std::env::var(k)
+            .map(|v| {
+                let n = v.trim().to_lowercase();
+                !n.is_empty() && n != "0" && n != "false"
+            })
+            .unwrap_or(false)
+    });
+    if !external {
+        return true;
+    }
+    [
+        "ANTHROPIC_API_KEY",
+        "ANTHROPIC_AUTH_TOKEN",
+        "CLAUDE_CODE_OAUTH_TOKEN",
+    ]
+    .iter()
+    .all(|k| std::env::var(k).map(|v| v.trim().is_empty()).unwrap_or(true))
+}
+
+/// Run `claude auth status` bounded at the upstream 30s refresh timeout. The
+/// CLI validates and rotates its own stored token through its own ACL, so
+/// Synara never reads, copies, or replays any credential; Claude Code re-reads
+/// the stored token after a 401, which is what makes the in-place retry work.
+fn refresh_claude_login() {
+    let binary = claude_binary();
+    let mut command = Command::new(&binary);
+    command
+        .args(["auth", "status"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    crate::provider_env::sanitize_claude_child(&mut command);
+    let Ok(mut child) = command.spawn() else {
+        return;
+    };
+    let (tx, rx) = std::sync::mpsc::channel();
+    let pid = child.id();
+    std::thread::spawn(move || {
+        let _ = child.wait();
+        let _ = tx.send(());
+    });
+    if rx
+        .recv_timeout(std::time::Duration::from_secs(30))
+        .is_err()
+    {
+        #[cfg(unix)]
+        unsafe {
+            libc::kill(pid as i32, libc::SIGKILL);
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = std::process::Command::new("taskkill")
+                .args(["/PID", &pid.to_string(), "/F", "/T"])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
+        }
+        eprintln!("claude auth refresh: auth status timed out, killed");
+    }
+}
+
 fn user_message(content: Vec<Value>) -> Value {
     json!({
         "type": "user",
@@ -1474,6 +1563,8 @@ fn run_turn(thread_id: &str, message_id: &str, text: &str, cwd: &str) -> Result<
 
     let mut usage_windows = json!({"windows": {}});
     let mut edge_attempt = 0usize;
+    let mut expired_login_seen = false;
+    let mut auth_refresh_retried = false;
     let mut tracked_tasks: HashMap<String, crate::claude_tasks::TrackedTask> = HashMap::new();
     let mut pending_tools: HashMap<String, (String, Value)> = HashMap::new();
     let mut subagent_threads: HashMap<String, (String, String)> = HashMap::new();
@@ -1634,6 +1725,16 @@ fn run_turn(thread_id: &str, message_id: &str, text: &str, cwd: &str) -> Result<
                                 .join("")
                         })
                         .unwrap_or_default();
+                    // Upstream #2466 detection: the OAuth access token lasts a
+                    // few hours and its refresh token is single-use, so one of
+                    // several Claude processes sharing the account can lose the
+                    // refresh and send the next request with the expired token.
+                    if is_expired_login_error(
+                        v.get("error").and_then(Value::as_str),
+                        &text_out,
+                    ) {
+                        expired_login_seen = true;
+                    }
                     if !text_out.is_empty() {
                         if let Ok(c) = open_state_rw() {
                             let _ = append_assistant_text(
@@ -1912,6 +2013,31 @@ fn run_turn(thread_id: &str, message_id: &str, text: &str, cwd: &str) -> Result<
                         .or_else(|| v.pointer("/error/message").and_then(Value::as_str))
                         .unwrap_or("claude turn error")
                         .to_string();
+                    // Expired login (#2466): refresh the stored token through
+                    // the official CLI and re-prompt the same process once in
+                    // place. Claude Code re-reads the stored credential after a
+                    // 401, so the turn continues instead of failing with
+                    // "Claude is not authenticated" while the account is still
+                    // logged in. A second 401 falls through and fails the turn.
+                    if expired_login_seen
+                        && !auth_refresh_retried
+                        && !cancelled.load(Ordering::SeqCst)
+                        && claude_login_refreshable()
+                    {
+                        auth_refresh_retried = true;
+                        refresh_claude_login();
+                        if write_line(
+                            &stdin,
+                            &user_message(vec![json!({
+                                "type": "text",
+                                "text": AUTH_REFRESH_CONTINUATION_PROMPT,
+                            })]),
+                        )
+                        .is_ok()
+                        {
+                            continue;
+                        }
+                    }
                     // Edge block: keep the turn open and re-prompt the same
                     // live CLI after a backoff, mirroring upstream
                     // retryEdgeBlockedTurn. Interrupts and cancel stop it.
@@ -2688,6 +2814,189 @@ for line in sys.stdin:
             );
             std::thread::sleep(std::time::Duration::from_millis(200));
         }
+        unsafe {
+            std::env::remove_var("SYNARA_CLAUDE_CLI");
+        }
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// Upstream #2466 end to end: the first prompt dies with an
+    /// authentication_failed assistant error carrying "API Error: 401"; the
+    /// runner must refresh the login through `claude auth status` and
+    /// re-prompt the same process with the continuation prompt instead of
+    /// failing the turn, and the retry completes the turn successfully.
+    #[test]
+    fn expired_login_refreshes_and_continues_turn_in_place() {
+        if std::process::Command::new("python3")
+            .arg("--version")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_err()
+        {
+            eprintln!("skipping: python3 unavailable");
+            return;
+        }
+        let _env_guard = crate::subagent_threads::INTEGRATION_ENV_LOCK
+            .lock()
+            .unwrap();
+        let unique = format!(
+            "synara-claude-authrefresh-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_millis()
+        );
+        let home = std::env::temp_dir().join(&unique);
+        std::fs::create_dir_all(home.join("userdata")).unwrap();
+        let log_path = home.join("claude-log.txt");
+        let marker = home.join("auth-status-ran");
+        let fake = home.join("fake-claude.py");
+        std::fs::write(
+            &fake,
+            format!(
+                r#"#!/usr/bin/env python3
+import json, sys, os
+
+if sys.argv[1:] == ["auth", "status"]:
+    open(r"{marker}", "w").write("ran")
+    sys.exit(0)
+
+def emit(obj):
+    sys.stdout.write(json.dumps(obj) + chr(10))
+    sys.stdout.flush()
+
+count = 0
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    try:
+        msg = json.loads(line)
+    except json.JSONDecodeError:
+        continue
+    if msg.get("type") == "control_request":
+        emit({{"type": "control_response", "response": {{
+            "request_id": msg.get("request_id"),
+            "subtype": "success",
+            "response": {{"commands": [], "models": []}},
+        }}}})
+        continue
+    if msg.get("type") == "user":
+        count += 1
+        parts = msg.get("message", {{}}).get("content", [])
+        text = " ".join(
+            p.get("text", "") for p in parts if isinstance(p, dict) and p.get("type") == "text"
+        )
+        with open(r"{log}", "a") as f:
+            f.write("user=" + text + chr(10))
+        if count == 1:
+            emit({{"type": "system", "subtype": "init", "session_id": "claude-auth-1"}})
+            emit({{"type": "assistant", "error": "authentication_failed", "message": {{"content": [
+                {{"type": "text", "text": "API Error: 401 Unauthorized"}}]}}}})
+            emit({{"type": "result", "subtype": "error", "error": "API Error: 401", "session_id": "claude-auth-1"}})
+        else:
+            emit({{"type": "assistant", "message": {{"content": [
+                {{"type": "text", "text": "continued fine"}}]}}}})
+            emit({{"type": "result", "subtype": "success", "session_id": "claude-auth-1"}})
+"#,
+                marker = marker.display().to_string(),
+                log = log_path.display().to_string()
+            ),
+        )
+        .unwrap();
+        let wrapper = home.join("claude");
+        std::fs::write(
+            &wrapper,
+            format!("#!/bin/sh\nexec python3 '{}' \"$@\"\n", fake.display()),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        unsafe {
+            std::env::set_var("SYNARA_HOME", &home);
+            std::env::set_var("SYNARA_CLAUDE_CLI", &wrapper);
+        }
+
+        let conn = crate::orchestration_engine::open_state_rw().unwrap();
+        crate::migrations::run_pending(&conn).unwrap();
+        conn.execute(
+            "INSERT INTO projection_projects              (project_id, kind, title, workspace_root, scripts_json, created_at, updated_at)              VALUES ('proj-a', 'project', 'Auth Project', '/tmp', '[]', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+
+        let mut cmd = serde_json::Map::new();
+        cmd.insert("type".into(), serde_json::json!("thread.create"));
+        cmd.insert(
+            "commandId".into(),
+            serde_json::json!(crate::orchestration_engine::uuid_v4()),
+        );
+        cmd.insert("threadId".into(), serde_json::json!("claude-auth-t"));
+        cmd.insert("projectId".into(), serde_json::json!("proj-a"));
+        cmd.insert("title".into(), serde_json::json!("Claude auth"));
+        cmd.insert(
+            "createdAt".into(),
+            serde_json::json!("2026-01-01T00:00:01.000Z"),
+        );
+        crate::orchestration_engine::thread_create(&cmd).unwrap();
+
+        super::start_turn(
+            "claude-auth-t".to_string(),
+            crate::orchestration_engine::uuid_v4(),
+            "do the work".to_string(),
+            "/tmp".to_string(),
+        );
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        let mut log = String::new();
+        while std::time::Instant::now() < deadline {
+            if let Ok(contents) = std::fs::read_to_string(&log_path) {
+                if contents.lines().count() >= 2 {
+                    log = contents;
+                    break;
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        }
+        let lines: Vec<&str> = log.lines().collect();
+        assert_eq!(lines.len(), 2, "expected exactly two prompts: {log:?}");
+        assert_eq!(lines[0], "user=do the work");
+        assert!(
+            lines[1].contains("login has been refreshed"),
+            "second prompt must be the continuation prompt: {log:?}"
+        );
+        assert!(
+            marker.exists(),
+            "claude auth status never ran during the refresh"
+        );
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let mut status = String::new();
+        while std::time::Instant::now() < deadline {
+            if let Ok(conn) = crate::orchestration_engine::open_state_rw() {
+                let row: Option<String> = conn
+                    .query_row(
+                        "SELECT status FROM projection_thread_sessions WHERE thread_id='claude-auth-t'",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .ok();
+                if let Some(row) = row {
+                    if row == "ready" {
+                        status = row;
+                        break;
+                    }
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        }
+        assert_eq!(status, "ready", "turn must complete after the refresh");
         unsafe {
             std::env::remove_var("SYNARA_CLAUDE_CLI");
         }
