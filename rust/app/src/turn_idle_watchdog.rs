@@ -44,6 +44,19 @@ impl Drop for TurnIdleWatchdog {
     }
 }
 
+/// Put a provider child in its own process group so the watchdog kill reaches
+/// a wrapped install's real server, not just the launcher: a non-exec wrapper
+/// can otherwise keep the app-server alive holding the stdout pipe open,
+/// which leaves the runner's read loop blocked forever even after the
+/// launcher itself dies.
+pub fn configure_killable(command: &mut std::process::Command) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
+}
+
 static IDLE_TRIPS: Mutex<Option<HashMap<String, String>>> = Mutex::new(None);
 
 /// The idle-timeout message recorded for a thread whose provider child was
@@ -168,12 +181,22 @@ pub fn arm(thread_id: &str, turn_id: &str, provider: &str, budget_ms: u64, child
                 }
                 #[cfg(unix)]
                 unsafe {
-                    libc::kill(child_pid as i32, libc::SIGKILL);
+                    // Provider children are spawned as process-group leaders
+                    // (configure_killable): hit the whole group so a non-exec
+                    // wrapper cannot keep the real server alive holding the
+                    // stdout pipe open, plus the direct pid for children
+                    // spawned without a group. Both are gated on the child
+                    // still existing (a zombie counts: its group members may
+                    // be alive) so a reaped-and-recycled pid is never hit.
+                    if libc::kill(child_pid as i32, 0) == 0 {
+                        libc::kill(-(child_pid as i32), libc::SIGKILL);
+                        libc::kill(child_pid as i32, libc::SIGKILL);
+                    }
                 }
                 #[cfg(not(unix))]
                 {
                     let _ = std::process::Command::new("taskkill")
-                        .args(["/PID", &child_pid.to_string(), "/F"])
+                        .args(["/PID", &child_pid.to_string(), "/F", "/T"])
                         .output();
                 }
                 return;

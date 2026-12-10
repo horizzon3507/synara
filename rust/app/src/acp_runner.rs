@@ -1781,6 +1781,7 @@ fn discover_acp_config_models_for_instance(
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
     crate::provider_env::sanitize_provider_child(&mut command);
+    crate::turn_idle_watchdog::configure_killable(&mut command);
     crate::provider_instances::apply_instance_environment_for(&mut command, provider, instance_id);
     for (key, value) in &launch.env {
         command.env(key, value);
@@ -1917,6 +1918,7 @@ fn spawn_devin_cloud_acp() -> Result<(Child, Rpc), WsErr> {
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
     crate::provider_env::sanitize_provider_child(&mut command);
+    crate::turn_idle_watchdog::configure_killable(&mut command);
     let mut child = command.spawn().map_err(|e| {
         err(format!(
             "could not launch `{}` for Devin Cloud ACP: {e}",
@@ -2312,6 +2314,7 @@ pub fn prewarm_thread(provider: &str, thread_id: &str) -> Result<bool, WsErr> {
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
     crate::provider_env::sanitize_provider_child(&mut command);
+    crate::turn_idle_watchdog::configure_killable(&mut command);
     crate::provider_instances::apply_instance_environment_for(
         &mut command,
         provider,
@@ -2903,6 +2906,7 @@ pub(crate) fn discover_cursor_models(cwd: &str) -> Result<Value, WsErr> {
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
     crate::provider_env::sanitize_provider_child(&mut command);
+    crate::turn_idle_watchdog::configure_killable(&mut command);
     crate::provider_instances::apply_instance_environment(&mut command, "cursor");
     for (key, value) in &launch.env {
         command.env(key, value);
@@ -3034,6 +3038,7 @@ pub(crate) fn discover_acp_commands(provider: &str, cwd: &str) -> Result<Vec<Val
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
     crate::provider_env::sanitize_provider_child(&mut command);
+    crate::turn_idle_watchdog::configure_killable(&mut command);
     crate::provider_instances::apply_instance_environment(&mut command, provider);
     for (key, value) in &launch.env {
         command.env(key, value);
@@ -4718,6 +4723,7 @@ fn run_turn(
                 .stdout(Stdio::piped())
                 .stderr(Stdio::null());
             crate::provider_env::sanitize_provider_child(&mut command);
+    crate::turn_idle_watchdog::configure_killable(&mut command);
             crate::provider_instances::apply_instance_environment_for(
                 &mut command,
                 provider,
