@@ -1649,6 +1649,21 @@ fn run_turn(thread_id: &str, message_id: &str, text: &str, cwd: &str) -> Result<
                 "developer_instructions": codex_collaboration_instructions(plan_mode),
             },
         });
+        // Upstream turn idle watchdog (#2518): a codex child that stays alive
+        // but goes silent never settles the turn, so the turn is abandoned
+        // after the configured inactivity budget. Arming before turn/start
+        // also covers the acceptance wait itself — a child that never
+        // acknowledges the request is exactly the wedged shape this watchdog
+        // exists for. Any inbound app-server message is progress; the clock
+        // pauses while approvals wait.
+        let idle_budget = crate::turn_idle_watchdog::budget_ms("codex", 900_000);
+        let watchdog = crate::turn_idle_watchdog::arm(
+            thread_id,
+            &turn_id,
+            "Codex",
+            idle_budget,
+            child.id(),
+        );
         let turn_res = rpc.call("turn/start", turn_params)?;
         provider_turn_accepted = true;
         let provider_turn_id = turn_res
@@ -1678,18 +1693,6 @@ fn run_turn(thread_id: &str, message_id: &str, text: &str, cwd: &str) -> Result<
             Some(&provider_thread_id),
         )?;
 
-        // Upstream turn idle watchdog (#2518): a codex child that stays alive
-        // but goes silent never settles the turn, so the turn is abandoned
-        // after the configured inactivity budget. Any inbound app-server
-        // message is progress; the watchdog pauses while approvals wait.
-        let idle_budget = crate::turn_idle_watchdog::budget_ms("codex", 900_000);
-        let watchdog = crate::turn_idle_watchdog::arm(
-            thread_id,
-            &turn_id,
-            "Codex",
-            idle_budget,
-            child.id(),
-        );
         let mut text_buf = String::new();
         let mut last_flush = std::time::Instant::now();
         // codex multi-agent v2: agentThreadId -> (child thread id, child message id)
