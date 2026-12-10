@@ -1433,25 +1433,41 @@ fn prewarm_with_input(
     let mut reader = BufReader::new(stdout);
     match initialize_cli(&stdin, &mut reader) {
         Ok(()) => {
-            let reparked = if let Ok(mut parked_map) = PARKED.lock() {
-                parked_map.insert(
-                    thread_id.to_string(),
-                    ParkedClaude {
-                        child,
-                        stdin,
-                        reader,
-                        session_id: stored_session,
-                        launch_key,
-                    },
-                );
-                true
+            // A prewarm can finish after the first turn already ran cold and
+            // parked its real session: the warm empty process must never
+            // replace it, or the next turn adopts a context-less CLI and the
+            // continuation history is lost. An existing live parked session
+            // always wins; a dead one is replaced as before.
+            let mut reparked = false;
+            if let Ok(mut parked_map) = PARKED.lock() {
+                let existing_alive = parked_map
+                    .get_mut(thread_id)
+                    .map(|parked| parked.child.try_wait().ok().flatten().is_none())
+                    .unwrap_or(false);
+                if existing_alive {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                } else {
+                    parked_map.insert(
+                        thread_id.to_string(),
+                        ParkedClaude {
+                            child,
+                            stdin,
+                            reader,
+                            session_id: stored_session,
+                            launch_key,
+                        },
+                    );
+                    reparked = true;
+                }
             } else {
-                false
-            };
+                let _ = child.kill();
+                let _ = child.wait();
+            }
             if reparked {
                 crate::parked_lru::register(thread_id, "claude");
             }
-            Ok(true)
+            Ok(reparked)
         }
         Err(e) => {
             let _ = child.kill();
