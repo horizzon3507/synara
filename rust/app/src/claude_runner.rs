@@ -1373,10 +1373,9 @@ fn run_turn(thread_id: &str, message_id: &str, text: &str, cwd: &str) -> Result<
     // transcript in memory; adopting it would undo the rollback, so it is
     // discarded and a fresh session spawns instead.
     let parked = if rollback_bootstrap_pending {
-        parked.map(|mut p| {
-            let _ = p.child.kill();
-            p
-        });
+        if let Some(stale) = parked {
+            drop_parked(stale);
+        }
         None
     } else {
         parked

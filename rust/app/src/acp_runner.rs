@@ -4652,6 +4652,13 @@ fn run_turn(
         .and_then(|mut map| map.remove(thread_id))
         .and_then(|mut p| {
             let alive = matches!(p.child.try_wait(), Ok(None));
+            // A process parked before the revert still holds the reverted
+            // turns in its native session; adopting it would undo the
+            // rollback, so it is discarded exactly like a launch mismatch.
+            if alive && rollback_bootstrap_pending {
+                drop_parked(p);
+                return None;
+            }
             if alive && p.launch_key == launch_key {
                 Some(p)
             } else {
