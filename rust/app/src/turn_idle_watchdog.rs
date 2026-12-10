@@ -124,6 +124,24 @@ fn awaiting_human(thread_id: &str) -> bool {
     .unwrap_or(false)
 }
 
+/// A turn whose state already settled in the projection must not lose its
+/// process to a timeout measured while it was still running: by then the
+/// child may already be parked for reuse by the next turn, and killing it
+/// would destroy healthy in-flight work. A missing row means the turn never
+/// materialized, so it cannot have settled.
+fn turn_already_settled(turn_id: &str) -> bool {
+    let Ok(conn) = open_state_rw() else {
+        return false;
+    };
+    conn.query_row(
+        "SELECT state FROM projection_turns WHERE turn_id = ?1",
+        [turn_id],
+        |r| r.get::<_, String>(0),
+    )
+    .map(|state| matches!(state.as_str(), "completed" | "error" | "interrupted"))
+    .unwrap_or(false)
+}
+
 /// Arm a watchdog for a running provider turn. `child_pid` is force-killed on
 /// timeout so the runner's read loop unwinds; the runner observes the trip
 /// through `take_idle_trip` and reports the upstream abandon message.
@@ -167,6 +185,13 @@ pub fn arm(thread_id: &str, turn_id: &str, provider: &str, budget_ms: u64, child
                 .map(|last| last.elapsed().as_millis() as u64)
                 .unwrap_or(0);
             if idle_ms >= budget_ms {
+                // The clock was sampled while the turn was still running, but
+                // settling disarms asynchronously: re-check right before the
+                // kill so a just-finished turn does not lose a process that
+                // may already be parked for reuse by the next one.
+                if watcher_stop.load(Ordering::SeqCst) || turn_already_settled(&tid_turn) {
+                    return;
+                }
                 let idle_seconds = idle_ms / 1000;
                 let message = format!(
                     "{provider_name} stopped responding (no activity for {idle_seconds}s); the turn was aborted."
