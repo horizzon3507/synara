@@ -10,7 +10,14 @@ use axum::http::StatusCode;
 use axum::response::Response;
 use serde_json::{Value, json};
 
-pub async fn prewarm_draft(body: axum::extract::Json<Value>) -> Response {
+pub async fn prewarm_draft(headers: axum::http::HeaderMap, body: axum::extract::Json<Value>) -> Response {
+    // These endpoints spawn provider processes in a workspace, so unlike
+    // read-only or local-loopback-tolerant routes they require an
+    // authenticated session whenever one is required at all; the shell and
+    // tunneled paired devices both carry it.
+    if crate::auth_http::authenticate(&headers).is_none() {
+        return json_response(StatusCode::UNAUTHORIZED, json!({"started": false, "error": "authentication required"}));
+    }
     let body = body.0;
     let thread_id = body.get("threadId").and_then(Value::as_str).unwrap_or("");
     let project_id = body.get("projectId").and_then(Value::as_str).unwrap_or("");
@@ -72,7 +79,10 @@ pub async fn prewarm_draft(body: axum::extract::Json<Value>) -> Response {
     }
 }
 
-pub async fn release_draft(body: axum::extract::Json<Value>) -> Response {
+pub async fn release_draft(headers: axum::http::HeaderMap, body: axum::extract::Json<Value>) -> Response {
+    if crate::auth_http::authenticate(&headers).is_none() {
+        return json_response(StatusCode::UNAUTHORIZED, json!({"released": false, "error": "authentication required"}));
+    }
     let thread_id = body
         .0
         .get("threadId")
