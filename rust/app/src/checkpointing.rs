@@ -1685,18 +1685,13 @@ fn revert_inner(thread_id: &str, turn_count: i64, root: &Path) -> Result<Option<
     }
 
     // Restart-session providers (claude, omp, droid) cannot rewind natively:
-    // upstream clears their resume cursor and marks the transcript bootstrap
-    // pending so the next fresh session replays the retained transcript
-    // instead of silently continuing from stale pre-revert history.
+    // their cursor clearing and bootstrap marking commit atomically with the
+    // transcript pruning in `thread.revert.complete` rather than here, so a
+    // crash mid-revert cannot split durable state.
     let restart_session = matches!(
         provider.as_deref(),
         Some("claudeAgent") | Some("claude") | Some("omp") | Some("droid")
     );
-    if rolled_back_turns > 0 && restart_session {
-        if let Ok(conn) = open_state_rw() {
-            crate::orchestration_engine::clear_native_session_for_restart_rollback(&conn, thread_id);
-        }
-    }
 
     // Domain state is authoritative, so the rescue ref is dropped only once
     // the completion command has committed (see `thread.revert.complete`).

@@ -9448,7 +9448,23 @@ fn revert_complete(command: &Map<String, Value>) -> Result<Value, WsErr> {
         .unwrap_or(Value::Null);
     let seq = commit_events_with_projection(&conn, &events, &command_id, |conn, sequence| {
         append_activity_projection(conn, &thread_id, &activity, sequence)?;
-        apply_checkpoint_revert_projection(conn, &thread_id, turn_count, &created_at)
+        // Restart-session providers cannot rewind natively: clearing their
+        // cursor and marking the transcript bootstrap pending must commit in
+        // the same transaction as the transcript pruning, or a crash between
+        // the writes would leave the old transcript without its resume
+        // binding. Turns beyond the revert point prove a real rollback.
+        let rolled_back: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM projection_turns                  WHERE thread_id = ?1 AND checkpoint_turn_count > ?2",
+                params![thread_id, turn_count],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        apply_checkpoint_revert_projection(conn, &thread_id, turn_count, &created_at)?;
+        if rolled_back > 0 {
+            clear_native_session_for_restart_rollback(conn, &thread_id);
+        }
+        Ok(())
     })?;
     // Domain state is authoritative, so the pre-revert rescue ref is dropped
     // only once the completion has committed. If the process crashed before
