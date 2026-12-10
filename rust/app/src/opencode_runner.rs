@@ -1051,6 +1051,30 @@ pub fn rollback_thread(thread_id: &str, num_turns: i64) -> Result<bool, WsErr> {
         cursor = Some(next);
     }
 
+    // V1 keeps reverted messages in storage until the next prompt: the
+    // endpoint returns turns OpenCode has already discarded, so a second
+    // rewind before any new prompt would target the same boundary again and
+    // leave the extra turn in the model's context. Honor the session's
+    // existing revert cut first.
+    if protocol != OpenCodeProtocol::V2 {
+        let path = format!("/session/{encoded}");
+        if let Ok((status, body)) = http_request(port, "GET", &path, &auth, None) {
+            if status < 400 {
+                if let Ok(session) = serde_json::from_str::<Value>(&body) {
+                    let existing = session
+                        .pointer("/revert/messageID")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    if !existing.is_empty() {
+                        if let Some(pos) = entries.iter().position(|(id, _)| id == existing) {
+                            entries.truncate(pos);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     // Both protocols count user turns (including interrupted ones with no
     // assistant reply) and target the user message that opened the first
     // rolled-back turn. V1's revert endpoint cuts at the user prompt owning
