@@ -939,6 +939,214 @@ pub fn compact_thread(thread_id: &str) -> Result<bool, WsErr> {
     Ok(true)
 }
 
+/// Upstream rollbackThread: rewind the native OpenCode conversation by
+/// `num_turns` user turns so a checkpoint revert does not leave the provider
+/// continuing from pre-revert history. Native V2 servers use the two-phase
+/// boundary — stage with `files: false` (Synara owns workspace checkpoints,
+/// the provider must not touch them) then commit, clearing the staged cut
+/// when the commit fails so a later prompt cannot commit it implicitly.
+/// Legacy V1 servers take the single-shot revert targeting the last retained
+/// assistant message, exactly like upstream's adapter selection.
+pub fn rollback_thread(thread_id: &str, num_turns: i64) -> Result<bool, WsErr> {
+    if num_turns < 1 {
+        return Ok(false);
+    }
+    if has_running_turn(thread_id) {
+        return Err(err("cannot roll back while a turn is running"));
+    }
+    let conn = open_state_rw()?;
+    let stored_session: Option<String> = conn
+        .query_row(
+            "SELECT COALESCE(provider_thread_id, provider_session_id) \
+             FROM projection_thread_sessions WHERE thread_id = ?1 AND provider_name = 'opencode'",
+            params![thread_id],
+            |r| r.get::<_, Option<String>>(0),
+        )
+        .ok()
+        .flatten()
+        .or_else(|| crate::provider_resume::imported_session_id(&conn, thread_id, "opencode"));
+    let Some(stored_session) = stored_session else {
+        return Ok(false);
+    };
+    drop(conn);
+
+    let warm = |thread_id: &str| {
+        PARKED.lock().ok().and_then(|m| {
+            m.get(thread_id)
+                .map(|p| (p.port, p.password.clone(), p.session_id.clone()))
+        })
+    };
+    let (port, password, session_id) = match warm(thread_id) {
+        Some(entry) => entry,
+        None => {
+            prewarm_thread(thread_id)?;
+            warm(thread_id).ok_or_else(|| err("OpenCode provider session is unavailable"))?
+        }
+    };
+    if session_id != stored_session {
+        return Err(err("OpenCode provider session resumed the wrong native session"));
+    }
+
+    let auth = basic_auth_header(&password);
+    let protocol = detect_protocol(port, &auth);
+    let encoded = urlencode_component(&session_id);
+
+    // Fetch the full transcript paged, like upstream session.messages.
+    let mut entries: Vec<(String, String)> = Vec::new();
+    let mut cursor: Option<String> = None;
+    let mut seen_cursors = std::collections::HashSet::new();
+    loop {
+        let path = if protocol == OpenCodeProtocol::V2 {
+            let page_query = match cursor.as_deref() {
+                Some(cursor) => format!("limit=200&cursor={}", urlencode_component(cursor)),
+                None => "limit=200&order=asc".to_string(),
+            };
+            format!("/api/session/{encoded}/message?{page_query}")
+        } else {
+            format!("/session/{encoded}/message")
+        };
+        let (status, body) = http_request(port, "GET", &path, &auth, None)?;
+        if status >= 400 {
+            return Err(err(format!(
+                "opencode rollback messages HTTP {status}: {body}"
+            )));
+        }
+        let parsed: Value = serde_json::from_str(&body)
+            .map_err(|e| err(format!("opencode rollback messages parse: {e}")))?;
+        let page_entries = if let Some(entries) = parsed.as_array() {
+            entries.clone()
+        } else if let Some(entries) = parsed.get("data").and_then(Value::as_array) {
+            entries.clone()
+        } else {
+            return Err(err("opencode rollback messages response had no entries"));
+        };
+        for entry in &page_entries {
+            let info = entry.get("info").cloned().unwrap_or_else(|| entry.clone());
+            let id = info.get("id").and_then(Value::as_str).unwrap_or("");
+            let role = info.get("role").and_then(Value::as_str).unwrap_or("");
+            if !id.is_empty() {
+                entries.push((id.to_string(), role.to_string()));
+            }
+        }
+        if protocol != OpenCodeProtocol::V2 {
+            break;
+        }
+        let next = parsed
+            .pointer("/cursor/next")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string);
+        let Some(next) = next else { break };
+        if !seen_cursors.insert(next.clone()) {
+            return Err(err("OpenCode returned a repeated message cursor."));
+        }
+        cursor = Some(next);
+    }
+
+    // Upstream target selection: V2 counts user turns (including interrupted
+    // ones with no assistant reply); V1 counts the retained assistant steps.
+    let target: Option<String> = if protocol == OpenCodeProtocol::V2 {
+        let user_ids: Vec<&str> = entries
+            .iter()
+            .filter(|(_, role)| role == "user")
+            .map(|(id, _)| id.as_str())
+            .collect();
+        if user_ids.is_empty() {
+            return Ok(false);
+        }
+        let index = user_ids.len().saturating_sub(num_turns as usize);
+        user_ids.get(index).map(|id| id.to_string())
+    } else {
+        let assistant_ids: Vec<&str> = entries
+            .iter()
+            .filter(|(_, role)| role == "assistant")
+            .map(|(id, _)| id.as_str())
+            .collect();
+        let target_index = assistant_ids.len() as i64 - num_turns - 1;
+        if target_index >= 0 {
+            assistant_ids.get(target_index as usize).map(|id| id.to_string())
+        } else {
+            None
+        }
+    };
+
+    if protocol == OpenCodeProtocol::V2 {
+        // The native boundary cuts before a user message; re-derive it from
+        // the target exactly like the upstream V2 client bridge.
+        let target_index = target
+            .as_deref()
+            .and_then(|tid| entries.iter().position(|(id, _)| id == tid))
+            .map(|i| i as i64)
+            .unwrap_or(-1);
+        if target.is_some() && target_index < 0 {
+            return Err(err(
+                "OpenCode rollback target is missing from the session history.",
+            ));
+        }
+        let after = if entries
+            .get(target_index.max(0) as usize)
+            .map(|(_, role)| role == "user")
+            .unwrap_or(false)
+        {
+            target_index
+        } else {
+            target_index + 1
+        };
+        let boundary = entries
+            .iter()
+            .skip(after.max(0) as usize)
+            .find(|(_, role)| role == "user")
+            .map(|(id, _)| id.clone());
+        let Some(boundary) = boundary else {
+            return Err(err(
+                "OpenCode rollback could not find the requested turn boundary.",
+            ));
+        };
+        let stage_path = format!("/api/session/{encoded}/revert/stage");
+        let (status, body) = http_request(
+            port,
+            "POST",
+            &stage_path,
+            &auth,
+            Some(&json!({"messageID": boundary, "files": false})),
+        )?;
+        if status >= 400 {
+            return Err(err(format!(
+                "opencode revert stage HTTP {status}: {body}"
+            )));
+        }
+        let commit_path = format!("/api/session/{encoded}/revert/commit");
+        let commit_result = http_request(port, "POST", &commit_path, &auth, None);
+        match commit_result {
+            Ok((status, body)) if status < 400 => {}
+            outcome => {
+                // A failed commit must not leave a staged cut for the next
+                // prompt to commit implicitly.
+                let clear_path = format!("/api/session/{encoded}/revert/clear");
+                let _ = http_request(port, "POST", &clear_path, &auth, None);
+                return match outcome {
+                    Ok((status, body)) => Err(err(format!(
+                        "opencode revert commit HTTP {status}: {body}"
+                    ))),
+                    Err(e) => Err(e),
+                };
+            }
+        }
+    } else {
+        let path = format!("/session/{encoded}/revert");
+        let body = match target.as_deref() {
+            Some(message_id) => json!({"messageID": message_id}),
+            None => json!({}),
+        };
+        let (status, body) = http_request(port, "POST", &path, &auth, Some(&body))?;
+        if status >= 400 {
+            return Err(err(format!("opencode revert HTTP {status}: {body}")));
+        }
+    }
+    Ok(true)
+}
+
 fn opencode_display_name(name: &str) -> String {
     name.split(['-', '_', ' '])
         .filter(|part| !part.is_empty())
@@ -2931,6 +3139,182 @@ mod tests {
     /// serve` binary (python) emits SSE events for a root session and a child
     /// subagent session; the runner must materialize a native child thread
     /// with `parent_thread_id` set and route the child text into it.
+    /// Upstream rollbackThread end-to-end against a fake V2 server: reverting
+    /// two turns stages a boundary before the user message that opened the
+    /// first rolled-back turn with files disabled, commits it, and never
+    /// leaves the staged cut behind.
+    #[test]
+    fn rollback_thread_stages_and_commits_v2_boundary() {
+        if std::process::Command::new("python3")
+            .arg("--version")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map(|st| !st.success())
+            .unwrap_or(true)
+        {
+            return;
+        }
+        let unique = format!(
+            "synara-oc-rollback-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_millis()
+        );
+        let home = std::env::temp_dir().join(&unique);
+        std::fs::create_dir_all(home.join("userdata")).unwrap();
+        let logf = home.join("fake-log.txt");
+        let fake = home.join("fake-opencode-v2.py");
+        std::fs::write(
+            &fake,
+            r#"#!/usr/bin/env python3
+import json, sys, os
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+port = 0
+args = sys.argv[1:]
+if "--port" in args:
+    port = int(args[args.index("--port") + 1])
+
+LOGF = os.environ.get("FAKE_OPENCODE_LOG", "/tmp/fake-opencode-log.txt")
+def logreq(msg):
+    with open(LOGF, "a") as f:
+        f.write(msg + "\n")
+
+TRANSCRIPT = [
+    {"id": "u1", "role": "user"},
+    {"id": "a1", "role": "assistant"},
+    {"id": "u2", "role": "user"},
+    {"id": "a2", "role": "assistant"},
+    {"id": "u3", "role": "user"},
+    {"id": "a3", "role": "assistant"},
+]
+
+class H(BaseHTTPRequestHandler):
+    def log_message(self, *a):
+        pass
+    def _send(self, code, body=b"", ctype="application/json"):
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        if body:
+            self.wfile.write(body)
+    def _body(self):
+        length = int(self.headers.get("Content-Length") or 0)
+        return self.rfile.read(length).decode() if length else ""
+    def do_GET(self):
+        if self.path == "/api/info":
+            self._send(200, json.dumps({"version": "2.0.0", "pid": 1, "urls": []}).encode())
+            return
+        if "/message" in self.path:
+            self._send(200, json.dumps(TRANSCRIPT).encode())
+            return
+        self._send(200, b"{}")
+    def do_POST(self):
+        body = self._body()
+        logreq("POST " + self.path + " " + body)
+        self._send(200, b"{}")
+    def do_PATCH(self):
+        self._body()
+        self._send(200, b"{}")
+    def do_PUT(self):
+        self._body()
+        self._send(404, b"{}")
+
+ThreadingHTTPServer(("127.0.0.1", port), H).serve_forever()
+"#,
+        )
+        .unwrap();
+        let wrapper = home.join("opencode");
+        std::fs::write(
+            &wrapper,
+            format!("#!/bin/sh
+exec python3 '{}' \"$@\"
+", fake.display()),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+            std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        unsafe {
+            std::env::set_var("SYNARA_HOME", &home);
+            std::env::set_var("SYNARA_OPENCODE_CLI", &wrapper);
+            std::env::set_var("FAKE_OPENCODE_LOG", &logf);
+        }
+
+        let conn = crate::orchestration_engine::open_state_rw().unwrap();
+        crate::migrations::run_pending(&conn).unwrap();
+        conn.execute(
+            "INSERT INTO projection_projects              (project_id, kind, title, workspace_root, scripts_json, created_at, updated_at)              VALUES ('proj-rb', 'project', 'RB Project', '/tmp', '[]', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+
+        let mut cmd = serde_json::Map::new();
+        cmd.insert("type".into(), serde_json::json!("thread.create"));
+        cmd.insert(
+            "commandId".into(),
+            serde_json::json!(crate::orchestration_engine::uuid_v4()),
+        );
+        cmd.insert("threadId".into(), serde_json::json!("oc-rb-thread"));
+        cmd.insert("projectId".into(), serde_json::json!("proj-rb"));
+        cmd.insert("title".into(), serde_json::json!("RB thread"));
+        cmd.insert(
+            "createdAt".into(),
+            serde_json::json!("2026-01-01T00:00:01.000Z"),
+        );
+        crate::orchestration_engine::thread_create(&cmd).unwrap();
+
+        // Bind the thread to an existing native session, as a completed turn
+        // would have left it.
+        let conn = crate::orchestration_engine::open_state_rw().unwrap();
+        conn.execute(
+            "INSERT OR REPLACE INTO projection_thread_sessions              (thread_id, status, provider_name, provider_session_id, provider_thread_id,               active_turn_id, last_error, updated_at, runtime_mode, provider_instance_id)              VALUES ('oc-rb-thread', 'ready', 'opencode', 'oc-sess-1', 'oc-sess-1',               NULL, NULL, '2026-01-01T00:00:04.000Z', 'full-access', 'opencode');",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+
+        let result = super::rollback_thread("oc-rb-thread", 2);
+        assert!(
+            matches!(result, Ok(true)),
+            "rollback did not complete: {result:?}"
+        );
+
+        let log = std::fs::read_to_string(&logf).unwrap_or_default();
+        // num_turns=2 over three user turns targets u2: the boundary cuts
+        // before the first rolled-back turn, never restoring files.
+        assert!(
+            log.contains("revert/stage") && log.contains("\"messageID\": \"u2\"") || log.contains("revert/stage") && log.contains("\"messageID\":\"u2\""),
+            "stage missing or wrong boundary: {log}"
+        );
+        assert!(
+            log.contains("\"files\": false") || log.contains("\"files\":false"),
+            "stage did not disable file restore: {log}"
+        );
+        assert!(
+            log.contains("revert/commit"),
+            "commit never issued: {log}"
+        );
+        assert!(
+            !log.contains("revert/clear"),
+            "clear fired on the happy path: {log}"
+        );
+
+        super::drop_thread_resources(&"oc-rb-thread".to_string());
+        unsafe {
+            std::env::remove_var("SYNARA_OPENCODE_CLI");
+            std::env::remove_var("FAKE_OPENCODE_LOG");
+        }
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
     #[test]
     fn routes_child_session_events_into_native_child_thread() {
         if std::process::Command::new("python3")

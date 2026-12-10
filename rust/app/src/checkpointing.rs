@@ -1615,10 +1615,11 @@ fn rollback_provider_conversation_after_revert(
         .ok()
         .flatten();
     drop(conn);
-    if provider.as_deref() != Some("codex") {
-        return Ok(false);
+    match provider.as_deref() {
+        Some("codex") => crate::codex_runner::rollback_thread(thread_id, num_turns),
+        Some("opencode") => crate::opencode_runner::rollback_thread(thread_id, num_turns),
+        _ => Ok(false),
     }
-    crate::codex_runner::rollback_thread(thread_id, num_turns)
 }
 
 fn revert_inner(thread_id: &str, turn_count: i64, root: &Path) -> Result<Option<String>, WsErr> {
