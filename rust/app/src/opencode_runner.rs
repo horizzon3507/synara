@@ -1051,32 +1051,22 @@ pub fn rollback_thread(thread_id: &str, num_turns: i64) -> Result<bool, WsErr> {
         cursor = Some(next);
     }
 
-    // Upstream target selection: V2 counts user turns (including interrupted
-    // ones with no assistant reply); V1 counts the retained assistant steps.
-    let target: Option<String> = if protocol == OpenCodeProtocol::V2 {
-        let user_ids: Vec<&str> = entries
-            .iter()
-            .filter(|(_, role)| role == "user")
-            .map(|(id, _)| id.as_str())
-            .collect();
-        if user_ids.is_empty() {
-            return Ok(false);
-        }
-        let index = user_ids.len().saturating_sub(num_turns as usize);
-        user_ids.get(index).map(|id| id.to_string())
-    } else {
-        let assistant_ids: Vec<&str> = entries
-            .iter()
-            .filter(|(_, role)| role == "assistant")
-            .map(|(id, _)| id.as_str())
-            .collect();
-        let target_index = assistant_ids.len() as i64 - num_turns - 1;
-        if target_index >= 0 {
-            assistant_ids.get(target_index as usize).map(|id| id.to_string())
-        } else {
-            None
-        }
-    };
+    // Both protocols count user turns (including interrupted ones with no
+    // assistant reply) and target the user message that opened the first
+    // rolled-back turn. V1's revert endpoint cuts at the user prompt owning
+    // the target message, so an assistant target would remove one turn
+    // Synara retains — and its schema requires a messageID, which the user
+    // target always provides, even for a full rewind.
+    let user_ids: Vec<&str> = entries
+        .iter()
+        .filter(|(_, role)| role == "user")
+        .map(|(id, _)| id.as_str())
+        .collect();
+    if user_ids.is_empty() {
+        return Ok(false);
+    }
+    let index = user_ids.len().saturating_sub(num_turns as usize);
+    let target: Option<String> = user_ids.get(index).map(|id| id.to_string());
 
     if protocol == OpenCodeProtocol::V2 {
         // The native boundary cuts before a user message; re-derive it from
@@ -1141,11 +1131,11 @@ pub fn rollback_thread(thread_id: &str, num_turns: i64) -> Result<bool, WsErr> {
             }
         }
     } else {
-        let path = format!("/session/{encoded}/revert");
-        let body = match target.as_deref() {
-            Some(message_id) => json!({"messageID": message_id}),
-            None => json!({}),
+        let Some(message_id) = target.as_deref() else {
+            return Ok(false);
         };
+        let path = format!("/session/{encoded}/revert");
+        let body = json!({"messageID": message_id});
         let (status, body) = http_request(port, "POST", &path, &auth, Some(&body))?;
         if status >= 400 {
             return Err(err(format!("opencode revert HTTP {status}: {body}")));
@@ -3190,12 +3180,12 @@ def logreq(msg):
         f.write(msg + "\n")
 
 TRANSCRIPT = [
-    {"id": "u1", "role": "user"},
-    {"id": "a1", "role": "assistant"},
-    {"id": "u2", "role": "user"},
-    {"id": "a2", "role": "assistant"},
-    {"id": "u3", "role": "user"},
-    {"id": "a3", "role": "assistant"},
+    {"id": "u1", "type": "user"},
+    {"id": "a1", "type": "assistant"},
+    {"id": "u2", "type": "user"},
+    {"id": "a2", "type": "assistant"},
+    {"id": "u3", "type": "user"},
+    {"id": "a3", "type": "assistant"},
 ]
 
 class H(BaseHTTPRequestHandler):
