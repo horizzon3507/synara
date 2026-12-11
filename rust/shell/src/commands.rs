@@ -1078,13 +1078,18 @@ fn open_thread(client: &Arc<Client>, handle: &AppHandle<ShellState>, tid: String
     handle.update({
         let tid = tid.clone();
         move |s, _tx| {
+            let switching_away = s
+                .edit_target
+                .as_ref()
+                .is_some_and(|(edit_tid, _)| edit_tid != &tid);
             s.selected_thread = Some(tid);
             s.messages.clear();
             s.transcript_visible_limit = 80;
             // A pending edit belongs to the thread it started in: without
             // clearing it here the prefilled text would post as a new prompt
-            // in this chat instead of editing the original message.
-            if s.edit_target.is_some() {
+            // in this chat instead of editing the original message. Reopening
+            // the SAME chat is not a switch — the edit must survive it.
+            if switching_away {
                 s.edit_target = None;
                 if let Some(stashed) = s.edit_stashed_draft.take() {
                     s.prompt = rune::TextEdit::new(stashed);
