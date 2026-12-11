@@ -7031,17 +7031,39 @@ fn thread_has_in_flight(conn: &Connection, thread_id: &str) -> Result<bool, WsEr
 /// threadHasCheckpointRevertInProgress: latest checkpoint-revert lifecycle
 /// activity is the started marker.
 fn thread_has_revert_in_progress(conn: &Connection, thread_id: &str) -> Result<bool, WsErr> {
-    let kind: Option<String> = conn
+    Ok(thread_revert_in_progress_scope(conn, thread_id)?.is_some())
+}
+
+/// Scope of the in-progress checkpoint revert, if any. Legacy activities
+/// without a scope payload count as thread-scope (the strict default).
+fn thread_revert_in_progress_scope(
+    conn: &Connection,
+    thread_id: &str,
+) -> Result<Option<String>, WsErr> {
+    let row: Option<(String, Option<String>)> = conn
         .query_row(
-            "SELECT kind FROM projection_thread_activities \
+            "SELECT kind, payload_json FROM projection_thread_activities \
              WHERE thread_id = ?1 \
                AND kind IN ('checkpoint.revert.started','checkpoint.revert.succeeded','checkpoint.revert.failed') \
              ORDER BY sequence DESC, created_at DESC, activity_id DESC LIMIT 1",
             params![thread_id],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .ok();
-    Ok(kind.as_deref() == Some("checkpoint.revert.started"))
+    match row {
+        Some((kind, payload)) if kind == "checkpoint.revert.started" => {
+            let scope = payload
+                .and_then(|p| serde_json::from_str::<serde_json::Value>(&p).ok())
+                .and_then(|v| {
+                    v.get("scope")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::to_string)
+                })
+                .unwrap_or_else(|| "thread".to_string());
+            Ok(Some(scope))
+        }
+        _ => Ok(None),
+    }
 }
 
 fn project_meta_update(command: &Map<String, Value>) -> Result<Value, WsErr> {
@@ -7457,10 +7479,17 @@ fn checkpoint_revert(command: &Map<String, Value>) -> Result<Value, WsErr> {
             "Thread '{thread_id}' has an active turn. Interrupt the current turn before reverting checkpoints."
         )));
     }
-    if thread_has_revert_in_progress(&conn, &thread_id)? {
-        return Err(err(format!(
-            "Thread '{thread_id}' already has a checkpoint revert in progress."
-        )));
+    if let Some(inflight_scope) = thread_revert_in_progress_scope(&conn, &thread_id)? {
+        // Multi-turn file-undo cards fire one undo per turn back-to-back, and
+        // the undo worker serializes execution behind a mutex, so queueing
+        // files-scope requests is safe. Anything overlapping a thread-scope
+        // restore would race the worktree and stays rejected.
+        let queueable = scope == "files" && inflight_scope == "files";
+        if !queueable {
+            return Err(err(format!(
+                "Thread '{thread_id}' already has a checkpoint revert in progress."
+            )));
+        }
     }
     let activity_id = uuid_v4();
     let started = out_event(
