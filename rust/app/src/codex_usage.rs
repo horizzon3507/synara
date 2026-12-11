@@ -606,16 +606,31 @@ fn app_server_account_usage() -> Result<(Value, Value), WsErr> {
                 sent_reads = true;
                 continue;
             }
-            if id == 2 {
-                account = Some(v.get("result").cloned().unwrap_or(Value::Null));
-            } else if id == 3 {
-                rate_limits = Some(v.get("result").cloned().unwrap_or(Value::Null));
+            if id == 2 || id == 3 {
+                // A rejected request (method unknown to this CLI release,
+                // upstream-params mismatch) must fail the probe: treating it
+                // as an empty success would replace the last known quotas
+                // with a healthy-but-empty snapshot.
+                if let Some(error) = v.get("error") {
+                    let message = error
+                        .get("message")
+                        .and_then(Value::as_str)
+                        .unwrap_or("codex app-server rejected the usage read");
+                    return Err(err(message));
+                }
+                let result = v.get("result").cloned().unwrap_or(Value::Null);
+                if id == 2 {
+                    account = Some(result);
+                } else {
+                    rate_limits = Some(result);
+                }
             }
         }
-        Ok((
-            account.unwrap_or(Value::Null),
-            rate_limits.unwrap_or(Value::Null),
-        ))
+        let rate_limits = rate_limits.unwrap_or(Value::Null);
+        if rate_limits.is_null() {
+            return Err(err("codex app-server returned no rate limits"));
+        }
+        Ok((account.unwrap_or(Value::Null), rate_limits))
     })();
     let _ = child.kill();
     let _ = child.wait();
