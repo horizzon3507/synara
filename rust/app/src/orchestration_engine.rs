@@ -8219,6 +8219,14 @@ fn message_edit_resend(command: &Map<String, Value>) -> Result<Value, WsErr> {
         removed_turns
     };
 
+    // Pre-flight the same workspace rejection thread_turn_start applies: the
+    // execution below prunes the conversation BEFORE launching the
+    // replacement turn, so a launch-time rejection would erase the original
+    // prompt and reply with no replacement. Fail the edit up front instead.
+    if resolve_thread_provider_cwd(&conn, &thread_id).is_none() {
+        return Err(err("This thread's workspace is no longer available."));
+    }
+
     let mut payload = Map::new();
     payload.insert("threadId".into(), json!(thread_id));
     payload.insert("messageId".into(), json!(message_id));
@@ -8322,6 +8330,39 @@ fn message_edit_resend(command: &Map<String, Value>) -> Result<Value, WsErr> {
     // and the fresh turn is dispatched through thread_turn_start itself so
     // the message row, turn-start journal, checkpoint capture and provider
     // spawn all behave exactly like a normal send.
+    // The replacement turn reuses the rolled-back turn's checkpoint count,
+    // and the resend reuses the message id — but checkpoint capture
+    // early-returns on an existing ref, so the replaced turn's snapshots
+    // would wrongly become the replacement's baseline and result. Delete the
+    // rolled-back turn's checkpoint family before pruning; those snapshots
+    // describe a conversation branch that no longer exists.
+    if let Some(cwd) = resolve_thread_workspace_cwd(&conn, &thread_id) {
+        let cwd = std::path::Path::new(&cwd);
+        let mut refs_to_delete: Vec<String> = Vec::new();
+        let token = crate::checkpointing::thread_token(&thread_id);
+        for turn_id in &removed {
+            let count: Option<i64> = conn
+                .query_row(
+                    "SELECT checkpoint_turn_count FROM projection_turns \
+                     WHERE thread_id = ?1 AND turn_id = ?2",
+                    params![thread_id, turn_id],
+                    |r| r.get(0),
+                )
+                .ok();
+            if let Some(count) = count {
+                refs_to_delete.push(format!("refs/synara/checkpoints/{token}/turn/{count}"));
+            }
+        }
+        // The resend reuses the edited message id, so its message-start
+        // baseline ref collides the same way.
+        refs_to_delete.push(format!(
+            "refs/synara/checkpoints/{token}/message-start/{}",
+            crate::checkpointing::thread_token(&message_id)
+        ));
+        for reference in &refs_to_delete {
+            crate::checkpointing::delete_checkpoint_ref(cwd, reference);
+        }
+    }
     let original_attachments: String = conn
         .query_row(
             "SELECT COALESCE(attachments_json, '[]') FROM projection_thread_messages \

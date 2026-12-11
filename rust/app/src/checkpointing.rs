@@ -40,7 +40,7 @@ const LIVE_TURN_DIFF_POLL: std::time::Duration = std::time::Duration::from_milli
 static CHECKPOINT_CAPTURE_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
 static LIVE_REACTOR_ONCE: std::sync::Once = std::sync::Once::new();
 
-fn thread_token(thread_id: &str) -> String {
+pub(crate) fn thread_token(thread_id: &str) -> String {
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(thread_id.as_bytes())
 }
 
