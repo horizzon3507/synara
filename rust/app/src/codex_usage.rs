@@ -535,15 +535,31 @@ fn is_auth_failure(status: u16) -> bool {
 /// CLI owns its credential lifecycle — this probe never writes auth.json,
 /// so an out-of-band rotation can no longer be burned by the usage meter.
 /// Returns (account_read_result, rate_limits_result).
-fn app_server_account_usage() -> Result<(Value, Value), WsErr> {
+fn app_server_account_usage(auth: &CodexOAuth) -> Result<(Value, Value), WsErr> {
     use std::io::{BufRead, BufReader, Write};
     use std::process::{Command, Stdio};
 
-    let mut child = Command::new(crate::codex_runner::codex_binary())
+    let mut command = Command::new(crate::codex_runner::codex_binary());
+    command
         .arg("app-server")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(Stdio::null());
+    // The resolver accepts credentials from every documented auth.json
+    // location, but the CLI only reads its own home: without pinning
+    // CODEX_HOME to the directory of the auth.json actually resolved, a
+    // login outside the default home makes the probe report sign-in
+    // required while the resolver insists the user is logged in.
+    if std::env::var("CODEX_HOME").is_err() {
+        if let Some(parent) = auth
+            .source_path
+            .as_ref()
+            .and_then(|path| path.parent())
+        {
+            command.env("CODEX_HOME", parent);
+        }
+    }
+    let mut child = command
         .spawn()
         .map_err(|e| err(&format!("codex app-server spawn: {e}")))?;
     let mut stdin = child.stdin.take().ok_or_else(|| err("no stdin"))?;
@@ -739,7 +755,7 @@ pub fn fetch_live_codex_usage() -> Result<Value, WsErr> {
     let now = now_ms();
     let auth = resolve_codex_auth().ok_or_else(|| err("codex auth required"))?;
     let _ = &auth;
-    let (account_read, rate_limits) = app_server_account_usage()?;
+    let (account_read, rate_limits) = app_server_account_usage(&auth)?;
     // Signed-out or API-key logins have no usage endpoint (upstream maps
     // them to needsAuth/unsupported snapshots; this interface reports the
     // same as a fetch error).
