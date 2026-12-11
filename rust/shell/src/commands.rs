@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 pub enum ShellCommand {
     OpenThread(String),
-    SendMessage(String),
+    SendMessage(String, Vec<String>),
     NewThread,
     TerminalOpen,
     CaptureWindow,
@@ -39,10 +39,12 @@ pub enum ShellCommand {
     CreateTodo(String),
     ToggleTodo(String, bool),
     StopTurn,
+    RevertThread(String, i64),
     ArchiveThread(String),
     PinThread(String, bool),
     DeleteThread(String),
     RenameThread(String, String),
+    CreateProject(String, String),
     FetchBillingStatus,
     BillingCheckout(String),
     BillingPortal,
@@ -53,10 +55,19 @@ pub enum ShellCommand {
         page: crate::design_canvas::CanvasPage,
         dark: bool,
     },
-    PasteClipboardImage,
     BrowserNavigate(String),
     BrowserOpenNative(String),
     FetchProviderUsage,
+    /// Upstream #2505: the first typed character of a new-chat draft prewarms
+    /// the Claude runtime behind the scenes. Carries the client-generated
+    /// draft thread id that thread.create later reuses.
+    PrewarmDraft {
+        thread_id: String,
+        project_id: String,
+        runtime_mode: String,
+        model_selection: serde_json::Value,
+    },
+    ReleaseDraft(String),
 }
 
 static CMD_TX: OnceLock<Sender<ShellCommand>> = OnceLock::new();
@@ -80,6 +91,10 @@ pub fn send(cmd: ShellCommand) {
 
 fn now_iso() -> String {
     chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+}
+
+pub fn uuid_pub() -> String {
+    uuid()
 }
 
 fn uuid() -> String {
@@ -803,8 +818,46 @@ pub fn start_executor(handle: AppHandle<ShellState>) {
             s.transcript_visible_limit = 80;
                     });
                 }
-                ShellCommand::SendMessage(text) => send_message(&client, &handle, text),
+                ShellCommand::SendMessage(text, attachments) => send_message(&client, &handle, text, attachments),
+                ShellCommand::PrewarmDraft { thread_id, project_id, runtime_mode, model_selection } => {
+                    let body = json!({
+                        "threadId": thread_id,
+                        "projectId": project_id,
+                        "runtimeMode": runtime_mode,
+                        "modelSelection": model_selection,
+                    });
+                    std::thread::spawn(move || {
+                        let _ = client.post_json("/api/provider/prewarm-draft", body);
+                    });
+                }
+                ShellCommand::ReleaseDraft(thread_id) => {
+                    let body = json!({"threadId": thread_id});
+                    std::thread::spawn(move || {
+                        let _ = client.post_json("/api/provider/release-draft", body);
+                    });
+                }
                 ShellCommand::StopTurn => stop_turn(&client, &handle),
+                ShellCommand::RevertThread(thread_id, turn_count) => {
+                    let cmd = json!({
+                        "type": "thread.checkpoint.revert",
+                        "commandId": uuid(),
+                        "threadId": thread_id,
+                        "turnCount": turn_count,
+                        "scope": "thread",
+                        "createdAt": now_iso(),
+                    });
+                    let result = client.call_result("orchestration.dispatchCommand", cmd);
+                    let errmsg = match &result {
+                        Ok(Some(_)) => None,
+                        Ok(None) => Some("revert failed: empty reply".to_string()),
+                        Err(e) => Some(format!("revert failed: {e}")),
+                    };
+                    if let Some(errmsg) = errmsg {
+                        handle.update(move |s, _tx| {
+                            s.status = errmsg;
+                        });
+                    }
+                }
                 ShellCommand::RenameThread(tid, title) => {
                     let cmd = json!({
                         "type": "thread.meta.update",
@@ -815,6 +868,7 @@ pub fn start_executor(handle: AppHandle<ShellState>) {
                     });
                     let _ = client.call_result("orchestration.dispatchCommand", cmd);
                 }
+                ShellCommand::CreateProject(name, path) => create_project(&client, &handle, name, path),
                 ShellCommand::DeleteThread(tid) => {
                     let cmd = json!({
                         "type": "thread.delete",
@@ -850,21 +904,6 @@ pub fn start_executor(handle: AppHandle<ShellState>) {
                 ShellCommand::CanvasGet(id) => canvas_get(&client, &handle, id),
                 ShellCommand::CanvasSaveLayout(payload) => canvas_save_layout(&client, &handle, payload),
                 ShellCommand::CanvasExportPng { page, dark } => canvas_export_png(&handle, page, dark),
-                ShellCommand::PasteClipboardImage => {
-                    if let Some(name) = crate::composer::paste_clipboard_image() {
-                        handle.update(move |s, _tx| {
-                            if !s.attachments.contains(&name) {
-                                s.attachments.push(name.clone());
-                            }
-                            s.toasts.push(crate::state::ToastRow {
-                                id: s.toasts.len() as u64 + 1,
-                                title: "Image pasted".into(),
-                                body: format!("Attached {name} from clipboard."),
-                                provider_actions: false,
-                            });
-                        });
-                    }
-                }
                 ShellCommand::BrowserNavigate(url) => browser_navigate(&handle, url),
                 ShellCommand::BrowserOpenNative(url) => {
                     if url.starts_with("https://") || url.starts_with("http://") {
@@ -873,7 +912,7 @@ pub fn start_executor(handle: AppHandle<ShellState>) {
                         let launched = helper.is_file()
                             && std::process::Command::new(&helper).arg(&url).spawn().is_ok();
                         if !launched {
-                            let _ = std::process::Command::new("open").arg(&url).spawn();
+                            let _ = crate::linux_desktop::open_external_url(&url);
                         }
                     }
                 }
@@ -952,6 +991,55 @@ pub fn start_executor(handle: AppHandle<ShellState>) {
 }
 
 
+fn create_project(client: &Arc<Client>, handle: &AppHandle<ShellState>, name: String, path: String) {
+    let path = path.trim().to_string();
+    let name = name.trim().to_string();
+    if path.is_empty() {
+        handle.update(|s, _tx| {
+            s.status = "project create failed: choose a folder".into();
+        });
+        return;
+    }
+    if !std::path::Path::new(&path).is_dir() {
+        handle.update(|s, _tx| {
+            s.status = "project create failed: folder does not exist".into();
+        });
+        return;
+    }
+    let title = if name.is_empty() {
+        std::path::Path::new(&path)
+            .file_name()
+            .and_then(|part| part.to_str())
+            .unwrap_or("Project")
+            .to_string()
+    } else {
+        name
+    };
+    let cmd = json!({
+        "type": "project.create",
+        "commandId": uuid(),
+        "projectId": uuid(),
+        "kind": "project",
+        "title": title,
+        "workspaceRoot": path,
+        "defaultModelSelection": Value::Null,
+        "isPinned": false,
+        "createdAt": now_iso(),
+    });
+    let result = client.call_result("orchestration.dispatchCommand", cmd);
+    handle.update(move |s, _tx| match result {
+        Ok(Some(_)) => {
+            s.status = "project added".into();
+        }
+        Ok(None) => {
+            s.status = "project create failed: empty reply".into();
+        }
+        Err(error) => {
+            s.status = format!("project create failed: {error}");
+        }
+    });
+}
+
 /// Fetch any visual spec the transcript has not loaded yet. Cheap: visuals are
 /// content-addressed, so each id is fetched once and cached in state.
 fn fetch_missing_visual_specs(
@@ -990,9 +1078,23 @@ fn open_thread(client: &Arc<Client>, handle: &AppHandle<ShellState>, tid: String
     handle.update({
         let tid = tid.clone();
         move |s, _tx| {
+            let switching_away = s
+                .edit_target
+                .as_ref()
+                .is_some_and(|(edit_tid, _)| edit_tid != &tid);
             s.selected_thread = Some(tid);
             s.messages.clear();
             s.transcript_visible_limit = 80;
+            // A pending edit belongs to the thread it started in: without
+            // clearing it here the prefilled text would post as a new prompt
+            // in this chat instead of editing the original message. Reopening
+            // the SAME chat is not a switch — the edit must survive it.
+            if switching_away {
+                s.edit_target = None;
+                if let Some(stashed) = s.edit_stashed_draft.take() {
+                    s.prompt = rune::TextEdit::new(stashed);
+                }
+            }
             s.status = "loading thread…".into();
             // upstream navigates to the thread route regardless of origin surface
             s.surface = "chat".into();
@@ -1135,15 +1237,415 @@ fn model_selection(handle: &AppHandle<ShellState>) -> Value {
     rx.recv().unwrap_or_else(|_| json!({"provider": "commandcode"}))
 }
 
-fn send_message(client: &Arc<Client>, handle: &AppHandle<ShellState>, text: String) {
+fn paste_cache_attachment_path_in(root: &std::path::Path, name: &str) -> Option<std::path::PathBuf> {
+    if std::path::Path::new(name).file_name()?.to_str()? != name {
+        return None;
+    }
+    let path = root.join("paste-cache").join(name);
+    path.is_file().then_some(path)
+}
+
+fn composer_attachment_source_in(
+    root: &std::path::Path,
+    value: &str,
+) -> Result<Option<(std::path::PathBuf, String)>, String> {
+    if value.starts_with('@') {
+        return Ok(None);
+    }
+    let path = std::path::Path::new(value);
+    let explicit_path = path.is_absolute() || value.contains('/') || value.contains('\\');
+    let source = if explicit_path {
+        path.to_path_buf()
+    } else {
+        match paste_cache_attachment_path_in(root, value) {
+            Some(path) => path,
+            None => return Err(format!("attachment {value} is no longer available")),
+        }
+    };
+    if source.is_dir() {
+        return Err(format!("folder attachments are not supported yet: {value}"));
+    }
+    if !source.is_file() {
+        return Err(format!("attachment {value} is no longer available"));
+    }
+    let name = source
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or(value)
+        .to_string();
+    Ok(Some((source, name)))
+}
+
+fn attachment_upload_type(path: &std::path::Path) -> (&'static str, &'static str) {
+    let ext = path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    match ext.as_str() {
+        "png" => ("image", "image/png"),
+        "jpg" | "jpeg" => ("image", "image/jpeg"),
+        "webp" => ("image", "image/webp"),
+        "gif" => ("image", "image/gif"),
+        "txt" | "log" => ("file", "text/plain"),
+        "md" => ("file", "text/markdown"),
+        "json" => ("file", "application/json"),
+        "pdf" => ("file", "application/pdf"),
+        _ => ("file", "application/octet-stream"),
+    }
+}
+
+fn restored_failed_draft(current: &str, draft: &str) -> String {
+    if draft.trim().is_empty() {
+        return current.to_string();
+    }
+    if current.trim().is_empty() {
+        return draft.to_string();
+    }
+    if current.starts_with(draft) {
+        return current.to_string();
+    }
+    format!("{draft}\n{current}")
+}
+
+fn validate_attachment_size(
+    path: &std::path::Path,
+    name: &str,
+    kind: &str,
+) -> Result<(), String> {
+    let size = std::fs::metadata(path)
+        .map_err(|error| format!("failed to inspect attachment {name}: {error}"))?
+        .len();
+    let limit = if kind == "image" { 10 * 1024 * 1024 } else { 25 * 1024 * 1024 };
+    if size > limit {
+        return Err(format!(
+            "attachment {name} is too large ({} MiB maximum)",
+            limit / 1024 / 1024
+        ));
+    }
+    Ok(())
+}
+
+fn upload_composer_attachments(
+    client: &Arc<Client>,
+    thread_id: &str,
+    values: &[String],
+) -> Result<Vec<Value>, String> {
+    let root = crate::desktop_identity::configured_home_dir();
+    let mut uploaded = Vec::new();
+    for value in values {
+        let Some((path, name)) = composer_attachment_source_in(&root, value)? else {
+            continue;
+        };
+        let (kind, mime) = attachment_upload_type(&path);
+        validate_attachment_size(&path, &name, kind)?;
+        let bytes = std::fs::read(&path)
+            .map_err(|error| format!("failed to read attachment {name}: {error}"))?;
+        let attachment = client
+            .upload_attachment(thread_id, kind, &name, mime, &bytes)
+            .ok_or_else(|| format!("failed to upload attachment {name}"))?;
+        uploaded.push(attachment);
+    }
+    Ok(uploaded)
+}
+
+pub(crate) fn push_send_failure_feedback(s: &mut ShellState, status: &str) {
+    s.status = status.to_string();
+    let id = s.toasts.iter().map(|toast| toast.id).max().unwrap_or(0) + 1;
+    s.toasts.insert(0, crate::state::ToastRow {
+        id,
+        title: "Message not sent".into(),
+        body: status.to_string(),
+        provider_actions: false,
+    });
+}
+
+fn restore_composer_draft(handle: &AppHandle<ShellState>, text: &str, attachment_names: &[String], status: String) {
+    let restore = attachment_names.to_vec();
+    let draft = text.to_string();
+    handle.update(move |s, _tx| {
+        for name in restore {
+            if !s.attachments.contains(&name) {
+                s.attachments.push(name);
+            }
+        }
+        let restored = restored_failed_draft(&s.prompt.text, &draft);
+        if restored != s.prompt.text {
+            s.prompt = rune::TextEdit::new(restored);
+        }
+        push_send_failure_feedback(s, &status);
+    });
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum GoalSlashAction {
+    Show,
+    TooLong,
+    Clear,
+    Pause,
+    Resume,
+    Edit,
+    Set(String),
+}
+
+/// Upstream composerSlashCommands.ts `parseGoalSlashCommandArgs`: control
+/// words are reserved unless the objective is escaped with `--`.
+fn parse_goal_slash_command(text: &str) -> Option<GoalSlashAction> {
+    let rest = text.strip_prefix("/goal")?;
+    if !rest.is_empty() && !rest.chars().next().is_some_and(char::is_whitespace) {
+        return None;
+    }
+    let trimmed = rest.trim();
+    let literal = trimmed == "--" || trimmed.strip_prefix("--").is_some_and(|tail| tail.chars().next().is_some_and(char::is_whitespace));
+    let goal = if literal {
+        trimmed.strip_prefix("--").unwrap_or_default().trim()
+    } else {
+        trimmed
+    };
+    if goal.is_empty() {
+        return Some(GoalSlashAction::Show);
+    }
+    if !literal {
+        match goal.to_lowercase().as_str() {
+            "clear" => return Some(GoalSlashAction::Clear),
+            "pause" => return Some(GoalSlashAction::Pause),
+            "resume" => return Some(GoalSlashAction::Resume),
+            "edit" => return Some(GoalSlashAction::Edit),
+            _ => {}
+        }
+    }
+    if goal.chars().count() > 4000 {
+        return Some(GoalSlashAction::TooLong);
+    }
+    Some(GoalSlashAction::Set(goal.to_string()))
+}
+
+fn push_goal_feedback(s: &mut ShellState, title: &str, body: &str) {
+    s.status = if body.is_empty() { title.to_string() } else { format!("{title}: {body}") };
+    let id = s.toasts.iter().map(|toast| toast.id).max().unwrap_or(0) + 1;
+    s.toasts.insert(0, crate::state::ToastRow {
+        id,
+        title: title.into(),
+        body: body.into(),
+        provider_actions: false,
+    });
+}
+
+fn current_thread_goal(client: &Arc<Client>, thread_id: &str) -> Option<String> {
+    client
+        .call(
+            "orchestration.getThreadDetailSnapshot",
+            json!({"threadId": thread_id}),
+        )?
+        .get("thread")
+        .and_then(|thread| thread.get("goal"))
+        .and_then(Value::as_str)
+        .map(str::to_string)
+}
+
+fn dispatch_goal_meta(client: &Arc<Client>, command: Value) -> Result<(), String> {
+    match client.call_result("orchestration.dispatchCommand", command) {
+        Ok(Some(_)) => Ok(()),
+        Ok(None) => Err("empty reply".into()),
+        Err(error) => Err(error),
+    }
+}
+
+/// Consume `/goal` in the shell instead of leaking it to the provider. The
+/// backend owns admission for start-with-message, so passing that behavior for
+/// every new objective is safe: busy or ineligible threads fall back to the
+/// same deferred continuation path as upstream.
+fn handle_goal_slash_message(
+    client: &Arc<Client>,
+    handle: &AppHandle<ShellState>,
+    text: &str,
+    attachment_names: &[String],
+    action: GoalSlashAction,
+) {
+    let existing_thread = handle_thread_target(handle);
+    if existing_thread.is_none() && !matches!(action, GoalSlashAction::Set(_)) {
+        handle.update(|s, _tx| {
+            push_goal_feedback(s, "Thread goal unavailable", "Open a thread before updating its goal");
+        });
+        return;
+    }
+    let tid = match existing_thread {
+        Some(t) => t,
+        None => {
+            let title = match &action {
+                GoalSlashAction::Set(goal) => goal.as_str(),
+                _ => text,
+            };
+            match create_thread(client, handle, title) {
+                Ok(t) => t,
+                Err(error) => {
+                    restore_composer_draft(handle, text, attachment_names, format!("goal update failed: {error}"));
+                    return;
+                }
+            }
+        }
+    };
+    match action {
+        GoalSlashAction::Show => {
+            let goal = current_thread_goal(client, &tid).unwrap_or_default();
+            handle.update(move |s, _tx| {
+                if goal.trim().is_empty() {
+                    push_goal_feedback(s, "No thread goal is set", "");
+                } else {
+                    push_goal_feedback(s, "Thread goal", goal.trim());
+                }
+            });
+        }
+        GoalSlashAction::TooLong => {
+            handle.update(|s, _tx| {
+                push_goal_feedback(s, "Thread goal is too long", "Keep the goal within 4,000 characters");
+            });
+        }
+        GoalSlashAction::Edit => {
+            let goal = current_thread_goal(client, &tid).unwrap_or_default();
+            handle.update(move |s, _tx| {
+                s.prompt = rune::TextEdit::new(format!("/goal -- {}", goal.trim()));
+            });
+        }
+        GoalSlashAction::Clear | GoalSlashAction::Pause | GoalSlashAction::Resume | GoalSlashAction::Set(_) => {
+            let (patch, success_title) = match &action {
+                GoalSlashAction::Clear => (json!({"goal": ""}), "Thread goal cleared"),
+                GoalSlashAction::Pause => (json!({"goalPaused": true}), "Thread goal paused"),
+                GoalSlashAction::Resume => (json!({"goalPaused": false}), "Thread goal resumed"),
+                GoalSlashAction::Set(goal) => (
+                    json!({"goal": goal, "goalStartBehavior": "start-with-message"}),
+                    "Thread goal updated",
+                ),
+                _ => unreachable!(),
+            };
+            let mut command = json!({
+                "type": "thread.meta.update",
+                "commandId": uuid(),
+                "threadId": tid,
+                "createdAt": now_iso(),
+            });
+            if let (Some(target), Some(patch)) = (command.as_object_mut(), patch.as_object()) {
+                for (key, value) in patch {
+                    target.insert(key.clone(), value.clone());
+                }
+            }
+            match dispatch_goal_meta(client, command) {
+                Ok(()) => {
+                    handle.update(move |s, _tx| {
+                        s.prompt = rune::TextEdit::new("");
+                        push_goal_feedback(s, success_title, "");
+                    });
+                }
+                Err(error) => {
+                    restore_composer_draft(handle, text, attachment_names, format!("goal update failed: {error}"));
+                }
+            }
+        }
+    }
+    if !attachment_names.is_empty() {
+        let restore = attachment_names.to_vec();
+        handle.update(move |s, _tx| {
+            for name in restore {
+                if !s.attachments.contains(&name) {
+                    s.attachments.push(name);
+                }
+            }
+        });
+    }
+}
+
+fn send_message(
+    client: &Arc<Client>,
+    handle: &AppHandle<ShellState>,
+    text: String,
+    attachment_names: Vec<String>,
+) {
+    if let Some(action) = parse_goal_slash_command(&text) {
+        handle_goal_slash_message(client, handle, &text, &attachment_names, action);
+        return;
+    }
+    // Edit-and-resend: when the composer was prefilled from a user message,
+    // the send goes through the rollback-aware upstream command instead of a
+    // fresh turn.
+    let edit_target: Option<(String, String)> = {
+        let (tx, rx) = channel();
+        handle.update(move |s, _tx| {
+            let _ = tx.send(s.edit_target.clone());
+        });
+        rx.recv().ok().flatten()
+    };
+    if let Some((edit_tid, edit_mid)) = edit_target {
+        let current = handle_thread_target(handle);
+        if current.as_deref() == Some(edit_tid.as_str()) {
+            let cmd = json!({
+                "type": "thread.message.edit-and-resend",
+                "commandId": uuid(),
+                "threadId": edit_tid,
+                "messageId": edit_mid,
+                "text": text,
+                "runtimeMode": runtime_mode(handle),
+                "interactionMode": interaction_mode(handle),
+                "modelSelection": model_selection(handle),
+                "createdAt": now_iso(),
+            });
+            let result = client.call_result("orchestration.dispatchCommand", cmd);
+            let edit_text = text.clone();
+            let queued_attachments = attachment_names.clone();
+            handle.update(move |s, _tx| {
+                s.edit_target = None;
+                match result {
+                    Ok(Some(_)) => {
+                        // Edit-and-resend carries the original message's
+                        // attachments; anything newly queued cannot ride
+                        // along, so hand it back instead of dropping it.
+                        if !queued_attachments.is_empty() {
+                            s.attachments = queued_attachments.clone();
+                            s.status = "edited — new attachments can't edit in place, still queued".into();
+                        } else {
+                            s.status = "sent".into();
+                        }
+                        // Hand the stashed pre-edit draft back rather than
+                        // clearing the composer over it.
+                        if let Some(stashed) = s.edit_stashed_draft.take() {
+                            s.prompt = rune::TextEdit::new(stashed);
+                        } else {
+                            s.prompt = rune::TextEdit::default();
+                        }
+                    }
+                    other => {
+                        // Rejected edits must not lose the typed replacement:
+                        // the composer already cleared on submit.
+                        s.prompt = rune::TextEdit::new(edit_text.clone());
+                        s.status = match other {
+                            Ok(None) => "edit resend failed: empty reply".into(),
+                            Err(e) => format!("edit resend failed: {e}"),
+                            Ok(Some(_)) => unreachable!(),
+                        };
+                    }
+                }
+            });
+            return;
+        }
+    }
     let tid = handle_thread_target(handle);
     let tid = match tid {
         Some(t) => t,
         None => match create_thread(client, handle, &text) {
-            Some(t) => t,
-            None => return,
+            Ok(t) => t,
+            Err(error) => {
+                restore_composer_draft(handle, &text, &attachment_names, format!("send failed: {error}"));
+                return;
+            }
         },
     };
+    let attachments = match upload_composer_attachments(client, &tid, &attachment_names) {
+        Ok(attachments) => attachments,
+        Err(error) => {
+            restore_composer_draft(handle, &text, &attachment_names, error);
+            return;
+        }
+    };
+    let optimistic_attachments = attachments.clone();
     let cmd = json!({
         "type": "thread.turn.start",
         "commandId": uuid(),
@@ -1152,7 +1654,7 @@ fn send_message(client: &Arc<Client>, handle: &AppHandle<ShellState>, text: Stri
             "messageId": uuid(),
             "role": "user",
             "text": text,
-            "attachments": [],
+            "attachments": attachments,
         },
         "runtimeMode": runtime_mode(handle),
         "interactionMode": interaction_mode(handle),
@@ -1166,6 +1668,9 @@ fn send_message(client: &Arc<Client>, handle: &AppHandle<ShellState>, text: Stri
             role: "user".into(),
             body: optimistic,
             created_at: now_iso(),
+            attachments: optimistic_attachments,
+            id: String::new(),
+            turn_id: None,
         });
     });
     let result = client.call_result("orchestration.dispatchCommand", cmd);
@@ -1212,18 +1717,21 @@ fn dump_detail_once(detail: &Value) {
 
 /// Upstream behavior: sending with no open thread auto-creates a thread in the
 /// first project, selects it, then starts the turn.
-fn create_thread(client: &Arc<Client>, handle: &AppHandle<ShellState>, text: &str) -> Option<String> {
+fn create_thread(client: &Arc<Client>, handle: &AppHandle<ShellState>, text: &str) -> Result<String, String> {
     let (tx, rx) = channel();
     handle.update(move |s, _tx| {
         let _ = tx.send(s.projects.first().map(|p| p.id.clone()));
     });
     let Some(pid) = rx.recv().ok().flatten() else {
-        handle.update(|s, _tx| {
-            s.status = "send failed: no project".into();
-        });
-        return None;
+        return Err("no project".into());
     };
-    let tid = uuid();
+    // A draft prewarmed while typing carries its client-generated id;
+    // reusing it lets the first turn adopt the warm runtime (#2505).
+    let (tx2, rx2) = channel();
+    handle.update(move |s, _tx| {
+        let _ = tx2.send(s.draft_prewarm_id.take());
+    });
+    let tid = rx2.recv().ok().flatten().unwrap_or_else(uuid);
     let title: String = text.chars().take(40).collect();
     let mut create = json!({
         "type": "thread.create",
@@ -1251,7 +1759,7 @@ fn create_thread(client: &Arc<Client>, handle: &AppHandle<ShellState>, text: &st
             });
             // pick up live streaming for the new thread
             crate::commands::send(ShellCommand::OpenThread(tid.clone()));
-            Some(tid)
+            Ok(tid)
         }
         other => {
             let err = match other {
@@ -1259,10 +1767,7 @@ fn create_thread(client: &Arc<Client>, handle: &AppHandle<ShellState>, text: &st
                 Err(e) => e,
                 _ => unreachable!(),
             };
-            handle.update(move |s, _tx| {
-                s.status = format!("thread create failed: {err}");
-            });
-            None
+            Err(format!("thread create failed: {err}"))
         }
     }
 }
@@ -1323,7 +1828,7 @@ fn terminal_open(client: &Arc<Client>, handle: &AppHandle<ShellState>) {
 fn capture_window(handle: &AppHandle<ShellState>) {
     // interactive macOS window picker: the user clicks a window and the shot lands
     // as a composer attachment, matching upstream AppSnap capture behavior.
-    let path = "/tmp/synara-appsnap.png".to_string();
+    let path = format!("/tmp/synara-appsnap-{}.png", uuid());
     let p = path.clone();
     let handle = handle.clone();
     std::thread::spawn(move || {
@@ -1331,10 +1836,10 @@ fn capture_window(handle: &AppHandle<ShellState>) {
             .args(["-w", "-o", &p])
             .status();
         if std::path::Path::new(&p).exists() {
+            let attachment = p.clone();
             handle.update(move |s, _tx| {
-                let name = "appsnap.png".to_string();
-                if !s.attachments.contains(&name) {
-                    s.attachments.push(name);
+                if !s.attachments.contains(&attachment) {
+                    s.attachments.push(attachment.clone());
                 }
             });
         }
@@ -1410,7 +1915,7 @@ fn billing_redirect(client: &Arc<Client>, handle: &AppHandle<ShellState>, tag: &
         Ok(Some(v)) => {
             let url = v.get("url").and_then(Value::as_str).unwrap_or("").to_string();
             if url.starts_with("https://") || url.starts_with("http://") {
-                let _ = std::process::Command::new("open").arg(&url).spawn();
+                let _ = crate::linux_desktop::open_external_url(&url);
                 let msg = ok_msg.to_string();
                 handle.update(move |s, _tx| {
                     s.billing_busy = false;
@@ -1761,4 +2266,115 @@ pub(crate) fn parse_iso_seconds_pub(iso: &str) -> Option<i64> {
 
 pub(crate) fn relative_time_pub(iso: &str) -> String {
     relative_time(iso)
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        GoalSlashAction, attachment_upload_type, composer_attachment_source_in,
+        parse_goal_slash_command, paste_cache_attachment_path_in, restored_failed_draft,
+        validate_attachment_size,
+    };
+
+    #[test]
+    fn goal_slash_parser_matches_upstream_controls() {
+        assert_eq!(parse_goal_slash_command("/goal"), Some(GoalSlashAction::Show));
+        assert_eq!(parse_goal_slash_command("/goal clear"), Some(GoalSlashAction::Clear));
+        assert_eq!(parse_goal_slash_command("/goal pause"), Some(GoalSlashAction::Pause));
+        assert_eq!(parse_goal_slash_command("/goal resume"), Some(GoalSlashAction::Resume));
+        assert_eq!(parse_goal_slash_command("/goal edit"), Some(GoalSlashAction::Edit));
+        assert_eq!(
+            parse_goal_slash_command("/goal ship the release"),
+            Some(GoalSlashAction::Set("ship the release".into()))
+        );
+        assert_eq!(
+            parse_goal_slash_command("/goal -- clear"),
+            Some(GoalSlashAction::Set("clear".into()))
+        );
+        assert_eq!(parse_goal_slash_command("/goalkeeper"), None);
+        assert_eq!(
+            parse_goal_slash_command(&format!("/goal {}", "x".repeat(4001))),
+            Some(GoalSlashAction::TooLong)
+        );
+    }
+
+    #[test]
+    fn failed_upload_restores_draft_without_clobbering_newer_text() {
+        assert_eq!(restored_failed_draft("", "hello"), "hello");
+        assert_eq!(restored_failed_draft("hello", "hello"), "hello");
+        assert_eq!(restored_failed_draft("new draft", "hello"), "hello\nnew draft");
+        assert_eq!(restored_failed_draft("keep", ""), "keep");
+    }
+
+    #[test]
+    fn paste_cache_attachment_lookup_stays_inside_cache() {
+        let root = std::env::temp_dir().join(format!(
+            "synara-attachment-path-test-{}",
+            std::process::id()
+        ));
+        let cache = root.join("paste-cache");
+        std::fs::create_dir_all(&cache).expect("cache dir");
+        let file = cache.join("paste-test.png");
+        std::fs::write(&file, b"png").expect("paste fixture");
+
+        assert_eq!(
+            paste_cache_attachment_path_in(&root, "paste-test.png"),
+            Some(file)
+        );
+        assert_eq!(paste_cache_attachment_path_in(&root, "../paste-test.png"), None);
+        assert_eq!(paste_cache_attachment_path_in(&root, "missing.png"), None);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn composer_attachment_sources_include_real_files_and_reject_missing_ones() {
+        let root = std::env::temp_dir().join(format!(
+            "synara-attachment-source-test-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&root).expect("root");
+        let file = root.join("notes.md");
+        std::fs::write(&file, b"notes").expect("file fixture");
+        let value = file.display().to_string();
+
+        assert_eq!(
+            composer_attachment_source_in(&root, &value).expect("file resolves"),
+            Some((file.clone(), "notes.md".to_string()))
+        );
+        assert_eq!(composer_attachment_source_in(&root, "@thread").expect("mention"), None);
+        assert!(composer_attachment_source_in(&root, "missing.png").is_err());
+        assert!(composer_attachment_source_in(&root, &root.display().to_string()).is_err());
+        assert_eq!(attachment_upload_type(&file), ("file", "text/markdown"));
+        assert_eq!(
+            attachment_upload_type(std::path::Path::new("shot.png")),
+            ("image", "image/png")
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn attachment_size_validation_rejects_over_limit_before_reading() {
+        let root = std::env::temp_dir().join(format!(
+            "synara-attachment-size-test-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&root).expect("root");
+        let file = root.join("large.pdf");
+        std::fs::write(&file, b"x").expect("file");
+        let handle = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&file)
+            .expect("open");
+        handle.set_len(25 * 1024 * 1024 + 1).expect("len");
+
+        let error = validate_attachment_size(&file, "large.pdf", "file")
+            .expect_err("oversized file must fail before upload");
+        assert!(error.contains("25 MiB"));
+        assert!(validate_attachment_size(std::path::Path::new("missing.pdf"), "missing.pdf", "file").is_err());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

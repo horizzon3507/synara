@@ -13,12 +13,13 @@ mod motion;
 mod picker;
 mod theme;
 mod inbox_slots;
-mod hero_scene;
+mod ascii_wave;
 mod visuals;
 mod commands;
 mod backend;
 mod bridge;
 mod desktop_identity;
+mod linux_desktop;
 mod reliability;
 mod ws_client;
 #[cfg(test)]
@@ -99,6 +100,10 @@ mod state {
         pub collapsed_projects: Vec<String>,
         pub projects_sort_alpha: bool,
         pub composer_thread_mode: String,
+        /// Client-generated id of the new-chat draft prewarmed behind the
+        /// composer's first keystroke (upstream #2505); thread.create reuses
+        /// it so the first turn can adopt the warm runtime.
+        pub draft_prewarm_id: Option<String>,
         pub plugins_tab: String,
         pub plugins_provider_filter: String,
         pub plugins_search_input: rune::TextEdit,
@@ -129,8 +134,11 @@ mod state {
         pub settings_toggles: std::collections::HashMap<String, bool>,
         pub appearance_density: usize,
         pub appearance_chat_width: usize,
-        pub appearance_bg_style: usize,
         pub attachments: Vec<String>,
+        pub create_project_open: bool,
+        pub create_project_name: rune::TextEdit,
+        pub create_project_path: rune::TextEdit,
+        pub create_project_error: String,
         pub todos: Vec<(String, String, bool)>,
         pub automations: Vec<AutomationRow>,
         pub review_items: Vec<ReviewRow>,
@@ -218,6 +226,10 @@ mod state {
         pub expanded_tool: Option<String>,
         pub thread_menu: Option<(String, f32, f32)>,
         pub thread_menu_delete_confirm: Option<String>,
+        pub revert_confirm: Option<String>,
+        pub edit_target: Option<(String, String)>,
+        pub edit_stashed_draft: Option<String>,
+        pub turn_checkpoint_counts: std::collections::HashMap<String, i64>,
         pub rename_thread: Option<String>,
         pub rename_input: TextEdit,
         pub tools_overflow_open: bool,
@@ -246,7 +258,9 @@ mod state {
         pub providers_failed: Vec<String>,
         pub provider_rows: Vec<ProviderRow>,
         pub dark_theme: bool,
+        pub window_translucent: bool,
         pub theme_mode: String,
+        pub portal_dark_theme: Option<bool>,
         pub tour_step: i32,
         pub transcript_visible_limit: usize,
     }
@@ -360,6 +374,9 @@ mod state {
         pub role: String,
         pub body: String,
         pub created_at: String,
+        pub attachments: Vec<Value>,
+        pub id: String,
+        pub turn_id: Option<String>,
     }
 
     #[derive(Clone)]
@@ -417,6 +434,7 @@ mod state {
                 collapsed_projects: Vec::new(),
                 projects_sort_alpha: false,
                 composer_thread_mode: "worktree".into(),
+                draft_prewarm_id: None,
                 plugins_tab: "plugins".into(),
                 plugins_provider_filter: "all".into(),
                 plugins_search_input: rune::TextEdit::new(""),
@@ -452,8 +470,11 @@ mod state {
                 settings_toggles: crate::default_layout_toggles(),
             appearance_density: 1,
             appearance_chat_width: 0,
-            appearance_bg_style: 0,
             attachments: Vec::new(),
+            create_project_open: false,
+            create_project_name: rune::TextEdit::new(""),
+            create_project_path: rune::TextEdit::new(""),
+            create_project_error: String::new(),
             todos: Vec::new(),
             automations: Vec::new(),
             review_items: Vec::new(),
@@ -541,6 +562,10 @@ mod state {
             expanded_tool: None,
             thread_menu: None,
             thread_menu_delete_confirm: None,
+            revert_confirm: None,
+            edit_target: None,
+            edit_stashed_draft: None,
+            turn_checkpoint_counts: std::collections::HashMap::new(),
             rename_thread: None,
             rename_input: TextEdit::default(),
             tools_overflow_open: false,
@@ -569,7 +594,9 @@ mod state {
                 providers_failed: Vec::new(),
                 provider_rows: Vec::new(),
                 dark_theme: crate::system_dark_mode(),
+                window_translucent: !matches!(crate::linux_desktop::window_translucency(), crate::linux_desktop::WindowTranslucency::Opaque),
                 theme_mode: "system".to_string(),
+                portal_dark_theme: None,
                 tour_step: if crate::tour_seen() { -1 } else { 0 },
                 transcript_visible_limit: 80,
             }
@@ -577,6 +604,19 @@ mod state {
     }
 
     pub fn apply_thread_detail(s: &mut ShellState, detail: &Value) {
+        if let Some(turns) = detail
+            .get("thread")
+            .and_then(|t| t.get("checkpoints"))
+            .and_then(Value::as_array)
+        {
+            for turn in turns {
+                let turn_id = turn.get("turnId").and_then(Value::as_str);
+                let count = turn.get("checkpointTurnCount").and_then(Value::as_i64);
+                if let (Some(turn_id), Some(count)) = (turn_id, count) {
+                    s.turn_checkpoint_counts.insert(turn_id.to_string(), count);
+                }
+            }
+        }
         let Some(messages) = detail
             .get("thread")
             .and_then(|t| t.get("messages"))
@@ -589,7 +629,12 @@ mod state {
             .filter_map(|m| {
                 let role = m.get("role").and_then(Value::as_str).unwrap_or("assistant");
                 let body = m.get("text").and_then(Value::as_str).unwrap_or("");
-                if body.trim().is_empty() {
+                let attachments = m
+                    .get("attachments")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                if body.trim().is_empty() && attachments.is_empty() {
                     return None;
                 }
                 let created = m
@@ -603,6 +648,16 @@ mod state {
                         role: role.to_string(),
                         body: body.to_string(),
                         created_at: created,
+                        attachments,
+                        id: m
+                            .get("id")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string(),
+                        turn_id: m
+                            .get("turnId")
+                            .and_then(Value::as_str)
+                            .map(str::to_string),
                     },
                 ))
             })
@@ -617,9 +672,9 @@ mod state {
             if local.role != "user" {
                 continue;
             }
-            let present = merged
-                .iter()
-                .any(|m| m.role == local.role && m.body == local.body);
+            let present = merged.iter().any(|m| {
+                m.role == local.role && m.body == local.body && m.attachments == local.attachments
+            });
             if !present {
                 merged.push(local.clone());
             }
@@ -876,6 +931,7 @@ mod state {
             .and_then(Value::as_array)
             .map(|rows| {
                 rows.iter()
+                    .filter(|r| r.get("deletedAt").map(Value::is_null).unwrap_or(true))
                     .filter_map(|r| {
                         Some(ProjectRow {
                             id: r.get("id")?.as_str()?.to_string(),
@@ -918,11 +974,17 @@ mod state {
                     .collect()
             })
             .unwrap_or_default();
+        let selected_before = s.selected_thread.clone();
+        let selected_was_listed = selected_before
+            .as_deref()
+            .map(|tid| s.threads.iter().any(|t| t.id == tid))
+            .unwrap_or(false);
         s.threads = snap
             .get("threads")
             .and_then(Value::as_array)
             .map(|rows| {
                 rows.iter()
+                    .filter(|r| r.get("deletedAt").map(Value::is_null).unwrap_or(true))
                     .filter_map(|r| {
                         Some(ThreadRow {
                             id: r.get("id")?.as_str()?.to_string(),
@@ -981,10 +1043,30 @@ mod state {
                     .collect()
             })
             .unwrap_or_default();
+        if selected_was_listed
+            && selected_before
+                .as_deref()
+                .map(|tid| !s.threads.iter().any(|t| t.id == tid))
+                .unwrap_or(false)
+        {
+            s.selected_thread = None;
+            s.messages.clear();
+            s.transcript_visible_limit = 80;
+            s.status = "thread deleted".into();
+        }
     }
 }
 
 use state::ShellState;
+
+pub(crate) fn close_deleted_thread_selection(s: &mut ShellState, tid: &str) {
+    if s.selected_thread.as_deref() == Some(tid) {
+        s.selected_thread = None;
+        s.messages.clear();
+        s.transcript_visible_limit = 80;
+        s.status = "thread deleted".into();
+    }
+}
 
 // upstream sidebar thread card: star + bold title, then a muted subtitle line
 // (message preview and project name); compact 2-row card, radius 8.
@@ -1149,7 +1231,7 @@ fn spaces_sidebar(s: &ShellState, k: &Kit) -> El {
     let mut panel = col().key("sidebar")
         .w_full()
         .h_full();
-    let sidebar_bg = crate::theme::c(if s.dark_theme { "#151515" } else { "#ffffff" });
+    let sidebar_bg = crate::theme::c(if s.dark_theme { "#0d0d0d" } else { "#fdfdfd" });
     if !translucent_sidebar_on(s) {
         panel = panel.fill(sidebar_bg);
     }
@@ -1254,9 +1336,8 @@ fn sidebar(s: &ShellState, k: &Kit) -> El {
                             .color(k.c.text_faint),
                     )
                     .on_press(|s: &mut ShellState| {
-                        s.surface = "chat".into();
-                        s.selected_thread = None;
-                        s.settings_section = "worktrees".into();
+                        s.create_project_open = true;
+                        s.create_project_error.clear();
                     }),
             ),
     );
@@ -1516,7 +1597,7 @@ fn sidebar(s: &ShellState, k: &Kit) -> El {
     }
     let sidebar_border = crate::theme::c(if s.dark_theme { "#2a2a2a" } else { "#e0e0e0" });
     let sidebar_icon_muted = crate::theme::c(if s.dark_theme { "#6f6f6f" } else { "#71717a" });
-    let sidebar_bg = crate::theme::c(if s.dark_theme { "#151515" } else { "#ffffff" });
+    let sidebar_bg = crate::theme::c(if s.dark_theme { "#0d0d0d" } else { "#fdfdfd" });
     let mut panel = col().key("sidebar")
         .w(256.0)
         .h_full()
@@ -1543,7 +1624,7 @@ fn sidebar(s: &ShellState, k: &Kit) -> El {
                         .radius(6.0)
                         .items_center()
                         .hover_fill(k.c.layer_01)
-                        .child(text("Synara").font(display_font(17.0).lh(22.0)).color(if s.dark_theme { crate::theme::c("#fcfcfc") } else { k.c.text_base }))
+                        .child(text("Synara").font(display_font(17.0).lh(22.0)).color(if s.dark_theme { crate::theme::c("#f5f5f5") } else { k.c.text_base }))
                         .child(
                             rune::icon(&rune_theme_opencode::icons::CHEVRON_DOWN, 10.0)
                                 .color(sidebar_icon_muted),
@@ -1594,9 +1675,9 @@ fn sidebar(s: &ShellState, k: &Kit) -> El {
                 .gap(8.0)
                 .items_center()
                 .child(
-                    rune::icon(&crate::central_icons::CI_COMPOSE_PENCIL, 15.0).color(if s.dark_theme { crate::theme::c("#fcfcfc") } else { k.c.text_base }),
+                    rune::icon(&crate::central_icons::CI_COMPOSE_PENCIL, 15.0).color(if s.dark_theme { crate::theme::c("#f5f5f5") } else { k.c.text_base }),
                 )
-                .child(text("New thread").font(rune::TextStyle::new(13.5, 400.0).lh(19.0)).color(if s.dark_theme { crate::theme::c("#fcfcfc") } else { k.c.text_base }))
+                .child(text("New thread").font(rune::TextStyle::new(13.5, 400.0).lh(19.0)).color(if s.dark_theme { crate::theme::c("#f5f5f5") } else { k.c.text_base }))
                 .on_press(|_s: &mut ShellState| {
                     crate::commands::send(crate::commands::ShellCommand::NewThread);
                 }),
@@ -1649,8 +1730,8 @@ fn sidebar(s: &ShellState, k: &Kit) -> El {
 }
 
 fn rail(s: &ShellState, k: &Kit) -> El {
-    // upstream far-left narrow icon rail (aligned below 36px top chrome bar, seamless #1d1d1d frame)
-    let chrome_bg = crate::theme::c(if s.dark_theme { "#1d1d1d" } else { "#f7f7f7" });
+    // upstream far-left narrow icon rail: transparent over the root background.
+    let chrome_bg = crate::theme::c(if s.dark_theme { "#0e0e0e" } else { "#fcfcfc" });
     let pill_bg = crate::theme::c(if s.dark_theme { "#232323" } else { "#f0f0f0" });
     let mut strip = col().key("rail")
         .w(50.0)
@@ -1662,20 +1743,21 @@ fn rail(s: &ShellState, k: &Kit) -> El {
     if !translucent_sidebar_on(s) {
         strip = strip.fill(chrome_bg);
     }
-    // upstream rail: home, inbox, design, spaces, tasks, code review, automations, hubs, more;
-    // bottom cluster: help, account.
+    // upstream rail: home, inbox, spaces, tasks, code review, automations, hubs,
+    // then this shell's extra design surface and more; bottom cluster: help, account.
     let top: [&'static rune::Icon; 9] = [
         &rail_icons::RAIL_HOME,
         &rail_icons::RAIL_INBOX,
-        &rail_icons::RAIL_CANVAS,
         &rail_icons::RAIL_SPACES,
         &rail_icons::RAIL_TASKS,
         &rail_icons::RAIL_CODEREVIEW,
         &rail_icons::RAIL_AUTOMATIONS,
         &rail_icons::RAIL_HUBS,
+        &rail_icons::RAIL_CANVAS,
         &rail_icons::RAIL_MORE,
     ];
-    let surfaces = ["chat", "inbox", "design", "spaces", "tasks", "codereview", "automations", "hubs", "more"];
+    let surfaces = ["chat", "inbox", "spaces", "tasks", "codereview", "automations", "hubs", "design", "more"];
+    let surface_labels = ["Home", "Inbox", "Spaces", "Tasks", "Code review", "Automations", "Hubs", "Design", "More"];
     let any_auto_running = s.automations.iter().any(|a| a.status == "running");
     for (i, ic) in top.iter().enumerate() {
         let surface = surfaces.get(i).unwrap_or(&"chat").to_string();
@@ -1683,7 +1765,7 @@ fn rail(s: &ShellState, k: &Kit) -> El {
         strip = strip.child(
             el().key(format!("rail-{i}"))
                 .role("button")
-                .label(surface.clone())
+                .label(surface_labels.get(i).unwrap_or(&"Home").to_string())
                 .size(36.0, 36.0)
                 .center()
                 .radius(9.0)
@@ -1705,7 +1787,7 @@ fn rail(s: &ShellState, k: &Kit) -> El {
                 } else {
                     el().key("rail-no-dot").w(0.0).h(0.0).into()
                 })
-                .on_press(move |s: &mut ShellState| {
+                .on_press_tx(move |s: &mut ShellState, tx| {
                     if surface == "spaces" {
                         // upstream: spaces is a sidebar lens, not a surface — the
                         // chat surface stays while the sidebar groups by space.
@@ -1716,6 +1798,12 @@ fn rail(s: &ShellState, k: &Kit) -> El {
                         // space/project pin toggles, customize) — not a surface.
                         s.more_menu_open = !s.more_menu_open;
                     } else {
+                        // Linux software GPU stacks turn a whole-surface opacity fade into
+                        // seconds of stale/partially composited chrome on large windows.
+                        // Settle only this navigation commit; surface-local popovers and rows
+                        // keep their normal entrance motion afterward.
+                        #[cfg(target_os = "linux")]
+                        tx.settle();
                         s.sidebar_mode = "home".into();
                         s.surface = surface.clone();
                         if surface == "inbox" || surface == "synbot" {
@@ -1777,6 +1865,7 @@ fn rail(s: &ShellState, k: &Kit) -> El {
         strip = strip.child(
             el().key(format!("rail-bottom-{i}"))
                 .role("button")
+                .label(if i == 0 { "Help" } else { "Account" }.to_string())
                 .size(36.0, 36.0)
                 .center()
                 .radius(8.0)
@@ -1834,7 +1923,7 @@ fn account_popover(s: &ShellState, k: &Kit) -> El {
                         .child(rune::icon(&rune_theme_opencode::icons::SETTINGS_GEAR, 13.0).color(k.c.text_muted))
                         .child(text("Settings".to_string()).font(type_::LABEL).color(k.c.text_base))
                         .child(el().key("account-settings-spacer").grow(1.0))
-                        .child(text("\u{2318},".to_string()).font(type_::MONO_CAPTION).color(k.c.text_faint)),
+                        .child(text(platform_shortcut_label("\u{2318},", "Ctrl+,").to_string()).font(type_::MONO_CAPTION).color(k.c.text_faint)),
                     k.c.layer_02,
                 )
                 .on_press(|s: &mut ShellState| {
@@ -1852,32 +1941,87 @@ fn display_font(size: f32) -> rune::TextStyle {
     rune::TextStyle::new(size, 400.0).family(rune::Family::Named("Cal Sans"))
 }
 
-fn hero_pixels(dark: bool) -> &'static rune::Pixels {
+fn hero_pixels(dark: bool) -> &'static [rune::Pixels] {
     use std::sync::OnceLock;
-    static DARK: OnceLock<rune::Pixels> = OnceLock::new();
-    static LIGHT: OnceLock<rune::Pixels> = OnceLock::new();
-    // upstream EmptyChatBackdrop "temple" ported exactly: the scene jpeg dithered
-    // per-cell through the upstream pipeline (hero_scene.rs). generated at pane size
-    // (window minus the 50pt rail) with quiet zones behind the hero text, the
-    // sponsor banner and the composer, approximating the upstream DOM-measured rects.
+    static DARK: OnceLock<Vec<rune::Pixels>> = OnceLock::new();
+    static LIGHT: OnceLock<Vec<rune::Pixels>> = OnceLock::new();
+    // Current upstream `AsciiWaveBackground`: sparse alphanumeric cells in
+    // noise blotches and diagonal bands. Sixteen small variants fill one
+    // shelf-sized atlas page, so returning Home does not re-upload a full-pane
+    // raster on software GPU stacks.
     let cell = if dark { &DARK } else { &LIGHT };
     cell.get_or_init(|| {
-        let pane_w = 1012.0f64;
-        let pane_h = 776.0f64;
-        // quiet zones (pane-relative logical px): hero text block, banner, composer card.
-        let zones = vec![
-            hero_scene::QuietZone { left: pane_w / 2.0 - 180.0, top: 10.0, right: pane_w / 2.0 + 180.0, bottom: 62.0 },
-            hero_scene::QuietZone { left: pane_w / 2.0 - 368.0, top: 300.0, right: pane_w / 2.0 + 368.0, bottom: 430.0 },
-            hero_scene::QuietZone { left: 76.0, top: 570.0, right: 834.0, bottom: 660.0 },
-        ];
-        let accent = if dark { (0x01, 0x69, 0xcc) } else { (0x2e, 0x79, 0xd0) };
-        let scene = hero_scene::build_hero_scene_themed(pane_w, pane_h, accent, &zones, dark);
-        rune::Pixels::from_rgba(scene.width, scene.height, scene.rgba)
-    })
+        let ink = if dark { (245, 245, 245) } else { (23, 23, 23) };
+        (0..ascii_wave::ASCII_TILE_VARIANTS)
+            .map(|variant| {
+                let scene = ascii_wave::build_ascii_wave(ink, variant);
+                rune::Pixels::from_rgba(scene.width, scene.height, scene.rgba)
+            })
+            .collect()
+    }).as_slice()
 }
 
-fn hero(s: &ShellState, _k: &Kit, win_h: f32) -> El {
-    // upstream empty-state: full-bleed dithered temple backdrop, centered logo
+fn hero_tile_variant(col_i: usize, row_i: usize) -> usize {
+    let macro_x = col_i / 4;
+    let macro_y = row_i / 4;
+    let local_x = col_i % 4;
+    let local_y = row_i % 4;
+    // Every 4×4 macroblock contains all sixteen variants once. XOR-permuting
+    // the axes differently in adjacent macroblocks avoids the obvious repeated
+    // blotch grid while the 256×208 tile size preserves exact glyph-cell seams.
+    let px = local_x ^ ((macro_x + 2 * macro_y) % 4);
+    let py = local_y ^ ((3 * macro_x + macro_y) % 4);
+    py * 4 + px
+}
+
+fn hero_tile_phase(col_i: usize, row_i: usize, cols: usize) -> (f32, f32) {
+    // A variant necessarily recurs on large windows, but the exact drawn crop
+    // must not. 197 is coprime with 512, so the first 512 cells receive unique
+    // positions in the 32×16 toroidal glyph-cell phase space.
+    let cell = row_i * cols + col_i;
+    let phase = (cell * 197) % 512;
+    (
+        ((phase % 32) * 8) as f32,
+        (((phase / 32) % 16) * 13) as f32,
+    )
+}
+
+fn hero_backdrop(dark: bool, win_h: f32, pane_width: f32) -> El {
+    let width = pane_width.max(1.0);
+    let height = (win_h - 44.0).max(1.0);
+    let tile_w = ascii_wave::ASCII_TILE_WIDTH;
+    let tile_h = ascii_wave::ASCII_TILE_HEIGHT;
+    let cols = (width / tile_w).ceil().max(1.0) as usize;
+    let rows = (height / tile_h).ceil().max(1.0) as usize;
+    let tiles = hero_pixels(dark);
+    let mut segments = Vec::with_capacity(cols * rows);
+    for row_i in 0..rows {
+        for col_i in 0..cols {
+            let x = col_i as f32 * tile_w;
+            let y = row_i as f32 * tile_h;
+            let w = (width - x).min(tile_w);
+            let h = (height - y).min(tile_h);
+            let variant = hero_tile_variant(col_i, row_i) % tiles.len();
+            let (x_phase, y_phase) = hero_tile_phase(col_i, row_i, cols);
+            segments.push(
+                el().key(format!("hero-backdrop-tile-{col_i}-{row_i}"))
+                    .pin(Some(x), Some(y), None, None)
+                    .size(w, h)
+                    .pixels_wrap(
+                        &tiles[variant],
+                        [-x_phase, -y_phase, tile_w, tile_h],
+                        rune::PixelsWrap::Repeat,
+                    ),
+            );
+        }
+    }
+    el().key("hero-backdrop")
+        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+        .children(segments)
+}
+
+fn hero(s: &ShellState, _k: &Kit, win_h: f32, pane_width: f32) -> El {
+    // upstream empty-state: full-bleed ambient ASCII field, centered logo
     // glyph + project-aware prompt.
     // upstream: the prompt names the active workspace project — pseudo-projects
     // (kind "chat"/"group" backing threads and bots) never qualify.
@@ -1886,41 +2030,55 @@ fn hero(s: &ShellState, _k: &Kit, win_h: f32) -> El {
         Some(name) if !name.is_empty() => format!("What should we do in {name}?"),
         _ => "What should we work on?".to_string(),
     };
+    let ascii_background = s.settings_toggles.get("ascii-background").copied().unwrap_or(true);
     col().key("hero")
         .grow(1.0)
         .w_full()
-        .child(
-            el().key("hero-backdrop")
+        .child(if ascii_background {
+            hero_backdrop(s.dark_theme, win_h, pane_width).into()
+        } else {
+            el().key("hero-backdrop-off").into()
+        })
+        .child(if ascii_background {
+            let fade_color = crate::theme::c(if s.dark_theme { "#0e0e0e" } else { "#fcfcfc" });
+            el().key("hero-center-fade")
                 .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-                .pixels_fit(hero_pixels(s.dark_theme), rune::SurfaceFit::Fill),
-        )
+                .radial_gradient(
+                    [0.5, 0.5],
+                    [(pane_width * 0.3).max(1.0), ((win_h - 44.0) * 0.3).max(1.0)],
+                    [(0.0, fade_color.alpha(0.55)), (1.0, fade_color.alpha(0.0))],
+                )
+                .into()
+        } else {
+            el().key("hero-center-fade-off").into()
+        })
         .child(
-            // explicit height: match Electron empty-chat centering over the temple backdrop.
+            // explicit height: match Electron empty-chat centering over the ASCII backdrop.
             col().key("hero-inner")
                 .h((win_h - 216.0).max(160.0))
                 .w_full()
                 .center()
                 .child(
                     rune::icon(&crate::logo::SYNARA_LOGO, 40.0)
-                        .color(if s.dark_theme { crate::theme::c("#fcfcfc") } else { crate::theme::c("#171717") }),
+                        .color(if s.dark_theme { crate::theme::c("#f5f5f5") } else { crate::theme::c("#262626") }),
                 )
                 .child(el().key("hero-gap").h(16.0))
                 .child(
                     // upstream h2: text-[30px] font-normal leading-[1.15] tracking tight
                     text(question)
                         .font(rune::TextStyle::new(30.0, 400.0).lh(34.5).tracking(-0.45))
-                        .color(if s.dark_theme { crate::theme::c("#fcfcfc") } else { crate::theme::c("#171717") }),
+                        .color(if s.dark_theme { crate::theme::c("#f5f5f5") } else { crate::theme::c("#262626") }),
                 ),
         )
-        // upstream: the dither is full-bleed — the composer floats over it.
-        .child(crate::composer::composer_wrap(s, &crate::theme::of(s.dark_theme)))
+        // upstream: the ASCII field is full-bleed — the composer floats over it.
+        .child(crate::composer::composer_wrap(s, &crate::theme::of(s.dark_theme), pane_width))
 }
 
 fn tab_bar(s: &ShellState, k: &Kit) -> El {
     // upstream full-width 44px chrome strip: sidebar toggle centered over the 50px rail,
     // 240px drag region + 1px hairline above the chat sidebar, then thread tabs / `+`
     // and right-aligned bottom/right dock toggles.
-    let bar_bg = crate::theme::c(if s.dark_theme { "#141515" } else { "#f9f9fa" });
+    let bar_bg = crate::theme::c(if s.dark_theme { "#0e0e0e" } else { "#fcfcfc" });
     let vibrant = translucent_sidebar_on(s);
     let left_toggle = el().key("sidebar-toggle-slot")
         .w(50.0)
@@ -2366,7 +2524,7 @@ fn parse_iso(ts: &str) -> i64 {
         })
 }
 
-fn transcript(s: &ShellState, k: &Kit, win_h: f32) -> El {
+fn transcript(s: &ShellState, k: &Kit, _win_h: f32) -> El {
     // upstream MessagesTimeline: user rows are right-aligned bubbles
     // (w-max max-w-[28rem] squircle rounded-[1rem] px-3.5 py-2.5), assistant rows are
     // full-width markdown with no role label, in the same 736px chat column as the composer.
@@ -2480,7 +2638,7 @@ fn transcript(s: &ShellState, k: &Kit, win_h: f32) -> El {
             }
         }
         if m.role == "user" {
-            let bubble = col()
+            let mut bubble = col()
                 .key(format!("msg-{i}-bubble"))
                 .w_fit()
                 .max_w(588.0)
@@ -2488,16 +2646,46 @@ fn transcript(s: &ShellState, k: &Kit, win_h: f32) -> El {
                 .fill(user_bubble_fill(s.dark_theme))
                 .radius(16.0)
                 .px(14.0)
-                .py(10.0)
-                .child({
-                // upstream UserMessageCollapsibleText: collapsed clamp at 12 lines
-                // with a Show more/less toggle under the text.
-                let expanded = s.user_msg_expanded.as_deref() == Some(m.created_at.as_str());
-                let t = text(m.body.clone()).font(type_::BODY).color(k.c.text_base).wrap();
-                let t = if !expanded { t.max_lines(12) } else { t };
-                t.max_w(560.0).min_w(0.0)
-            })
-            .child({
+                .py(10.0);
+            if !m.body.trim().is_empty() {
+                bubble = bubble.child({
+                    // upstream UserMessageCollapsibleText: collapsed clamp at 12 lines
+                    // with a Show more/less toggle under the text.
+                    let expanded = s.user_msg_expanded.as_deref() == Some(m.created_at.as_str());
+                    let t = text(m.body.clone()).font(type_::BODY).color(k.c.text_base).wrap();
+                    let t = if !expanded { t.max_lines(12) } else { t };
+                    t.max_w(560.0).min_w(0.0)
+                });
+            }
+            for (attachment_index, attachment) in m.attachments.iter().enumerate() {
+                let label = attachment
+                    .get("name")
+                    .and_then(|value| value.as_str())
+                    .or_else(|| attachment.get("mimeType").and_then(|value| value.as_str()))
+                    .unwrap_or("Attachment")
+                    .to_string();
+                bubble = bubble.child(
+                    row().key(format!("msg-{i}-attachment-{attachment_index}"))
+                        .w_fit()
+                        .max_w(560.0)
+                        .mt(if attachment_index == 0 && m.body.trim().is_empty() { 0.0 } else { 4.0 })
+                        .px(7.0)
+                        .py(3.0)
+                        .gap(5.0)
+                        .items_center()
+                        .radius(9999.0)
+                        .border(1.0, k.c.border_base)
+                        .fill(k.c.layer_01)
+                        .child(rune::icon(&rune_theme_opencode::icons::FILE_DOCUMENT, 10.0).color(k.c.text_muted))
+                        .child(
+                            text(label)
+                                .font(type_::LABEL)
+                                .color(k.c.text_base)
+                                .truncate(),
+                        ),
+                );
+            }
+            let bubble = bubble.child({
                 // rough line estimate: chars per line at 7px/char over the 560 cap
                 let est_lines = (m.body.chars().count() as f32 * 7.0 / 560.0).ceil() as usize + m.body.matches('\n').count();
                 if est_lines > 12 {
@@ -2552,22 +2740,78 @@ fn transcript(s: &ShellState, k: &Kit, win_h: f32) -> El {
                             tx.copy(ucopy.clone());
                         }),
                 )
-                .child(
+                .child({
+                    // Upstream edit-and-resend: prefill the composer with the
+                    // message body; the send path dispatches
+                    // thread.message.edit-and-resend with the edit target.
+                    let edit_body = m.body.clone();
+                    let edit_id = m.id.clone();
                     el().key(format!("uedit-{i}"))
                         .role("button")
                         .label("Edit message")
                         .size(16.0, 16.0)
                         .center()
-                        .child(rune::icon(&crate::central_icons::CI_PENCIL, 11.0).color(k.c.text_faint)),
-                )
-                .child(
+                        .child(rune::icon(&crate::central_icons::CI_PENCIL, 11.0).color(k.c.text_faint))
+                        .on_press(move |s: &mut ShellState| {
+                            if edit_id.is_empty() {
+                                return;
+                            }
+                            let Some(tid) = s.selected_thread.clone() else {
+                                return;
+                            };
+                            // An unsent draft in the composer must survive the
+                            // edit: stash it and hand it back once the edit is
+                            // sent (or the user leaves the thread).
+                            let existing = s.prompt.text.clone();
+                            if !existing.trim().is_empty() && existing != edit_body {
+                                s.edit_stashed_draft = Some(existing);
+                            }
+                            s.prompt = rune::TextEdit::new(edit_body.clone());
+                            s.edit_target = Some((tid, edit_id.clone()));
+                            s.status = "Editing message — send to resubmit".into();
+                        })
+                })
+                .child({
+                    // Upstream revert-to-message targets the checkpoint BEFORE
+                    // the turn this user message started (checkpointTurnCount - 1).
+                    let msg_id = m.id.clone();
+                    let msg_turn = m.turn_id.clone();
+                    let reverting = !m.id.is_empty()
+                        && s.revert_confirm.as_deref() == Some(m.id.as_str());
                     el().key(format!("urevert-{i}"))
                         .role("button")
-                        .label("Revert to message")
+                        .label(if reverting { "Confirm revert" } else { "Revert to message" })
                         .size(16.0, 16.0)
                         .center()
-                        .child(rune::icon(&crate::central_icons::CI_UNDO, 11.0).color(k.c.text_faint)),
-                );
+                        .child(rune::icon(&crate::central_icons::CI_UNDO, 11.0).color(if reverting { k.c.text_strong } else { k.c.text_faint }))
+                        .on_press(move |s: &mut ShellState| {
+                            if msg_id.is_empty() {
+                                return;
+                            }
+                            if s.revert_confirm.as_deref() != Some(msg_id.as_str()) {
+                                s.revert_confirm = Some(msg_id.clone());
+                                return;
+                            }
+                            s.revert_confirm = None;
+                            let count = msg_turn
+                                .as_deref()
+                                .and_then(|t| s.turn_checkpoint_counts.get(t).copied());
+                            match (s.selected_thread.clone(), count) {
+                                (Some(tid), Some(count)) => {
+                                    crate::commands::send(
+                                        crate::commands::ShellCommand::RevertThread(
+                                            tid,
+                                            (count - 1).max(0),
+                                        ),
+                                    );
+                                    s.status = "Reverting checkpoint…".into();
+                                }
+                                _ => {
+                                    s.status = "No checkpoint available for this message".into();
+                                }
+                            }
+                        })
+                });
             let ukey = m.created_at.clone();
             let ukey2 = ukey.clone();
             let ufoot = if s.hover_user_msg.as_deref() == Some(ukey.as_str()) {
@@ -2679,11 +2923,12 @@ fn transcript(s: &ShellState, k: &Kit, win_h: f32) -> El {
                 .color(k.c.text_faint),
         );
     }
-    // explicit viewport height: the flex chain does not propagate bounded
-    // heights reliably in the real window, so the composer gets pushed out.
-    // window minus the 36pt tab strip, the composer wrap (112) and slack.
+    // The transcript is the only flexible region in the chat column. Let the
+    // composer keep its natural height instead of estimating one fixed height;
+    // attachment chips and the block/row layouts change that height upstream.
     col().key("transcript")
-        .h((win_h - 160.0).max(120.0))
+        .grow(1.0)
+        .min_h(0.0)
         .w_full()
         .items_center()
         .scroll(rune::ScrollSpec::stick_bottom())
@@ -3281,6 +3526,7 @@ fn inbox_surface(s: &ShellState, k: &Kit) -> El {
                                             .key("inbox-task-input")
                                             .grow(1.0)
                                             .placeholder("Add a task for today, or press Tab to hand it to an agent", k.c.text_faint)
+                                            .color(k.c.text_base)
                                             .on_edit(|s: &mut ShellState| &mut s.inbox_input)
                                             .on_submit(|s: &mut ShellState, _tx| {
                                                 let t = s.inbox_input.text.clone();
@@ -3731,6 +3977,7 @@ fn todo_rows(s: &ShellState, k: &Kit) -> El {
                     .key("task-input")
                     .grow(1.0)
                     .placeholder("Add a task, or press Tab to hand it to an agent", k.c.text_faint)
+                    .color(k.c.text_base)
                     .on_edit(|s: &mut ShellState| &mut s.task_input)
                     .on_submit(|s: &mut ShellState, _tx| {
                         let t = s.task_input.text.clone();
@@ -3911,6 +4158,7 @@ fn codereview_surface(s: &ShellState, k: &Kit) -> El {
                                     .key("cr-search-input")
                                     .grow(1.0)
                                     .placeholder("Search or paste a PR link", k.c.text_faint)
+                                    .color(k.c.text_base)
                                     .on_edit(|s: &mut ShellState| &mut s.cr_search_input)
                                     .into(),
                             ),
@@ -4234,7 +4482,7 @@ fn codereview_surface(s: &ShellState, k: &Kit) -> El {
                                             let parts: Vec<&str> = sel3.splitn(3, ':').collect();
                                             if parts.len() == 3 {
                                                 let url = format!("https://github.com/{}/pull/{}", parts[1], parts[2]);
-                                                let _ = std::process::Command::new("open").arg(url).spawn();
+                                                let _ = crate::linux_desktop::open_external_url(&url);
                                             }
                                         })
                                         .child(rune::icon(&crate::central_icons::CI_EXTERNAL, 14.0).color(k.c.text_muted))
@@ -4405,6 +4653,7 @@ fn codereview_surface(s: &ShellState, k: &Kit) -> El {
                                                     .key("cr-comment-input")
                                                     .grow(1.0)
                                                     .placeholder("Add a comment", k.c.text_muted)
+                                                    .color(k.c.text_base)
                                                     .on_edit(|s: &mut ShellState| &mut s.review_comment_input)
                                                     .on_submit(|s: &mut ShellState, _tx| {
                                                         let body = s.review_comment_input.text.clone();
@@ -6065,10 +6314,11 @@ col().key("synbot-sidebar")
         .into()
 }
 fn translucent_sidebar_on(s: &ShellState) -> bool {
-    s.settings_toggles
-        .get("translucent-sidebar")
-        .copied()
-        .unwrap_or(true)
+    s.window_translucent
+        && s.settings_toggles
+            .get("translucent-sidebar")
+            .copied()
+            .unwrap_or(true)
 }
 
 /// Wraps a sidebar/rail surface in native macOS vibrancy (`SystemMaterial::Sidebar`)
@@ -6101,6 +6351,7 @@ fn default_layout_toggles() -> std::collections::HashMap<String, bool> {
     let mut m = std::collections::HashMap::new();
     for (k, v) in [
         ("translucent-sidebar", true),
+        ("ascii-background", true),
         ("env-open-default", true),
         ("env-subagents", true), ("env-usage", true),
         ("env-repository", true), ("env-pull-request", true),
@@ -6341,7 +6592,7 @@ fn settings_surface(s: &ShellState, k: &Kit) -> El {
                                 .child(if s.settings_section == "alto" {
                                     settings_alto_body(s, k)
                                 } else {
-                                    settings_body(&s.settings_section, k, &s.providers_failed, &s.models, &s.settings_toggles, s.appearance_density, s.appearance_chat_width, s.appearance_bg_style, s.dark_theme, &s.theme_mode, &s.provider_rows, &s.browser_engine, s.installed_plugins.len())
+                                    settings_body(&s.settings_section, k, &s.providers_failed, &s.models, &s.settings_toggles, s.appearance_density, s.appearance_chat_width, s.dark_theme, &s.theme_mode, &s.provider_rows, &s.browser_engine, s.installed_plugins.len())
                                 }),
                         ),
                 ),
@@ -6617,7 +6868,7 @@ fn connectors_grid(k: &Kit) -> El {
 
 
 
-fn settings_body(section: &str, k: &Kit, s_providers_failed: &[String], s_models: &[crate::state::ModelOption], toggles: &std::collections::HashMap<String, bool>, s_appearance_density: usize, s_appearance_chat_width: usize, s_appearance_bg_style: usize, s_dark_theme: bool, s_theme_mode: &str, s_provider_rows: &[crate::state::ProviderRow], s_browser_engine: &str, s_installed_plugins_len: usize) -> El {
+fn settings_body(section: &str, k: &Kit, s_providers_failed: &[String], s_models: &[crate::state::ModelOption], toggles: &std::collections::HashMap<String, bool>, s_appearance_density: usize, s_appearance_chat_width: usize, s_dark_theme: bool, s_theme_mode: &str, s_provider_rows: &[crate::state::ProviderRow], s_browser_engine: &str, s_installed_plugins_len: usize) -> El {
     // per-section content: rows rendered in upstream's label-left/control-right shape.
     match section {
         "appearance" => {
@@ -6657,7 +6908,6 @@ fn settings_body(section: &str, k: &Kit, s_providers_failed: &[String], s_models
                                 match g.as_str() {
                                     "density" => s.appearance_density = i,
                                     "chatwidth" => s.appearance_chat_width = i,
-                                    "bgstyle" => s.appearance_bg_style = i,
                                     _ => {}
                                 }
                             }),
@@ -6844,7 +7094,7 @@ fn settings_body(section: &str, k: &Kit, s_providers_failed: &[String], s_models
                 .child(subhead("Appearance effects"))
                 .child(card("sb-ae-card", vec![
                     tog("translucent-sidebar", "Translucent sidebar", "Blend the sidebar with the desktop wallpaper using native system vibrancy."),
-                    seg("sb-bgstyle", "Empty chat background", "Pick what renders behind an empty thread: the temple artwork, a soft gradient, or nothing.", &["Temple", "Gradient", "Off"], s_appearance_bg_style, "bgstyle"),
+                    tog("ascii-background", "ASCII background", "Show the ambient ASCII wave behind an empty chat."),
                     tog("bg-intensity-on", "Backdrop intensity", "How strongly the empty-chat backdrop artwork shows through."),
                     tog("trail-sound", "Message trail sound", "Make the message marks on the left of long threads play a soft tick as they pass."),
                 ]))
@@ -7017,7 +7267,7 @@ fn settings_body(section: &str, k: &Kit, s_providers_failed: &[String], s_models
             ]))
             .child(set_subhead("Power", k))
             .child(set_card("sb-gen-power", k, vec![
-                set_row_segmented("Keep computer awake", "Uses macOS caffeinate. On: Keep this computer awake at all times. Agent: Keep this computer awake while an agent is working. Off: Let the system sleep normally.", &["On", "Agent", "Off"], 2, k),
+                set_row_segmented("Keep computer awake", crate::linux_desktop::power_management_caption(), &["On", "Agent", "Off"], 2, k),
             ]))
             .child(settings_caption("Off · Idle", k))
             .child(set_subhead("Time", k))
@@ -7085,22 +7335,22 @@ fn settings_body(section: &str, k: &Kit, s_providers_failed: &[String], s_models
                     .child(text("Search shortcuts".to_string()).font(type_::LABEL).color(k.c.text_faint)),
             )
             .child(set_card("sb-kb-main", k, vec![
-                set_row_shortcut("Toggle sidebar", "Collapse or reveal the sidebar shell.", "\u{2318}B", k),
-                set_row_shortcut("Add project", "Open the Create project dialog to import a local folder.", "\u{21e7}\u{2318}O", k),
-                set_row_shortcut("Search projects and threads", "Open the sidebar search palette from anywhere in the app.", "\u{2318}K", k),
-                set_row_shortcut("Toggle Activity", "Show or hide running tasks, completed work, and items that need attention.", "\u{2325}\u{2318}U", k),
-                set_row_shortcut("Import thread", "Bring an existing conversation into the current workspace.", "\u{2318}I", k),
-                set_row_shortcut("Previous space", "Switch to the previous project space and restore its last working context.", "\u{2325}\u{2318}\u{2190}", k),
-                set_row_shortcut("Next space", "Switch to the next project space and restore its last working context.", "\u{2325}\u{2318}\u{2192}", k),
-                set_row_shortcut("New thread", "Start a fresh thread in the current project, or the most recent one.", "\u{2318}N", k),
-                set_row_shortcut("New thread in latest project", "Jump back into the most recently used project with a new thread.", "\u{21e7}\u{2318}N", k),
-                set_row_shortcut("New chat", "Open the empty chat landing view.", "\u{2325}\u{2318}N", k),
-                set_row_shortcut("New terminal thread", "Create a thread that opens directly into terminal mode.", "\u{21e7}\u{2318}T", k),
-                set_row_shortcut("New Claude thread", "Start a fresh thread with Claude selected.", "\u{2325}\u{2318}C", k),
-                set_row_shortcut("New Codex thread", "Start a fresh thread with Codex selected.", "\u{2325}\u{2318}X", k),
-                set_row_shortcut("Close tab", "Close the current thread tab.", "\u{2318}W", k),
-                set_row_shortcut("Change model", "Open the composer model picker.", "\u{2318}M", k),
-                set_row_shortcut("Send message", "Send the composer contents.", "\u{23ce}", k),
+                set_row_shortcut("Toggle sidebar", "Collapse or reveal the sidebar shell.", platform_shortcut_label("\u{2318}B", "Ctrl+B"), k),
+                set_row_shortcut("Add project", "Open the Create project dialog to import a local folder.", platform_shortcut_label("\u{21e7}\u{2318}O", "Ctrl+Shift+O"), k),
+                set_row_shortcut("Search projects and threads", "Open the sidebar search palette from anywhere in the app.", platform_shortcut_label("\u{2318}K", "Ctrl+K"), k),
+                set_row_shortcut("Toggle Activity", "Show or hide running tasks, completed work, and items that need attention.", platform_shortcut_label("\u{2325}\u{2318}U", "Ctrl+Alt+U"), k),
+                set_row_shortcut("Import thread", "Bring an existing conversation into the current workspace.", platform_shortcut_label("\u{2318}I", "Ctrl+I"), k),
+                set_row_shortcut("Previous space", "Switch to the previous project space and restore its last working context.", platform_shortcut_label("\u{2325}\u{2318}\u{2190}", "Ctrl+Alt+Left"), k),
+                set_row_shortcut("Next space", "Switch to the next project space and restore its last working context.", platform_shortcut_label("\u{2325}\u{2318}\u{2192}", "Ctrl+Alt+Right"), k),
+                set_row_shortcut("New thread", "Start a fresh thread in the current project, or the most recent one.", platform_shortcut_label("\u{2318}N", "Ctrl+N"), k),
+                set_row_shortcut("New thread in latest project", "Jump back into the most recently used project with a new thread.", platform_shortcut_label("\u{21e7}\u{2318}N", "Ctrl+Shift+N"), k),
+                set_row_shortcut("New chat", "Open the empty chat landing view.", platform_shortcut_label("\u{2325}\u{2318}N", "Ctrl+Alt+N"), k),
+                set_row_shortcut("New terminal thread", "Create a thread that opens directly into terminal mode.", platform_shortcut_label("\u{21e7}\u{2318}T", "Ctrl+Shift+T"), k),
+                set_row_shortcut("New Claude thread", "Start a fresh thread with Claude selected.", platform_shortcut_label("\u{2325}\u{2318}C", "Ctrl+Alt+C"), k),
+                set_row_shortcut("New Codex thread", "Start a fresh thread with Codex selected.", platform_shortcut_label("\u{2325}\u{2318}X", "Ctrl+Alt+X"), k),
+                set_row_shortcut("Close tab", "Close the current thread tab.", platform_shortcut_label("\u{2318}W", "Ctrl+W"), k),
+                set_row_shortcut("Change model", "Open the composer model picker.", platform_shortcut_label("\u{2318}M", "Ctrl+M"), k),
+                set_row_shortcut("Send message", "Send the composer contents.", platform_shortcut_label("\u{23ce}", "Enter"), k),
                 set_row_shortcut("Insert suggestion", "Insert the predicted next message as a draft.", "Tab", k),
             ]))
             .into(),
@@ -7333,7 +7583,7 @@ fn settings_body(section: &str, k: &Kit, s_providers_failed: &[String], s_models
             };
             let cur_eng = s_browser_engine.to_string();
             let mut eng_pills = row().key("sb-comp-eng-pills").gap(6.0).items_center();
-            for (eid, elabel) in [("obscura", "Obscura"), ("ego-lite", "Ego Lite"), ("webview", "WKWebView")] {
+            for &(eid, elabel) in crate::linux_desktop::browser_engines() {
                 let active = cur_eng == eid;
                 let ev = eid.to_string();
                 eng_pills = eng_pills.child(
@@ -7373,7 +7623,7 @@ fn settings_body(section: &str, k: &Kit, s_providers_failed: &[String], s_models
                     settings_row("Cursor colors", "#rrggbb", k),
                     settings_caption("The agent pointer follows your theme accent by default. Custom colors override it per cursor role.", k),
                     settings_row("Audit history", "View", k),
-                    settings_caption("The agent shares your Mac desktop and works in the background. Every computer action the agent takes is logged with a screenshot.", k),
+                    settings_caption(crate::linux_desktop::computer_control_caption(), k),
                 ]))
                 .child(set_subhead("Desktop abilities", k))
                 .child(set_card("sb-computer-abilities", k, vec![
@@ -7407,7 +7657,7 @@ fn settings_body(section: &str, k: &Kit, s_providers_failed: &[String], s_models
             .child(set_subhead("AppSnap", k))
             .child(set_card("sb-appsnap-main", k, vec![
                 set_tog("appsnap-sound", "Capture sound", "Play a sound when an AppSnap is captured.", k, toggles),
-                settings_row("Capture shortcut", "\u{2318}\u{21e7}S", k),
+                settings_row("Capture shortcut", platform_shortcut_label("\u{2318}\u{21e7}S", "Ctrl+Shift+S"), k),
                 settings_row("Screen recording", "Permission granted", k),
                 settings_row("Input Monitoring", "Grant", k),
                 settings_caption("Lets Synara notice the double-Option chord while another app owns the keyboard. Use Grant next to a permission to walk through setup.", k),
@@ -7693,7 +7943,7 @@ fn theme_thumb(kind: &str, active: bool, current_dark: bool, k: &Kit) -> El {
             s.dark_theme = match kind_owned.as_str() {
                 "Light" => false,
                 "Dark" => true,
-                _ => crate::system_dark_mode(),
+                _ => crate::system_theme_dark(s),
             };
             let scheme = match kind_owned.as_str() {
                 "Light" => rune::ColorScheme::Light,
@@ -7719,6 +7969,10 @@ fn theme_thumb(kind: &str, active: bool, current_dark: bool, k: &Kit) -> El {
                 ),
             ),
     )
+}
+
+fn platform_shortcut_label(mac: &'static str, non_mac: &'static str) -> &'static str {
+    if cfg!(target_os = "macos") { mac } else { non_mac }
 }
 
 fn settings_row(label: &str, value: &str, k: &Kit) -> El {
@@ -7847,7 +8101,7 @@ fn cr_detail_menu_overlay(s: &ShellState, k: &Kit) -> El {
             .child(text("Open on GitHub").font(type_::LABEL).color(k.c.text_base))
             .on_press(move |s: &mut ShellState| {
                 s.cr_detail_menu_open = false;
-                let _ = std::process::Command::new("open").arg(url_open.clone()).spawn();
+                let _ = crate::linux_desktop::open_external_url(&url_open);
             }),
     );
     if s.review_detail_state == "open" || s.review_detail_state == "closed" {
@@ -8572,10 +8826,12 @@ fn extras_menu_overlay(s: &ShellState, k: &Kit) -> El {
         text("Add".to_string()).font(type_::MONO_CAPTION).color(k.c.text_faint),
     );
     panel = panel.child(
-        menu_hint_row("paste-img", &rune_theme_opencode::icons::FILE_DOCUMENT, "Paste image", "⌘V", k)
-            .on_press(|s: &mut ShellState| {
+        menu_hint_row("paste-img", &rune_theme_opencode::icons::FILE_DOCUMENT, "Paste image", if cfg!(target_os = "macos") { "⌘V" } else { "Ctrl+V" }, k)
+            .on_press_tx(|s: &mut ShellState, tx: &mut rune::Tx| {
                 s.extras_menu_open = false;
-                crate::commands::send(crate::commands::ShellCommand::PasteClipboardImage);
+                tx.read_clipboard(|s: &mut ShellState, content, _| {
+                    crate::composer::attach_clipboard_image(s, content);
+                });
             }),
     );
     panel = panel.child(
@@ -8586,9 +8842,9 @@ fn extras_menu_overlay(s: &ShellState, k: &Kit) -> El {
                 tx.open_files(options, |s: &mut ShellState, result, _| {
                     if let Ok(Some(paths)) = result {
                         for p in paths {
-                            let name = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| p.display().to_string());
-                            if !s.attachments.contains(&name) {
-                                s.attachments.push(name);
+                            let path = p.display().to_string();
+                            if !s.attachments.contains(&path) {
+                                s.attachments.push(path);
                             }
                         }
                     }
@@ -8635,6 +8891,175 @@ fn extras_menu_overlay(s: &ShellState, k: &Kit) -> El {
         rune_kit::Placement::TopStart,
         4.0,
     )
+}
+
+pub(crate) fn expand_home_path(path: &str) -> String {
+    let home = std::env::var("HOME")
+        .or_else(|_| std::env::var("USERPROFILE"))
+        .unwrap_or_default();
+    if home.is_empty() {
+        return path.to_string();
+    }
+    if path == "~" {
+        return home;
+    }
+    if let Some(rest) = path.strip_prefix("~/") {
+        return format!("{home}/{rest}");
+    }
+    path.to_string()
+}
+
+fn submit_create_project(s: &mut ShellState) {
+    let name = s.create_project_name.text.trim().to_string();
+    let path = expand_home_path(s.create_project_path.text.trim());
+    if path.is_empty() {
+        s.create_project_error = "Choose or type a project folder.".into();
+        return;
+    }
+    if !std::path::Path::new(&path).is_dir() {
+        if let Err(error) = std::fs::create_dir_all(&path) {
+            s.create_project_error = format!("Could not create folder: {error}");
+            return;
+        }
+    }
+    crate::commands::send(crate::commands::ShellCommand::CreateProject(name, path));
+    s.create_project_open = false;
+    s.create_project_error.clear();
+}
+
+fn create_project_overlay(s: &ShellState, k: &Kit) -> El {
+    if !s.create_project_open {
+        return el().key("create-project-none").w(0.0).h(0.0).into();
+    }
+    let input_row = |key: &'static str, value: &rune::TextEdit, placeholder: &'static str, autofocus: bool, wide: bool| {
+        let input = rune::text_input(value, rune::TextStyle::new(13.0, 400.0))
+            .key(key)
+            .grow(1.0)
+            .color(k.c.text_base)
+            .caret(k.c.text_base, k.c.text_accent.alpha(0.3))
+            .placeholder(placeholder, k.c.text_muted)
+            .on_edit(move |s: &mut ShellState| {
+                if key == "create-project-name-input" {
+                    &mut s.create_project_name
+                } else {
+                    &mut s.create_project_path
+                }
+            })
+            .on_submit(|s: &mut ShellState, _tx| submit_create_project(s));
+        let container = row().key(format!("{key}-row"))
+            .px(8.0)
+            .py(6.0)
+            .radius(7.0)
+            .border(1.0, k.c.border_base);
+        let container = if wide { container.w_full() } else { container.grow(1.0).min_w(0.0) };
+        container.child(if autofocus { input.autofocus() } else { input })
+    };
+    let card = motion::dialog_pop_motion(
+        col().key("create-project-card")
+            .w(440.0)
+            .radius(12.0)
+            .fill(k.c.layer_01)
+            .border(1.0, k.c.border_base)
+            .px(16.0)
+            .py(16.0)
+            .gap(10.0),
+    )
+        .child(text("Create project".to_string()).font(type_::TITLE).color(k.c.text_base))
+        .child(text("Import a local folder as a Synara project.".to_string()).font(type_::LABEL).color(k.c.text_muted))
+        .child(input_row("create-project-name-input", &s.create_project_name, "Project name", true, true))
+        .child(
+            row().key("create-project-path-row")
+                .w_full()
+                .gap(6.0)
+                .items_center()
+                .child(input_row("create-project-path-input", &s.create_project_path, "/path/to/project", false, false))
+                .child(
+                    el().key("create-project-browse")
+                        .role("button")
+                        .label("Browse for project folder")
+                        .px(10.0)
+                        .py(6.0)
+                        .radius(7.0)
+                        .border(1.0, k.c.border_base)
+                        .child(text("Browse".to_string()).font(type_::LABEL).color(k.c.text_base))
+                        .on_press_tx(|_s: &mut ShellState, tx: &mut rune::Tx| {
+                            let options = rune::FileDialogOptions::new();
+                            tx.open_folder(options, |s: &mut ShellState, result, _| {
+                                match result {
+                                    Ok(Some(path)) => {
+                                        let display = path.display().to_string();
+                                        if s.create_project_name.text.trim().is_empty() {
+                                            let name = path
+                                                .file_name()
+                                                .and_then(|part| part.to_str())
+                                                .unwrap_or("Project")
+                                                .to_string();
+                                            s.create_project_name = rune::TextEdit::new(name);
+                                        }
+                                        s.create_project_path = rune::TextEdit::new(display);
+                                        s.create_project_error.clear();
+                                    }
+                                    Ok(None) => {}
+                                    Err(error) => {
+                                        s.create_project_error = format!(
+                                            "Folder picker unavailable: {error}. Type the path instead."
+                                        );
+                                    }
+                                }
+                            });
+                        }),
+                ),
+        )
+        .child(if s.create_project_error.is_empty() {
+            el().key("create-project-error-none").h(0.0).into()
+        } else {
+            text(s.create_project_error.clone()).font(type_::LABEL).color(crate::theme::c("#dc5046")).into()
+        })
+        .child(
+            row().key("create-project-buttons")
+                .w_full()
+                .gap(8.0)
+                .child(el().key("create-project-spacer").grow(1.0))
+                .child(
+                    el().key("create-project-cancel")
+                        .role("button")
+                        .label("Cancel")
+                        .px(12.0)
+                        .py(6.0)
+                        .radius(7.0)
+                        .border(1.0, k.c.border_base)
+                        .child(text("Cancel".to_string()).font(type_::LABEL).color(k.c.text_base))
+                        .on_press(|s: &mut ShellState| {
+                            s.create_project_open = false;
+                            s.create_project_error.clear();
+                        }),
+                )
+                .child(
+                    el().key("create-project-submit")
+                        .role("button")
+                        .label("Create project")
+                        .px(12.0)
+                        .py(6.0)
+                        .radius(7.0)
+                        .fill(k.c.text_accent)
+                        .child(text("Create project".to_string()).font(type_::LABEL).color(crate::theme::c("#ffffff")))
+                        .on_press(|s: &mut ShellState| submit_create_project(s)),
+                ),
+        );
+    el().key("create-project-layer")
+        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+        .center()
+        .child(
+            el().key("create-project-backdrop")
+                .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                .fill(crate::theme::c("#000000").alpha(0.4))
+                .on_press(|s: &mut ShellState| {
+                    s.create_project_open = false;
+                    s.create_project_error.clear();
+                }),
+        )
+        .child(card)
+        .into()
 }
 
 fn rename_overlay(s: &ShellState, k: &Kit) -> El {
@@ -8830,6 +9255,7 @@ fn thread_menu_overlay(s: &ShellState, k: &Kit) -> El {
             .on_press(move |s: &mut ShellState| {
                 if s.thread_menu_delete_confirm.as_deref() == Some(tid_del.as_str()) {
                     crate::commands::send(crate::commands::ShellCommand::DeleteThread(tid_del.clone()));
+                    close_deleted_thread_selection(s, &tid_del);
                     s.threads.retain(|t| t.id != tid_del);
                     s.thread_menu_delete_confirm = None;
                     s.thread_menu = None;
@@ -9771,19 +10197,24 @@ fn automation_delete_overlay(s: &ShellState, k: &Kit) -> El {
 }
 
 fn view(s: &ShellState, cx: &mut Cx<ShellState>) -> El {
-    // TODO: light theme — upstream supports it, the port is dark-only for now.
-    // Forcing dark keeps the custom composer/sidebar palette coherent with the kit.
-    let win_h = cx.window_size().1;
+    let (win_w, win_h) = cx.window_size();
     let mut k = rune_theme_opencode::kit(s.dark_theme).clone();
     if s.dark_theme {
-        // Align kit tokens to exact Electron Emanuele-web04/synara dark RGBs
-        // (#111111 inner canvas, #141414 elevated card, #1d1d1d chrome/pill, #ffffff12 border).
-        k.c.bg_base = crate::theme::c("#111111");
-        k.c.layer_01 = crate::theme::c("#141414");
-        k.c.layer_02 = crate::theme::c("#1d1d1d");
-        k.c.border_base = crate::theme::c("#ffffff12");
-        k.c.text_muted = crate::theme::c("#8a8a8a");
+        // Current upstream dark tokens: #0e background, card mixed 1% toward
+        // white, 4% white borders, neutral-500 muted ink.
+        k.c.bg_base = crate::theme::c("#0e0e0e");
+        k.c.layer_01 = crate::theme::c("#0f0f0f");
+        k.c.layer_02 = crate::theme::c("#ffffff0a");
+        k.c.border_base = crate::theme::c("#ffffff0a");
+        k.c.text_muted = crate::theme::c("#7f7f7f");
         k.c.text_faint = crate::theme::c("#5e5e5e");
+    } else {
+        k.c.bg_base = crate::theme::c("#fcfcfc");
+        k.c.layer_01 = crate::theme::c("#ffffff");
+        k.c.layer_02 = crate::theme::c("#0000000a");
+        k.c.border_base = crate::theme::c("#0000000d");
+        k.c.text_muted = crate::theme::c("#686868");
+        k.c.text_faint = crate::theme::c("#8f8f8f");
     }
     let overlay = picker::picker_overlay(s, &crate::theme::of(s.dark_theme), &k);
     let slash = composer::slash_overlay(s, &crate::theme::of(s.dark_theme), &k);
@@ -9804,7 +10235,8 @@ fn view(s: &ShellState, cx: &mut Cx<ShellState>) -> El {
     let cr_more = cr_more_menu_overlay(s, &k);
     let thread_menu = thread_menu_overlay(s, &k);
     let rename = rename_overlay(s, &k);
-    return rune_kit::root(app_shell(s, &k, win_h), [overlay, slash, toasts, more, surface_menu, runtime, extras, account, tour, env, automation_dialog, automation_delete, cr_sort, cr_filter, cr_more, cr_merge, cr_detail, thread_menu, rename]);
+    let create_project = create_project_overlay(s, &k);
+    return rune_kit::root(app_shell(s, &k, win_w, win_h), [overlay, slash, toasts, more, surface_menu, runtime, extras, account, tour, env, automation_dialog, automation_delete, cr_sort, cr_filter, cr_more, cr_merge, cr_detail, thread_menu, rename, create_project]);
 }
 
 fn dock_panel(s: &ShellState, k: &Kit) -> El {
@@ -10167,7 +10599,7 @@ fn dock_terminal(output: &str, k: &Kit, s: &ShellState) -> El {
             view = view.child(
                 text(joined)
                     .font(type_::MONO_CAPTION)
-                    .color(k.c.text_base)
+                    .color(crate::theme::c("#f5f5f5"))
                     .spans(spans)
                     .key(format!("term-line-{i}")),
             );
@@ -10187,7 +10619,8 @@ fn dock_terminal(output: &str, k: &Kit, s: &ShellState) -> El {
                         .key("terminal-input")
                         .grow(1.0)
                         .label("Terminal input")
-                        .placeholder("type a command and press enter".to_string(), k.c.text_faint)
+                        .placeholder("type a command and press enter".to_string(), crate::theme::c("#8a8a8a"))
+                        .color(crate::theme::c("#f5f5f5"))
                         .on_edit(|s: &mut ShellState| &mut s.terminal_input)
                         .on_submit(|s: &mut ShellState, _tx| {
                             let cmdline = s.terminal_input.text.clone();
@@ -10413,11 +10846,7 @@ fn dock_browser(s: &ShellState, k: &Kit) -> El {
         .gap(6.0)
         .items_center()
         .border_sides([0.0, 0.0, 0.0, 1.0], k.c.border_base);
-    for (eng_id, eng_label, eng_desc) in [
-        ("obscura", "Obscura", "Headless Chrome CDP"),
-        ("ego-lite", "Ego Lite", "Visible Chrome CDP"),
-        ("webview", "WKWebView", "Native macOS WebView"),
-    ] {
+    for &(eng_id, eng_label, eng_desc) in crate::linux_desktop::browser_engine_descriptions() {
         let active = s.browser_engine == eng_id;
         let eid = eng_id.to_string();
         let active_border = if s.dark_theme { crate::theme::c("#0169cc") } else { crate::theme::c("#0169cc") };
@@ -10759,15 +11188,23 @@ fn dock_empty(kind: &str, title: &str, body: &str, k: &Kit) -> El {
         .into()
 }
 
-fn app_shell(s: &ShellState, k: &Kit, win_h: f32) -> El {
+fn app_shell(s: &ShellState, k: &Kit, win_w: f32, win_h: f32) -> El {
     let chat_surface = s.surface == "chat";
-    // upstream chrome layering (measured on the Electron reference): window
-    // chrome #1d1d1d holds the rail and the full-width tab strip; below it the
-    // sidebar is #151515 and every content surface lives inside a rounded-top
-    // card #111111 with a 1px #262626 border, flush with the window bottom.
-    let chrome = crate::theme::c(if s.dark_theme { "#1d1d1d" } else { "#f7f7f7" });
-    let card_fill = crate::theme::c(if s.dark_theme { "#111111" } else { "#ffffff" });
-    let card_border = crate::theme::c(if s.dark_theme { "#262626" } else { "#e0e0e0" });
+    let sidebar_width = if chat_surface && !s.sidebar_hidden { 256.0 } else { 0.0 };
+    let dock_width = if s.dock_panes.is_empty() {
+        0.0
+    } else if s.dock_active == "device" {
+        614.0
+    } else {
+        440.0
+    };
+    let env_width = if s.env_panel_open { 232.0 } else { 0.0 };
+    let pane_width = (win_w - 50.0 - sidebar_width - dock_width - env_width).max(0.0);
+    // Current upstream shell layering: one root background with a translucent
+    // sidebar coat and square route surfaces separated by hairline seams.
+    let chrome = crate::theme::c(if s.dark_theme { "#0e0e0e" } else { "#fcfcfc" });
+    let card_fill = crate::theme::c(if s.dark_theme { "#0e0e0e" } else { "#fcfcfc" });
+    let card_border = crate::theme::c(if s.dark_theme { "#ffffff0a" } else { "#0000000d" });
     let surface_content: El = if !chat_surface {
         match s.surface.as_str() {
             "inbox" => inbox_surface(s, &k),
@@ -10785,10 +11222,10 @@ fn app_shell(s: &ShellState, k: &Kit, win_h: f32) -> El {
         col().key("main")
             .grow(1.0)
             .min_h(0.0)
-            .child(if s.selected_thread.is_some() && !s.messages.is_empty() {
+            .child(if s.selected_thread.is_some() {
                 transcript(s, &k, win_h)
             } else {
-                hero(s, &k, win_h)
+                hero(s, &k, win_h, pane_width)
             })
                         .child(if s.status == "connected" || s.status == "sent" || s.status.is_empty() {
                             el().key("statusbar-empty").h(0.0)
@@ -10807,8 +11244,8 @@ fn app_shell(s: &ShellState, k: &Kit, win_h: f32) -> El {
                                 .child(text(s.status.clone()).font(type_::LABEL).color(crate::theme::c("#f59e0b")))
                                 .into()
                         })
-                        .child(if s.selected_thread.is_some() && !s.messages.is_empty() {
-                            composer::composer_wrap(s, &crate::theme::of(s.dark_theme))
+                        .child(if s.selected_thread.is_some() {
+                            composer::composer_wrap(s, &crate::theme::of(s.dark_theme), pane_width)
                         } else {
                             el().key("composer-in-hero").h(0.0).into()
                         })
@@ -10847,7 +11284,6 @@ fn app_shell(s: &ShellState, k: &Kit, win_h: f32) -> El {
                                         } else {
                                             card_fill
                                         })
-                                        .corners([10.0, 10.0, 0.0, 0.0])
                                         .border_sides([1.0, 1.0, 1.0, 0.0], card_border)
                                         .child(
                                             motion::chat_pane_enter(
@@ -10877,32 +11313,89 @@ fn app_shell(s: &ShellState, k: &Kit, win_h: f32) -> El {
 }
 
 
-/// macOS system appearance: `defaults read -g AppleInterfaceStyle` yields
-/// "Dark" only when dark mode is on; anything else means light.
+/// Startup appearance seed. Linux follows the same GSettings/GTK/KDE fallback
+/// chain browsers use; after startup the XDG portal watch below keeps the shell
+/// in sync when the desktop changes. macOS reads `AppleInterfaceStyle`.
 pub fn system_dark_mode() -> bool {
     // test override: SYNARA_FORCE_DARK=1/0 wins over the system appearance
     if let Ok(v) = std::env::var("SYNARA_FORCE_DARK") {
         return v != "0";
     }
-    std::process::Command::new("defaults")
+    #[cfg(target_os = "linux")]
+    if let Some(dark) = linux_desktop::read_color_scheme_fallback() {
+        return dark;
+    }
+    #[cfg(target_os = "macos")]
+    return std::process::Command::new("defaults")
         .args(["read", "-g", "AppleInterfaceStyle"])
         .output()
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().eq_ignore_ascii_case("dark"))
-        .unwrap_or(true)
+        .unwrap_or(true);
+    #[allow(unreachable_code)]
+    true
+}
+
+fn remember_portal_dark_theme(s: &mut ShellState, dark: bool) {
+    s.portal_dark_theme = Some(dark);
+    if s.theme_mode == "system" {
+        s.dark_theme = dark;
+    }
+}
+
+fn system_theme_dark(s: &ShellState) -> bool {
+    s.portal_dark_theme.unwrap_or_else(system_dark_mode)
+}
+
+fn ui_font_family() -> &'static str {
+    if cfg!(target_os = "macos") {
+        ".AppleSystemUIFont"
+    } else if cfg!(target_os = "windows") {
+        "Segoe UI, sans-serif"
+    } else {
+        "system-ui, sans-serif"
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn linux_app_icon_bytes(flavor: &str) -> &'static [u8] {
+    match flavor {
+        "beta" => include_bytes!("../../assets/app-icon-beta-linux.png").as_slice(),
+        _ => include_bytes!("../../assets/app-icon-linux.png").as_slice(),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn install_linux_desktop_identity() {
+    let flavor = desktop_identity::runtime_flavor();
+    rune::set_app_id(desktop_identity::linux_desktop_entry_name(flavor));
+    if let Err(error) = rune::set_app_icon(linux_app_icon_bytes(flavor).to_vec()) {
+        eprintln!("linux app icon unavailable: {error}");
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn watch_system_appearance(handle: rune::AppHandle<ShellState>) -> rune::DesktopSettingWatch {
+    rune::desktop_setting("org.freedesktop.appearance", "color-scheme", move |value| {
+        let Some(scheme) = value.as_i64() else { return };
+        let dark = scheme == 1;
+        handle.update(move |s, _tx| {
+            remember_portal_dark_theme(s, dark);
+        });
+    })
 }
 
 fn main() {
-    if let Some(pos) = std::env::args().position(|a| a == "--snap") {
+    if let Some(pos) = std::env::args().position(|a| a == "--snapshots") {
         let out_dir = std::env::args().nth(pos + 1).unwrap_or_else(|| "/tmp/synara-snap".to_string());
         let _ = std::fs::create_dir_all(&out_dir);
-        let save = |name: &str, s: ShellState| {
+        let save_at = |name: &str, s: ShellState, size: (f32, f32)| {
             let dark = s.dark_theme;
-            let mut rt = rune::Runtime::new(s, view, (1200.0, 800.0), rune::Env::new(dark, 2.0));
+            let mut rt = rune::Runtime::new(s, view, size, rune::Env::new(dark, 2.0));
             rt.add_font(include_bytes!("../assets/cal-sans.ttf").as_slice());
             rt.add_font(include_bytes!("../assets/Inter-Regular.ttf").as_slice());
             rt.add_font(include_bytes!("../assets/Inter-Medium.ttf").as_slice());
             rt.add_font(include_bytes!("../assets/Inter-SemiBold.ttf").as_slice());
-            rt.set_font_families(".AppleSystemUIFont", "ui-monospace");
+            rt.set_font_families(ui_font_family(), "ui-monospace");
             rt.frame(0.0);
             rt.frame(0.35);
             match rt.capture_subtree_pixels("kit-root") {
@@ -10921,6 +11414,7 @@ fn main() {
                 Err(e) => eprintln!("capture {name} failed: {e}"),
             }
         };
+        let save = |name: &str, s: ShellState| save_at(name, s, (1200.0, 800.0));
         let base = |dark: bool| {
             let mut s = ShellState::default();
             s.dark_theme = dark;
@@ -10941,18 +11435,77 @@ fn main() {
         };
         save("home-dark", base(true));
         save("home-light", base(false));
-        let mut s_thread = base(true);
-        s_thread.selected_thread = Some("t1".into());
-        s_thread.messages = vec![
-            state::MessageRow { role: "user".into(), body: "Bring the Rune shell to 1:1 parity with Electron including motion and animations.".into(), created_at: "2026-12-07T21:55:00Z".into() },
-            state::MessageRow { role: "assistant".into(), body: "Wired upstream motion tokens (`220ms ease-out`, stepped spinner, matched tab indicator, popover & dialog pops) and upgraded the composer to multiline auto-grow.".into(), created_at: "2026-12-07T21:56:00Z".into() },
-        ];
-        s_thread.working = true;
-        s_thread.model_explicit = true;
-        s_thread.model_slug = "opencode/deepseek-v4.1-flash".into();
-        s_thread.model_name = "DeepSeek V4.1 Flash".into();
-        s_thread.fast_mode = true;
-        save("thread-dark", s_thread);
+        save_at("home-wide-dark", base(true), (2560.0, 1500.0));
+        save_at("home-wide-light", base(false), (2560.0, 1500.0));
+        let mut s_typed_light = base(false);
+        s_typed_light.prompt = rune::TextEdit::new("abc typed in light mode");
+        save("composer-typed-light", s_typed_light);
+        let mut s_typed_dark = base(true);
+        s_typed_dark.prompt = rune::TextEdit::new("abc typed in dark mode");
+        save("composer-typed-dark", s_typed_dark);
+        let thread_fixture = |dark: bool| {
+            let mut s_thread = base(dark);
+            s_thread.selected_thread = Some("t1".into());
+            s_thread.messages = vec![
+                state::MessageRow {
+                    role: "user".into(),
+                    body: "Bring the Rune shell to 1:1 parity with Electron including motion and animations.".into(),
+                    created_at: "2026-12-07T21:55:00Z".into(),
+                    attachments: vec![serde_json::json!({
+                        "id": "att_v2_snapshot",
+                        "type": "image",
+                        "name": "paste-proof.png",
+                        "mimeType": "image/png"
+                    })],
+                    id: "m1".into(),
+                    turn_id: None,
+                },
+                state::MessageRow { role: "assistant".into(), body: "Wired upstream motion tokens (`220ms ease-out`, stepped spinner, matched tab indicator, popover & dialog pops) and upgraded the composer to multiline auto-grow.".into(), created_at: "2026-12-07T21:56:00Z".into(), attachments: Vec::new(), id: String::new(), turn_id: None },
+            ];
+            s_thread.working = true;
+            s_thread.attachments = vec!["/tmp/paste-proof.png".into()];
+            s_thread.model_explicit = true;
+            s_thread.model_slug = "opencode/deepseek-v4.1-flash".into();
+            s_thread.model_name = "DeepSeek V4.1 Flash".into();
+            s_thread.fast_mode = true;
+            s_thread
+        };
+        save("thread-dark", thread_fixture(true));
+        save("thread-light", thread_fixture(false));
+        for dark in [true, false] {
+            let mut s_row = base(dark);
+            s_row.selected_thread = Some("t1".into());
+            s_row.messages = vec![
+                state::MessageRow { role: "user".into(), body: "Ship the front parity pass.".into(), created_at: "2026-12-07T21:55:00Z".into(), attachments: Vec::new(), id: String::new(), turn_id: None },
+                state::MessageRow { role: "assistant".into(), body: "Done.".into(), created_at: "2026-12-07T21:56:00Z".into(), attachments: Vec::new(), id: String::new(), turn_id: None },
+            ];
+            save(if dark { "thread-row-dark" } else { "thread-row-light" }, s_row);
+
+            let mut s_narrow = base(dark);
+            s_narrow.selected_thread = Some("t1".into());
+            s_narrow.messages = vec![
+                state::MessageRow { role: "user".into(), body: "Ship the front parity pass.".into(), created_at: "2026-12-07T21:55:00Z".into(), attachments: Vec::new(), id: String::new(), turn_id: None },
+                state::MessageRow { role: "assistant".into(), body: "Done.".into(), created_at: "2026-12-07T21:56:00Z".into(), attachments: Vec::new(), id: String::new(), turn_id: None },
+            ];
+            s_narrow.dock_panes = vec!["browser".into()];
+            s_narrow.dock_active = "browser".into();
+            save(if dark { "thread-narrow-dark" } else { "thread-narrow-light" }, s_narrow);
+        }
+        let mut s_project_dark = base(true);
+        s_project_dark.create_project_open = true;
+        s_project_dark.create_project_name = rune::TextEdit::new("synara-rune");
+        s_project_dark.create_project_path = rune::TextEdit::new("/home/ubuntu/repos/synara-rune");
+        save("create-project-dark", s_project_dark);
+        let mut s_project_light = base(false);
+        s_project_light.create_project_open = true;
+        s_project_light.create_project_name = rune::TextEdit::new("synara-rune");
+        s_project_light.create_project_path = rune::TextEdit::new("/home/ubuntu/repos/synara-rune");
+        save("create-project-light", s_project_light);
+        for dark in [true, false] {
+            let mut s_error = base(dark);
+            crate::commands::push_send_failure_feedback(&mut s_error, "send failed: no project");
+            save(if dark { "send-error-dark" } else { "send-error-light" }, s_error);
+        }
         let mut s_picker = base(true);
         s_picker.picker_open = true;
         s_picker.picker_tab = "starred".into();
@@ -10973,6 +11526,14 @@ fn main() {
         s_alto.surface = "settings".into();
         s_alto.settings_section = "alto".into();
         save("settings-alto-dark", s_alto);
+        let mut s_shortcuts_dark = base(true);
+        s_shortcuts_dark.surface = "settings".into();
+        s_shortcuts_dark.settings_section = "shortcuts".into();
+        save("settings-shortcuts-dark", s_shortcuts_dark);
+        let mut s_shortcuts_light = base(false);
+        s_shortcuts_light.surface = "settings".into();
+        s_shortcuts_light.settings_section = "shortcuts".into();
+        save("settings-shortcuts-light", s_shortcuts_light);
         let mut s_design_ed = base(true);
         s_design_ed.surface = "design".into();
         s_design_ed.canvas.unlocked_local = true;
@@ -10985,8 +11546,8 @@ fn main() {
         s.surface = "chat".into();
         s.selected_thread = Some("t1".into());
         s.messages = vec![
-            state::MessageRow { role: "user".into(), body: "this is a fairly long user message that should definitely wrap inside the bubble instead of overflowing past the right edge of the window like before".into(), created_at: "2026-12-07T00:00:00Z".into() },
-            state::MessageRow { role: "assistant".into(), body: "answer text".into(), created_at: "2026-12-07T00:01:00Z".into() },
+            state::MessageRow { role: "user".into(), body: "this is a fairly long user message that should definitely wrap inside the bubble instead of overflowing past the right edge of the window like before".into(), created_at: "2026-12-07T00:00:00Z".into(), attachments: Vec::new(), id: String::new(), turn_id: None },
+            state::MessageRow { role: "assistant".into(), body: "answer text".into(), created_at: "2026-12-07T00:01:00Z".into(), attachments: Vec::new(), id: String::new(), turn_id: None },
         ];
         s.working = true;
         let mut rt = rune::Runtime::new(s, view, (1200.0, 800.0), rune::Env::new(true, 1.0));
@@ -11072,11 +11633,17 @@ fn main() {
                     role: "user".into(),
                     body: "so this will be part of the synara mcp right? so a model can understand when to activate on its own right?".into(),
                     created_at: "2026-12-08T01:40:00Z".into(),
+                    attachments: Vec::new(),
+                    id: String::new(),
+                    turn_id: None,
                 },
                 state::MessageRow {
                     role: "assistant".into(),
                     body: "The scope extension is queued on the Codex thread (it'll pick it up when the current turn finishes, so it can fold it in rather than redo work). Summary of what changed:\n\n• New requirement 8: a synara_set_thread_goal MCP tool in the agent gateway, modeled on the existing thread-scoped tools (synara_set_thread_title pattern), defaulting to the caller's own thread, with clear-via-null and the char-limit validation. Goal readability rides on the existing thread-read surface rather than a new get tool.\n• Same write path as the slash command (thread.meta.update) — one code path, no parallel logic.\n• The guardrail you and Codex both care about: the tool description explicitly forbids inferring goals — a model may only set one when the user explicitly expresses an objective (\"keep working until X\") or when a thread was created specifically to pursue one. That's lifted directly from Codex's own create_goal guardrail.\n\nSo the end state answers your question: yes, it'll be part of the Synara MCP, and a model can activate it from natural language — but \"on its own\" is bounded to recognizing an explicitly stated goal, never inventing one. If you later want fully self-directed goal setting, that's a single-sentence change to the tool description.".into(),
                     created_at: "2026-12-08T01:41:00Z".into(),
+                    attachments: Vec::new(),
+                    id: String::new(),
+                    turn_id: None,
                 },
             ];
             s.prompt = rune::TextEdit::new("/");
@@ -11124,13 +11691,13 @@ fn main() {
         // upstream fonts: the UI renders in the platform system face (SF on macOS);
         // display elements (wordmark, panel titles, empty-state titles) use Cal Sans.
         fonts: FONTS,
-        families: (".AppleSystemUIFont", "ui-monospace"),
+        families: (ui_font_family(), "ui-monospace"),
         ..AppSpec::new("Synara", (1320.0, 820.0), init_state, view)
     };
     fn app_keys(s: &mut ShellState, ev: &rune::KeyEvent, tx: &mut rune::Tx) -> bool {
-        // upstream app-level equivalents: Esc dismisses popovers/dialogs,
-        // picker Tab/⌘1-9 shortcuts, new thread, close tab, settings toggle.
         let _ = tx;
+        // upstream app-level equivalents: Esc dismisses popovers/dialogs,
+        // picker Tab/Ctrl+1-9 shortcuts, new thread, close tab, settings toggle.
         if ev.key == rune::Key::Escape {
             let mut closed = false;
             if s.picker_open { s.picker_open = false; closed = true; }
@@ -11180,10 +11747,6 @@ fn main() {
                 }
             }
         }
-        if ev.is_command('v') && s.surface == "chat" {
-            crate::commands::send(crate::commands::ShellCommand::PasteClipboardImage);
-            return false;
-        }
         if ev.is_command('n') {
             crate::commands::send(crate::commands::ShellCommand::NewThread);
             return true;
@@ -11192,6 +11755,11 @@ fn main() {
             if s.selected_thread.is_some() {
                 s.selected_thread = None;
                 s.messages.clear();
+                // Closing the chat mid-edit abandons the edit: keeping the
+                // target would dispatch the next freshly typed message as an
+                // edit-and-resend, overwriting the original prompt and reply.
+                s.edit_target = None;
+                s.edit_stashed_draft = None;
                 return true;
             }
         }
@@ -11200,25 +11768,33 @@ fn main() {
             return true;
         }
         if ev.is_command(',') {
+            #[cfg(target_os = "linux")]
+            tx.settle();
             s.surface = if s.surface == "settings" { "chat".into() } else { "settings".into() };
             return true;
         }
         false
     }
+    let window_translucent = !matches!(linux_desktop::window_translucency(), linux_desktop::WindowTranslucency::Opaque);
     let win_opts = rune::WindowOptions {
-        transparent: true,
+        transparent: window_translucent,
         ..Default::default()
     };
+    let initial_scheme = match std::env::var("SYNARA_FORCE_DARK").ok().as_deref() {
+        Some("1") => rune::ColorScheme::Dark,
+        Some("0") => rune::ColorScheme::Light,
+        _ => rune::ColorScheme::System,
+    };
+    #[cfg(target_os = "linux")]
+    install_linux_desktop_identity();
     let app = App::new(spec)
         .window_options(win_opts)
-        .color_scheme(if system_dark_mode() {
-            rune::ColorScheme::Dark
-        } else {
-            rune::ColorScheme::Light
-        })
+        .color_scheme(initial_scheme)
         .prewarm_effects(true)
         .on_key_capture(app_keys);
     let handle = app.handle();
+    #[cfg(target_os = "linux")]
+    let _appearance_watch = watch_system_appearance(handle.clone());
     let app = app.init(move || {
         if std::env::var("SYNARA_DEMO_SPLIT").as_deref() != Ok("1") {
             bridge::start(handle.clone());
@@ -11226,6 +11802,7 @@ fn main() {
         commands::start_executor(handle.clone());
         init_state()
     });
+    #[cfg(not(target_os = "linux"))]
     rune::set_app_id("dev.synara.shell");
     app.run();
 }

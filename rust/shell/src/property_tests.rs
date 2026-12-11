@@ -6,7 +6,6 @@
 
 use crate::bridge::trim_terminal_scrollback;
 use crate::composer::display_name;
-use crate::hero_scene::{bayer, blur_luma, build_hero_scene, QuietZone};
 use crate::visuals::{path_links, render_block};
 use crate::{ansi_segments, ansi_segments_cached, parse_iso, truncate_chars, MAX_TERM_COLS};
 use serde_json::json;
@@ -48,61 +47,6 @@ impl Rng {
 // ---------------------------------------------------------------------------
 // Pillar 3: Property tests for every historical bug fixed on branch Rune
 // ---------------------------------------------------------------------------
-
-/// Regression for commit 5f44a84fe (Bayer threshold normalized to 0..255).
-/// Proves periodicity mod 8, bijection onto 64 distinct thresholds, and exact
-/// mean 127.5 across every 8x8 tile.
-#[test]
-fn prop_bayer_periodicity_and_uniform_distribution() {
-    let mut seen = [false; 256];
-    let mut tile_sum: u32 = 0;
-    for r in 0..8 {
-        for c in 0..8 {
-            let v = bayer(c, r);
-            assert!(!seen[v as usize], "duplicate Bayer threshold {v} at ({c},{r})");
-            seen[v as usize] = true;
-            tile_sum += v as u32;
-        }
-    }
-    // 64 distinct values distributed uniformly across 0..=255 -> sum == 64 * 127.5 == 8160
-    assert_eq!(tile_sum, 8160);
-    let mut rng = Rng::new(0x5f44_a84f);
-    for _ in 0..1000 {
-        let c = rng.range(10_000);
-        let r = rng.range(10_000);
-        assert_eq!(bayer(c, r), bayer(c % 8, r % 8));
-    }
-}
-
-/// Regression for commit 44f8b64c0 (Gaussian blur sigma semantics).
-/// Proves: (a) constant field is an exact fixed point for all sigma >= 0,
-/// (b) sigma == 0 is exact identity, (c) output always stays in [0.0, 1.0].
-#[test]
-fn prop_blur_luma_invariants() {
-    let mut rng = Rng::new(0x44f8_b64c);
-    for _ in 0..40 {
-        let w = 1 + rng.range(24);
-        let h = 1 + rng.range(24);
-        let val = (rng.range(1001) as f32) / 1000.0;
-        let sigma = (rng.range(80) as f64) / 10.0;
-        let constant = vec![val; w * h];
-        let out = blur_luma(&constant, w, h, sigma);
-        assert_eq!(out.len(), w * h);
-        for &p in &out {
-            assert!(
-                (p - val).abs() < 1e-4,
-                "constant field drifted: {p} vs {val} (w={w}, h={h}, sigma={sigma})"
-            );
-        }
-        // Random field stays bounded in [0.0, 1.0] and sigma=0 is identity
-        let rand_img: Vec<f32> = (0..w * h).map(|_| (rng.range(1001) as f32) / 1000.0).collect();
-        assert_eq!(blur_luma(&rand_img, w, h, 0.0), rand_img);
-        let blurred = blur_luma(&rand_img, w, h, sigma);
-        for &p in &blurred {
-            assert!(p.is_finite() && (-1e-5..=1.0 + 1e-5).contains(&p));
-        }
-    }
-}
 
 /// Regression for commit 8d3e90f98 (model picker strips `provider/` prefix).
 #[test]
@@ -238,32 +182,6 @@ fn prop_ansi_segments_bounded_and_cache_coherent() {
             let line_chars: usize = line.iter().map(|(seg, _, _)| seg.chars().count()).sum();
             assert!(line_chars <= MAX_TERM_COLS + 1);
         }
-    }
-}
-
-/// Counterexample 3 (FIXED in hero_scene.rs):
-/// Previously degenerate dimensions (0, negative, NaN, Inf) caused divide-by-zero / panics.
-/// Property proof: for all dimensions & quiet zones, `build_hero_scene` returns a valid
-/// RGBA buffer of exact length `width * height * 4`, opaque alpha = 255, and is deterministic.
-#[test]
-fn prop_hero_scene_invariants() {
-    let mut rng = Rng::new(0x00c7_4614);
-    for _ in 0..20 {
-        let w = (rng.range(60) as f64) + 1.0;
-        let h = (rng.range(60) as f64) + 1.0;
-        let zones = [QuietZone {
-            left: rng.range(60) as f64,
-            top: rng.range(60) as f64,
-            right: rng.range(60) as f64,
-            bottom: rng.range(60) as f64,
-        }];
-        let s1 = build_hero_scene(w, h, (0xc7, 0x46, 0x14), &zones);
-        let s2 = build_hero_scene(w, h, (0xc7, 0x46, 0x14), &zones);
-        assert_eq!(s1.width, s2.width);
-        assert_eq!(s1.height, s2.height);
-        assert_eq!(s1.rgba, s2.rgba);
-        assert_eq!(s1.rgba.len(), s1.width as usize * s1.height as usize * 4);
-        assert!(s1.rgba.chunks_exact(4).all(|px| px[3] == 255));
     }
 }
 
@@ -700,6 +618,14 @@ fn rich_composer_mentions_browser_dock_and_provider_quota() {
     assert!(crate::commands::parse_provider_quota_tile(&serde_json::json!({})).is_none());
 
     // 4. Headless render: @ mention popover in composer & Browser dock pane
+    let project_root = std::env::temp_dir().join(format!(
+        "synara-mention-test-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&project_root);
+    std::fs::create_dir_all(&project_root).expect("mention fixture dir");
+    std::fs::write(project_root.join("Cargo.toml"), "[package]\nname = 'fixture'\n")
+        .expect("mention fixture file");
     let mut s = crate::state::ShellState::default();
     s.dark_theme = true;
     s.tour_step = -1;
@@ -707,7 +633,7 @@ fn rich_composer_mentions_browser_dock_and_provider_quota() {
     s.projects = vec![crate::state::ProjectRow {
         id: "p1".into(),
         name: "Rust-Synara".into(),
-        root: "/Users/devin/repos/Rust-Synara/rust/shell".into(),
+        root: project_root.to_string_lossy().into_owned(),
         kind: "git".into(),
     }];
     s.prompt = rune::TextEdit::new("inspect @Cargo");
@@ -720,6 +646,275 @@ fn rich_composer_mentions_browser_dock_and_provider_quota() {
     assert!(rt.presented("dock-browser").is_some());
     assert!(rt.presented("dock-browser-url-input").is_some());
     assert!(rt.presented("dock-browser-open-ext").is_some());
+    let _ = std::fs::remove_dir_all(&project_root);
+}
+
+
+
+#[test]
+fn shortcut_labels_use_ctrl_off_macos() {
+    if cfg!(target_os = "macos") {
+        assert_eq!(crate::platform_shortcut_label("⌘B", "Ctrl+B"), "⌘B");
+    } else {
+        assert_eq!(crate::platform_shortcut_label("⌘B", "Ctrl+B"), "Ctrl+B");
+        assert!(!crate::platform_shortcut_label("⌘,", "Ctrl+,").contains('⌘'));
+    }
+}
+
+#[test]
+fn system_theme_uses_last_known_portal_preference() {
+    let mut s = crate::state::ShellState::default();
+    s.theme_mode = "dark".into();
+    s.dark_theme = true;
+    crate::remember_portal_dark_theme(&mut s, false);
+    assert!(s.dark_theme, "manual Dark must override the portal value");
+
+    s.theme_mode = "system".into();
+    s.dark_theme = crate::system_theme_dark(&s);
+    assert!(!s.dark_theme, "System must reuse the cached portal preference");
+
+    crate::remember_portal_dark_theme(&mut s, true);
+    assert!(s.dark_theme, "a later portal change must apply while System is selected");
+}
+
+#[test]
+fn composer_typed_text_uses_theme_ink_in_light_mode() {
+    let mut s = crate::state::ShellState::default();
+    s.dark_theme = false;
+    s.tour_step = -1;
+    s.surface = "chat".into();
+    s.prompt = rune::TextEdit::new("abc");
+    let mut rt = rune::Runtime::new(s, crate::view, (1200.0, 800.0), rune::Env::new(false, 1.0));
+    rt.frame(0.0);
+    let pixels = rt
+        .capture_subtree_pixels("prompt")
+        .expect("composer input must render");
+    let has_dark_ink = pixels
+        .rgba()
+        .chunks_exact(4)
+        .any(|px| px[3] > 100 && px[0] < 80 && px[1] < 80 && px[2] < 80);
+    assert!(has_dark_ink, "typed composer text must use dark ink in light mode");
+}
+
+#[test]
+fn composer_image_paste_attaches_png() {
+    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = ENV_LOCK.lock().expect("env lock");
+    let home = std::env::temp_dir().join(format!(
+        "synara-paste-test-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&home);
+    std::fs::create_dir_all(&home).expect("paste fixture dir");
+    let previous_home = std::env::var_os("SYNARA_HOME");
+    std::env::set_var("SYNARA_HOME", &home);
+
+    let rgba: Vec<u8> = (0..4u8).flat_map(|i| [i * 60, 20, 200, 255]).collect();
+    let image = rune::clipboard::ClipboardImage::from_rgba(2, 2, &rgba).expect("clipboard png");
+    let board = rune::clipboard::memory();
+    board.set_content(rune::ClipboardContent::new("").with_image(image));
+
+    let mut s = crate::state::ShellState::default();
+    s.dark_theme = true;
+    s.tour_step = -1;
+    s.surface = "chat".into();
+    s.prompt.focused = true;
+    let mut rt = rune::Runtime::new(s, crate::view, (1200.0, 800.0), rune::Env::new(true, 1.0));
+    rt.use_clipboard(&board);
+    rt.frame(0.0);
+    rt.update(|_, tx| tx.request_paste());
+    rt.frame(0.0);
+
+    assert_eq!(rt.state.attachments.len(), 1, "image paste must add one attachment");
+    let pasted = home.join("paste-cache").join(&rt.state.attachments[0]);
+    assert!(pasted.is_file(), "image paste must save the PNG in the flavor paste-cache");
+    assert!(rt.state.toasts.iter().any(|toast| toast.title == "Image pasted"));
+
+    match previous_home {
+        Some(value) => std::env::set_var("SYNARA_HOME", value),
+        None => std::env::remove_var("SYNARA_HOME"),
+    }
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn thread_detail_preserves_image_only_message_attachments() {
+    let mut s = crate::state::ShellState::default();
+    s.dark_theme = true;
+    s.tour_step = -1;
+    s.surface = "chat".into();
+    s.selected_thread = Some("thread-attachments".into());
+    crate::state::apply_thread_detail(
+        &mut s,
+        &json!({
+            "thread": {
+                "id": "thread-attachments",
+                "messages": [
+                    {
+                        "role": "user",
+                        "text": "",
+                        "createdAt": "2026-12-08T00:00:00Z",
+                        "attachments": [{
+                            "id": "att_v2_image",
+                            "type": "image",
+                            "name": "paste-proof.png",
+                            "mimeType": "image/png"
+                        }]
+                    },
+                    {
+                        "role": "assistant",
+                        "text": "",
+                        "createdAt": "2026-12-08T00:01:00Z",
+                        "attachments": []
+                    }
+                ],
+                "activities": []
+            }
+        }),
+    );
+
+    assert_eq!(s.messages.len(), 1, "empty rows without attachments stay hidden");
+    assert_eq!(s.messages[0].body, "");
+    assert_eq!(
+        s.messages[0].attachments[0].get("name").and_then(|v| v.as_str()),
+        Some("paste-proof.png")
+    );
+
+    let mut rt = rune::Runtime::new(s, crate::view, (1200.0, 800.0), rune::Env::new(true, 1.0));
+    rt.frame(0.0);
+    assert!(rt.presented("msg-0-attachment-0").is_some());
+}
+
+#[test]
+fn pill_composer_presents_attachment_chips() {
+    let mut s = crate::state::ShellState::default();
+    s.dark_theme = true;
+    s.tour_step = -1;
+    s.surface = "chat".into();
+    s.selected_thread = Some("thread-with-attachment".into());
+    s.attachments = vec!["/tmp/paste-proof.png".into()];
+
+    let mut rt = rune::Runtime::new(s, crate::view, (1200.0, 800.0), rune::Env::new(true, 1.0));
+    rt.frame(0.0);
+    assert!(rt.presented("composer-attach-0").is_some());
+}
+
+#[test]
+fn selected_thread_stays_on_thread_surface_while_loading() {
+    let mut s = crate::state::ShellState::default();
+    s.dark_theme = true;
+    s.tour_step = -1;
+    s.surface = "chat".into();
+    s.selected_thread = Some("loading-thread".into());
+    s.messages.clear();
+
+    let mut rt = rune::Runtime::new(s, crate::view, (1200.0, 800.0), rune::Env::new(true, 1.0));
+    rt.frame(0.0);
+    assert!(rt.presented("transcript").is_some());
+    assert!(rt.presented("hero").is_none());
+}
+
+#[test]
+fn send_failure_feedback_creates_visible_toast() {
+    let mut s = crate::state::ShellState::default();
+    for id in 1..=3 {
+        s.toasts.push(crate::state::ToastRow {
+            id,
+            title: format!("older {id}"),
+            body: String::new(),
+            provider_actions: false,
+        });
+    }
+
+    crate::commands::push_send_failure_feedback(&mut s, "send failed: no project");
+
+    assert_eq!(s.status, "send failed: no project");
+    assert_eq!(s.toasts.len(), 4);
+    assert_eq!(s.toasts[0].title, "Message not sent");
+    assert_eq!(s.toasts[0].body, "send failed: no project");
+}
+
+#[test]
+fn deleting_selected_thread_closes_transcript_immediately() {
+    let mut s = crate::state::ShellState::default();
+    s.selected_thread = Some("thread-delete-me".into());
+    s.messages = vec![crate::state::MessageRow {
+        role: "user".into(),
+        body: "stale".into(),
+        created_at: "now".into(),
+        attachments: vec![],
+        id: String::new(),
+        turn_id: None,
+    }];
+    s.transcript_visible_limit = 500;
+
+    crate::close_deleted_thread_selection(&mut s, "thread-delete-me");
+
+    assert_eq!(s.selected_thread, None);
+    assert!(s.messages.is_empty());
+    assert_eq!(s.transcript_visible_limit, 80);
+    assert_eq!(s.status, "thread deleted");
+}
+
+#[test]
+fn create_project_paths_expand_home_prefix() {
+    if let Ok(home) = std::env::var("HOME") {
+        assert_eq!(crate::expand_home_path("~"), home);
+        assert_eq!(crate::expand_home_path("~/projects/shop"), format!("{home}/projects/shop"));
+    }
+    assert_eq!(crate::expand_home_path("/tmp/project"), "/tmp/project");
+    assert_eq!(crate::expand_home_path("~other/project"), "~other/project");
+}
+
+#[test]
+fn create_project_dialog_presents_inputs_and_actions() {
+    let mut s = crate::state::ShellState::default();
+    s.dark_theme = true;
+    s.tour_step = -1;
+    s.create_project_open = true;
+
+    let mut rt = rune::Runtime::new(s, crate::view, (1200.0, 800.0), rune::Env::new(true, 1.0));
+    rt.frame(0.0);
+    assert!(rt.presented("create-project-card").is_some());
+    assert!(rt.presented("create-project-name-input").is_some());
+    assert!(rt.presented("create-project-path-input").is_some());
+    assert!(rt.presented("create-project-browse").is_some());
+    assert!(rt.presented("create-project-submit").is_some());
+}
+
+#[test]
+fn snapshot_filters_deleted_threads_and_closes_selected_deleted_thread() {
+    let mut s = crate::state::ShellState::default();
+    s.selected_thread = Some("deleted".into());
+    s.threads = vec![crate::state::ThreadRow {
+        id: "deleted".into(),
+        title: "Deleted".into(),
+        project_id: "p1".into(),
+        preview: String::new(),
+        needs_you: false,
+        needs_reason: String::new(),
+        turn_status: "completed".into(),
+        time_display: "1m".into(),
+        provider: "claude".into(),
+        pinned: false,
+        has_worktree: false,
+        has_fork: false,
+        has_handoff: false,
+        has_pr: false,
+    }];
+    crate::state::apply_snapshot(
+        &mut s,
+        &serde_json::json!({
+            "threads": [
+                {"id": "active", "title": "Active", "deletedAt": null},
+                {"id": "deleted", "title": "Deleted", "deletedAt": "2026-12-08T00:00:00Z"}
+            ]
+        }),
+    );
+    assert_eq!(s.threads.len(), 1);
+    assert_eq!(s.threads[0].id, "active");
+    assert_eq!(s.selected_thread, None);
+    assert!(s.messages.is_empty());
 }
 
 #[test]
@@ -734,6 +929,9 @@ fn transcript_tail_window_bounds_2000_messages() {
             role: if i % 2 == 0 { "user" } else { "assistant" }.into(),
             body: format!("Message #{i}: Reviewing Rust diff.\nfn step_{i}(x: usize) -> usize {{ x + {i} }}"),
             created_at: "2026-12-08T00:00:00Z".into(),
+            attachments: Vec::new(),
+            id: String::new(),
+            turn_id: None,
         });
     }
     let mut rt = rune::Runtime::new(s, crate::view, (1200.0, 800.0), rune::Env::new(true, 1.0));
@@ -746,6 +944,7 @@ fn transcript_tail_window_bounds_2000_messages() {
 #[test]
 fn translucent_sidebar_material_and_appearance_toggle() {
     let mut s = crate::state::ShellState::default();
+    s.window_translucent = true;
     assert!(crate::translucent_sidebar_on(&s));
     s.dark_theme = true;
     s.tour_step = -1;
@@ -753,12 +952,15 @@ fn translucent_sidebar_material_and_appearance_toggle() {
     let mut rt = rune::Runtime::new(s, crate::view, (1200.0, 800.0), rune::Env::new(true, 1.0));
     rt.frame(0.0);
     assert!(rt.presented("sidebar").is_some());
+    assert!(rt.presented("hero-backdrop").is_some());
+    assert!(rt.presented("hero-center-fade").is_some());
     assert!(
         !rt.system_materials().is_empty(),
         "translucent sidebar must register SystemMaterial::Sidebar rects"
     );
 
     let mut s_set = crate::state::ShellState::default();
+    s_set.window_translucent = true;
     s_set.dark_theme = true;
     s_set.tour_step = -1;
     s_set.surface = "settings".into();
@@ -766,19 +968,160 @@ fn translucent_sidebar_material_and_appearance_toggle() {
     let mut rt_set = rune::Runtime::new(s_set, crate::view, (1200.0, 800.0), rune::Env::new(true, 1.0));
     rt_set.frame(0.0);
     assert!(rt_set.presented("at-translucent-sidebar").is_some());
+    assert!(rt_set.presented("at-ascii-background").is_some());
     assert!(!rt_set.system_materials().is_empty());
 
     let mut s_off = crate::state::ShellState::default();
     s_off.dark_theme = true;
     s_off.tour_step = -1;
     s_off.settings_toggles.insert("translucent-sidebar".into(), false);
+    s_off.settings_toggles.insert("ascii-background".into(), false);
     assert!(!crate::translucent_sidebar_on(&s_off));
     let mut rt_off = rune::Runtime::new(s_off, crate::view, (1200.0, 800.0), rune::Env::new(true, 1.0));
     rt_off.frame(0.0);
+    assert!(rt_off.presented("hero-backdrop-off").is_some());
+    assert!(rt_off.presented("hero-center-fade-off").is_some());
+    assert!(rt_off.presented("hero-backdrop").is_none());
+    assert!(rt_off.presented("hero-center-fade").is_none());
     assert!(
         rt_off.system_materials().is_empty(),
         "opaque sidebar mode must not register system materials"
     );
+}
+
+#[test]
+fn wide_home_ascii_backdrop_uses_bounded_permuted_variants() {
+    let mut s = crate::state::ShellState::default();
+    s.dark_theme = true;
+    s.tour_step = -1;
+    s.surface = "chat".into();
+    let mut rt = rune::Runtime::new(s, crate::view, (2560.0, 1500.0), rune::Env::new(true, 1.0));
+    rt.frame(0.0);
+    let first = rt.presented("hero-backdrop-tile-0-0").expect("first ASCII segment").0;
+    let right = rt.presented("hero-backdrop-tile-1-0").expect("right ASCII segment").0;
+    let below = rt.presented("hero-backdrop-tile-0-1").expect("lower ASCII segment").0;
+    for rect in [first, right, below] {
+        assert!(rect[2] <= crate::ascii_wave::ASCII_TILE_WIDTH, "segment width must never repeat inside itself: {rect:?}");
+        assert!(rect[3] <= crate::ascii_wave::ASCII_TILE_HEIGHT, "segment height must never repeat inside itself: {rect:?}");
+    }
+    assert!(right[0] > first[0], "right segment must be horizontally positioned: {first:?} {right:?}");
+    assert!(below[1] > first[1], "lower segment must be vertically positioned: {first:?} {below:?}");
+
+    let mut variants = std::collections::HashSet::new();
+    for row in 0..4 {
+        for col in 0..4 {
+            variants.insert(crate::hero_tile_variant(col, row));
+        }
+    }
+    assert_eq!(variants.len(), crate::ascii_wave::ASCII_TILE_VARIANTS, "each macroblock must use every tile once");
+    let first_block: Vec<_> = (0..4).map(|col| crate::hero_tile_variant(col, 0)).collect();
+    let second_block: Vec<_> = (0..4).map(|col| crate::hero_tile_variant(col + 4, 0)).collect();
+    assert_ne!(first_block, second_block, "adjacent macroblocks must not reuse one obvious tile order");
+
+    assert_eq!(crate::hero_tile_variant(7, 0), crate::hero_tile_variant(2, 3), "regression positions should exercise a repeated variant");
+    assert_ne!(
+        crate::hero_tile_phase(7, 0, 9),
+        crate::hero_tile_phase(2, 3, 9),
+        "a repeated variant must not repeat the exact same toroidal crop"
+    );
+    let mut phases = std::collections::HashSet::new();
+    for row in 0..9 {
+        for col in 0..9 {
+            let phase = crate::hero_tile_phase(col, row, 9);
+            assert!(phases.insert((phase.0 as i32, phase.1 as i32)), "duplicate phase at {col},{row}");
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_surface_swap_enters_without_full_surface_opacity_fade() {
+    let mut s = crate::state::ShellState::default();
+    s.dark_theme = true;
+    s.tour_step = -1;
+    s.surface = "chat".into();
+    let mut rt = rune::Runtime::new(s, crate::view, (1200.0, 800.0), rune::Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.click("rail-3");
+    let opacity = rt.elements().into_iter()
+        .find(|e| e.key.as_deref() == Some("surface-pane-tasks"))
+        .map(|e| e.opacity);
+    assert_eq!(opacity, Some(1.0), "Linux surface swaps must not start inside a full-pane opacity layer");
+    let content_opacity = rt.elements().into_iter()
+        .find(|e| e.key.as_deref() == Some("tasks"))
+        .map(|e| e.opacity);
+    assert_eq!(content_opacity, Some(1.0), "Linux surface contents must mount whole with the pane");
+}
+
+#[test]
+fn home_composer_matches_current_upstream_glass_structure() {
+    let mut s = crate::state::ShellState::default();
+    s.dark_theme = true;
+    s.tour_step = -1;
+    s.surface = "chat".into();
+    s.projects.push(crate::state::ProjectRow {
+        id: "p1".into(),
+        name: "synara".into(),
+        root: "/tmp/synara".into(),
+        kind: "project".into(),
+    });
+    let mut rt = rune::Runtime::new(s, crate::view, (1200.0, 800.0), rune::Env::new(true, 1.0));
+    rt.frame(0.0);
+
+    let tray = rt.presented("composer-projchip").expect("workspace tray").0;
+    let surface = rt.presented("composer-surface").expect("composer surface").0;
+    assert!(
+        tray[1] + tray[3] <= surface[1] + 0.5,
+        "workspace controls must float above the input, not inside it: tray={tray:?} surface={surface:?}"
+    );
+    assert!(surface[2] <= crate::composer::CHAT_COLUMN_MAX + 0.5);
+    assert!(rt.presented("composer-outer").is_none(), "current upstream has one composer surface");
+}
+
+#[test]
+fn thread_composer_collapses_to_single_row_and_expands_for_attachments() {
+    let mut s = crate::state::ShellState::default();
+    s.dark_theme = true;
+    s.tour_step = -1;
+    s.surface = "chat".into();
+    s.selected_thread = Some("t1".into());
+    let mut rt = rune::Runtime::new(s, crate::view, (1200.0, 800.0), rune::Env::new(true, 1.0));
+    rt.frame(0.0);
+    let row_surface = rt.presented("composer-surface").expect("single-row composer").0;
+    assert!(row_surface[3] <= 52.0, "empty short draft must use the compact row: {row_surface:?}");
+    assert!(rt.presented("composer-attachments").is_none());
+    assert!(rt.presented("projchip-host").is_none(), "thread composer has no landing project tray");
+
+    let mut expanded = crate::state::ShellState::default();
+    expanded.dark_theme = true;
+    expanded.tour_step = -1;
+    expanded.surface = "chat".into();
+    expanded.selected_thread = Some("t1".into());
+    expanded.attachments.push("paste-proof.png".into());
+    let mut rt = rune::Runtime::new(expanded, crate::view, (1200.0, 800.0), rune::Env::new(true, 1.0));
+    rt.frame(0.0);
+    let block_surface = rt.presented("composer-surface").expect("block composer").0;
+    assert!(block_surface[3] > row_surface[3], "attachments must expand the composer: row={row_surface:?} block={block_surface:?}");
+    assert!(rt.presented("composer-attachments").is_some());
+    let wrap = rt.presented("composer-wrap").expect("composer wrap").0;
+    assert!(wrap[1] + wrap[3] <= 800.5, "expanded composer must stay inside the window: {wrap:?}");
+    let transcript = rt.presented("transcript").expect("transcript").0;
+    assert!(transcript[3] > 120.0, "transcript must keep flexible space above the composer: {transcript:?}");
+
+    let mut narrow = crate::state::ShellState::default();
+    narrow.dark_theme = true;
+    narrow.tour_step = -1;
+    narrow.surface = "chat".into();
+    narrow.selected_thread = Some("t1".into());
+    narrow.dock_panes = vec!["browser".into()];
+    narrow.dock_active = "browser".into();
+    let mut rt = rune::Runtime::new(narrow, crate::view, (1200.0, 800.0), rune::Env::new(true, 1.0));
+    rt.frame(0.0);
+    let narrow_surface = rt.presented("composer-surface").expect("narrow composer").0;
+    assert!(rt.presented("composer-editor").is_some(), "narrow thread must use the block composer");
+    assert!(narrow_surface[3] > row_surface[3], "narrow thread must not use the cramped pill: {narrow_surface:?}");
+    let prompt = rt.presented("prompt").expect("composer prompt").0;
+    assert!(prompt[2] >= 160.0, "narrow composer must leave a usable prompt field: {prompt:?}");
 }
 
 #[test]
@@ -799,7 +1142,11 @@ fn obscura_ego_lite_plugins_and_composer_chips_render() {
     rt.frame(0.0);
     assert!(rt.presented("dock-br-eng-obscura").is_some(), "Obscura engine pill must render");
     assert!(rt.presented("dock-br-eng-ego-lite").is_some(), "Ego Lite engine pill must render");
-    assert!(rt.presented("dock-br-eng-webview").is_some(), "WKWebView engine pill must render");
+    if cfg!(target_os = "macos") {
+        assert!(rt.presented("dock-br-eng-webview").is_some(), "WKWebView engine pill must render on macOS");
+    } else {
+        assert!(rt.presented("dock-br-eng-webview").is_none(), "WKWebView engine pill must not render off macOS");
+    }
     assert!(rt.presented("projchip-host").is_some(), "This computer chip must render");
     assert!(rt.presented("projchip-branch").is_some(), "Git branch chip must render");
     assert!(rt.presented("projchip-mode").is_some(), "Worktree/Local/Temporary chip must render");

@@ -210,7 +210,11 @@ fn model_rows(s: &ShellState, t: &Synara) -> El {
         let name = crate::composer::display_name(&raw);
         let selected = s.model_slug == m.slug;
         let starred = s.starred.contains(&m.slug);
-        let hint = if idx < 10 { format!("⌘{idx}") } else { String::new() };
+        let hint = if idx < 10 {
+            if cfg!(target_os = "macos") { format!("⌘{idx}") } else { format!("Ctrl+{idx}") }
+        } else {
+            String::new()
+        };
         let show_provider_icon = s.picker_tab == "starred";
         let provider_glyph: El = if show_provider_icon {
             if let Some(icon) = crate::provider_icons::named(&m.provider) {
@@ -391,6 +395,7 @@ pub fn picker_panel(s: &ShellState, t: &Synara, k: &Kit) -> El {
                             .key("picker-search-input")
                             .label("Search models")
                             .w_full()
+                            .color(t.foreground)
                             .on_edit(|s: &mut ShellState| &mut s.picker_search)
                             .placeholder("Search models…", t.muted_foreground),
                     ),

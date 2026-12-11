@@ -52,17 +52,28 @@ pub(crate) fn adopt_or_insert_turn(
             params![thread_id, turn_id, message_id, assistant_message_id, now],
         )
         .map_err(|e| err(format!("adopt pending turn: {e}")))?;
-    if adopted != 0 {
-        return Ok(());
+    if adopted == 0 {
+        conn.execute(
+            "INSERT INTO projection_turns \
+             (thread_id, turn_id, pending_message_id, assistant_message_id, state, \
+              requested_at, started_at, checkpoint_files_json) \
+             VALUES (?1, ?2, ?3, ?4, 'running', ?5, ?5, '[]')",
+            params![thread_id, turn_id, message_id, assistant_message_id, now],
+        )
+        .map_err(|e| err(format!("insert turn: {e}")))?;
     }
-    conn.execute(
-        "INSERT INTO projection_turns \
-         (thread_id, turn_id, pending_message_id, assistant_message_id, state, \
-          requested_at, started_at, checkpoint_files_json) \
-         VALUES (?1, ?2, ?3, ?4, 'running', ?5, ?5, '[]')",
-        params![thread_id, turn_id, message_id, assistant_message_id, now],
-    )
-    .map_err(|e| err(format!("insert turn: {e}")))?;
+    // The submit-time message-start ref is captured before runner dispatch.
+    // Once the provider-owned turn id exists, alias it without snapshotting the
+    // worktree again; provider edits must never enter this baseline.
+    if let Some(cwd) = crate::orchestration_engine::resolve_thread_workspace_cwd(conn, thread_id) {
+        let _ = crate::checkpointing::copy_message_start_to_turn_start(
+            std::path::Path::new(&cwd),
+            thread_id,
+            message_id,
+            turn_id,
+        );
+    }
+    crate::orchestration_engine::mark_usage_limit_recovery_started(conn, thread_id, turn_id, message_id);
     Ok(())
 }
 
@@ -222,9 +233,10 @@ pub fn has_running_turn(thread_id: &str) -> bool {
         .unwrap_or(false)
 }
 
-/// Append one event row (actor `provider`, no command receipt) so the
-/// subscribeThread poller picks it up and clients refetch the snapshot.
-pub(crate) fn append_event(
+/// Append one event inside a caller-owned immediate transaction. Callers that
+/// project and journal in the same commit use this directly; the public wrapper
+/// below owns the transaction for ordinary single-event appends.
+pub(crate) fn append_event_in_transaction(
     conn: &Connection,
     thread_id: &str,
     event_type: &str,
@@ -258,17 +270,118 @@ pub(crate) fn append_event(
     Ok(())
 }
 
+fn sqlite_lock_contention(error: &rusqlite::Error) -> bool {
+    match error {
+        rusqlite::Error::SqliteFailure(failure, _) => matches!(
+            failure.code,
+            rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
+        ),
+        _ => false,
+    }
+}
+
+pub(crate) fn execute_batch_with_lock_retry(conn: &Connection, sql: &str) -> Result<(), rusqlite::Error> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        match conn.execute_batch(sql) {
+            Err(error) if sqlite_lock_contention(&error) && std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            result => return result,
+        }
+    }
+}
+
+pub(crate) fn append_event(
+    conn: &Connection,
+    thread_id: &str,
+    event_type: &str,
+    occurred_at: &str,
+    payload: Value,
+) -> Result<(), WsErr> {
+    // Version allocation and insertion must share one immediate write
+    // transaction. Provider writers and the live checkpoint scanner use
+    // separate SQLite connections; a read-then-insert outside that write lock
+    // can hand both writers the same stream version and lose one event to the
+    // unique stream index. SQLite can report BEGIN/COMMIT lock contention
+    // directly instead of applying busy_timeout, so retry those two narrow
+    // transaction boundaries for the same bounded window.
+    conn.execute_batch("PRAGMA busy_timeout = 5000;")
+        .map_err(|e| err(format!("configure append {event_type}: {e}")))?;
+    execute_batch_with_lock_retry(conn, "BEGIN IMMEDIATE")
+        .map_err(|e| err(format!("begin append {event_type}: {e}")))?;
+    let result = append_event_in_transaction(conn, thread_id, event_type, occurred_at, payload);
+    match result {
+        Ok(()) => match execute_batch_with_lock_retry(conn, "COMMIT") {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                // SQLite leaves the transaction open when COMMIT fails as
+                // BUSY. Without an explicit rollback, subsequent writes on
+                // this connection silently join that open transaction and are
+                // discarded when the connection closes.
+                let _ = conn.execute_batch("ROLLBACK");
+                Err(err(format!("commit append {event_type}: {error}")))
+            }
+        },
+        Err(error) => {
+            let _ = conn.execute_batch("ROLLBACK");
+            Err(error)
+        }
+    }
+}
+
 pub(crate) fn session_set_event(
     conn: &Connection,
     thread_id: &str,
     session: &Value,
 ) -> Result<(), WsErr> {
+    // Session lifecycle events are the replay source for the provider-native
+    // continuation ids. Runner code updates the projection before emitting the
+    // event, so copy the durable binding into otherwise omitted payload fields;
+    // without this a projection repair would replay a ready/interrupted event
+    // and erase the very ids needed to resume the provider conversation.
+    let mut enriched = session.clone();
+    if let Some(object) = enriched.as_object_mut() {
+        let needs_binding = object.get("providerSessionId").is_none()
+            || object.get("providerThreadId").is_none()
+            || object.get("providerInstanceId").is_none();
+        if needs_binding {
+            let binding: Option<(Option<String>, Option<String>, Option<String>)> = conn
+                .query_row(
+                    "SELECT provider_session_id, provider_thread_id, provider_instance_id \
+                     FROM projection_thread_sessions WHERE thread_id = ?1",
+                    params![thread_id],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .ok();
+            if let Some((session_id, provider_thread_id, instance_id)) = binding {
+                if object.get("providerSessionId").is_none() {
+                    object.insert(
+                        "providerSessionId".into(),
+                        session_id.map_or(Value::Null, Value::String),
+                    );
+                }
+                if object.get("providerThreadId").is_none() {
+                    object.insert(
+                        "providerThreadId".into(),
+                        provider_thread_id.map_or(Value::Null, Value::String),
+                    );
+                }
+                if object.get("providerInstanceId").is_none() {
+                    object.insert(
+                        "providerInstanceId".into(),
+                        instance_id.map_or(Value::Null, Value::String),
+                    );
+                }
+            }
+        }
+    }
     append_event(
         conn,
         thread_id,
         "thread.session-set",
         &iso_now_ms(),
-        json!({"threadId": thread_id, "session": session}),
+        json!({"threadId": thread_id, "session": enriched}),
     )
 }
 
@@ -330,17 +443,32 @@ pub(crate) fn set_turn_state(
     state: &str,
     completed: bool,
 ) -> Result<(), WsErr> {
+    set_turn_state_inner(conn, thread_id, turn_id, state, completed, true)
+}
+
+/// Terminal local rejection before the provider accepted a turn has no
+/// provider-native turn or workspace mutation to checkpoint.
+pub(crate) fn set_turn_state_without_checkpoint(
+    conn: &Connection,
+    thread_id: &str,
+    turn_id: &str,
+    state: &str,
+    completed: bool,
+) -> Result<(), WsErr> {
+    set_turn_state_inner(conn, thread_id, turn_id, state, completed, false)
+}
+
+fn set_turn_state_inner(
+    conn: &Connection,
+    thread_id: &str,
+    turn_id: &str,
+    state: &str,
+    completed: bool,
+    capture_checkpoint: bool,
+) -> Result<(), WsErr> {
     let now = iso_now_ms();
     let format_context = if completed {
-        let workspace: Option<String> = conn
-            .query_row(
-                "SELECT p.workspace_root FROM projection_projects p \
-                 JOIN projection_threads t ON t.project_id = p.project_id \
-                 WHERE t.thread_id = ?1",
-                params![thread_id],
-                |row| row.get(0),
-            )
-            .ok();
+        let workspace = crate::orchestration_engine::resolve_thread_workspace_cwd(conn, thread_id);
         let started_at: Option<String> = conn
             .query_row(
                 "SELECT started_at FROM projection_turns WHERE thread_id = ?1 AND turn_id = ?2",
@@ -375,13 +503,23 @@ pub(crate) fn set_turn_state(
     .map_err(|e| err(format!("message settle: {e}")))?;
     if let Some((root, since)) = format_context {
         crate::turn_format::spawn_after_turn(root.clone(), since);
-        // Capture the post-turn workspace checkpoint (upstream CheckpointStore
-        // capture trigger) so turn diffs and revert have a real anchor.
+        // Capture the terminal workspace checkpoint synchronously for every
+        // provider state. Upstream can wait through its workspace lease; this
+        // port has no lease yet, and queued turns must not start (and mutate
+        // the tree) before the terminal snapshot and turn count are durable.
+        if capture_checkpoint {
+            crate::checkpointing::capture_turn_checkpoint_with_status(
+                thread_id,
+                turn_id,
+                root,
+                crate::checkpointing::status_for_terminal_turn_state(state),
+            );
+        }
         if state == "completed" {
-            crate::checkpointing::spawn_capture(thread_id.to_string(), turn_id.to_string(), root);
             crate::thread_git_metadata::spawn_capture(thread_id.to_string());
             crate::hub_outputs::capture_outputs(thread_id, turn_id);
         }
+        crate::orchestration_engine::finish_usage_limit_recovery(conn, thread_id, turn_id);
     }
     Ok(())
 }
@@ -490,6 +628,17 @@ pub(crate) fn upsert_activity(
         ],
     )
     .map_err(|e| err(format!("activity projection: {e}")))?;
+    if matches!(
+        kind,
+        "approval.requested"
+            | "approval.resolved"
+            | "user-input.requested"
+            | "user-input.resolved"
+            | "provider.approval.respond.failed"
+            | "provider.user-input.respond.failed"
+    ) {
+        crate::orchestration_engine::refresh_pending_interaction_counts(conn, thread_id);
+    }
     append_event(
         conn,
         thread_id,
@@ -1632,6 +1781,7 @@ fn discover_acp_config_models_for_instance(
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
     crate::provider_env::sanitize_provider_child(&mut command);
+    crate::turn_idle_watchdog::configure_killable(&mut command);
     crate::provider_instances::apply_instance_environment_for(&mut command, provider, instance_id);
     for (key, value) in &launch.env {
         command.env(key, value);
@@ -1768,6 +1918,7 @@ fn spawn_devin_cloud_acp() -> Result<(Child, Rpc), WsErr> {
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
     crate::provider_env::sanitize_provider_child(&mut command);
+    crate::turn_idle_watchdog::configure_killable(&mut command);
     let mut child = command.spawn().map_err(|e| {
         err(format!(
             "could not launch `{}` for Devin Cloud ACP: {e}",
@@ -2065,14 +2216,13 @@ pub fn prewarm_thread(provider: &str, thread_id: &str) -> Result<bool, WsErr> {
         }
     }
     let conn = open_state_rw()?;
-    let (raw_cwd, interaction_mode, model_json): (String, String, Option<String>) = conn
+    let (interaction_mode, model_json): (String, Option<String>) = conn
         .query_row(
-            "SELECT COALESCE(NULLIF(t.working_directory, ''), NULLIF(t.worktree_path, ''), NULLIF(t.associated_worktree_path, ''), p.workspace_root, ''), \
-                    t.interaction_mode, t.model_selection_json \
-             FROM projection_threads t JOIN projection_projects p ON p.project_id=t.project_id \
+            "SELECT t.interaction_mode, t.model_selection_json \
+             FROM projection_threads t \
              WHERE t.thread_id=?1",
             params![thread_id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .map_err(|e| err(format!("acp prewarm thread lookup: {e}")))?;
     let stored_session: Option<String> = conn
@@ -2091,11 +2241,8 @@ pub fn prewarm_thread(provider: &str, thread_id: &str) -> Result<bool, WsErr> {
             |r| r.get(0),
         )
         .unwrap_or_else(|_| "full-access".to_string());
-    let cwd = if !raw_cwd.is_empty() && std::path::Path::new(&raw_cwd).is_dir() {
-        raw_cwd
-    } else {
-        std::env::var("HOME").unwrap_or_else(|_| "/".to_string())
-    };
+    let cwd = crate::orchestration_engine::resolve_thread_provider_cwd(&conn, thread_id)
+        .ok_or_else(|| err("thread has no usable provider workspace"))?;
     let model_value = model_json
         .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
         .unwrap_or(Value::Null);
@@ -2167,6 +2314,7 @@ pub fn prewarm_thread(provider: &str, thread_id: &str) -> Result<bool, WsErr> {
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
     crate::provider_env::sanitize_provider_child(&mut command);
+    crate::turn_idle_watchdog::configure_killable(&mut command);
     crate::provider_instances::apply_instance_environment_for(
         &mut command,
         provider,
@@ -2320,7 +2468,7 @@ pub fn prewarm_thread(provider: &str, thread_id: &str) -> Result<bool, WsErr> {
     })();
     match prepared {
         Ok(session_id) => {
-            if let Ok(mut parked_map) = PARKED.lock() {
+            let reparked = if let Ok(mut parked_map) = PARKED.lock() {
                 parked_map.insert(
                     thread_id.to_string(),
                     ParkedSession {
@@ -2332,6 +2480,11 @@ pub fn prewarm_thread(provider: &str, thread_id: &str) -> Result<bool, WsErr> {
                         history: Arc::new(Mutex::new(Vec::new())),
                     },
                 );
+                true
+            } else {
+                false
+            };
+            if reparked {
                 crate::parked_lru::register(thread_id, "acp");
             }
             Ok(true)
@@ -2753,6 +2906,7 @@ pub(crate) fn discover_cursor_models(cwd: &str) -> Result<Value, WsErr> {
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
     crate::provider_env::sanitize_provider_child(&mut command);
+    crate::turn_idle_watchdog::configure_killable(&mut command);
     crate::provider_instances::apply_instance_environment(&mut command, "cursor");
     for (key, value) in &launch.env {
         command.env(key, value);
@@ -2884,6 +3038,7 @@ pub(crate) fn discover_acp_commands(provider: &str, cwd: &str) -> Result<Vec<Val
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
     crate::provider_env::sanitize_provider_child(&mut command);
+    crate::turn_idle_watchdog::configure_killable(&mut command);
     crate::provider_instances::apply_instance_environment(&mut command, provider);
     for (key, value) in &launch.env {
         command.env(key, value);
@@ -3037,14 +3192,18 @@ pub fn compact_thread(thread_id: &str) -> Result<bool, WsErr> {
         )
         .map(|_| true);
     let alive = matches!(parked.child.try_wait(), Ok(None));
+    let mut reparked = false;
     if alive {
         if let Ok(mut parked_map) = PARKED.lock() {
             parked.rpc.approval_ctx = None;
             parked_map.insert(thread_id.to_string(), parked);
-            crate::parked_lru::register(thread_id, "acp");
+            reparked = true;
         }
     } else {
         drop_parked(parked);
+    }
+    if reparked {
+        crate::parked_lru::register(thread_id, "acp");
     }
     result
 }
@@ -4344,6 +4503,8 @@ fn run_turn(
     conn.execute_batch("PRAGMA busy_timeout = 5000;")
         .map_err(|e| err(e.to_string()))?;
 
+    let rollback_bootstrap_pending =
+        crate::orchestration_engine::prior_transcript_bootstrap_pending(&conn, thread_id);
     let stored_session: Option<String> = conn
         .query_row(
             "SELECT provider_thread_id FROM projection_thread_sessions WHERE thread_id = ?1",
@@ -4353,6 +4514,13 @@ fn run_turn(
         .ok()
         .flatten()
         .or_else(|| crate::provider_resume::imported_session_id(&conn, thread_id, provider));
+    // A restart-session rollback invalidated the native transcript: loading it
+    // would resurrect the reverted history, so the session must start fresh.
+    let stored_session = if rollback_bootstrap_pending {
+        None
+    } else {
+        stored_session
+    };
 
     let turn_id = uuid_v4();
     let assistant_msg_id = uuid_v4();
@@ -4379,9 +4547,10 @@ fn run_turn(
     conn.execute(
         "INSERT OR REPLACE INTO projection_thread_sessions \
          (thread_id, status, provider_name, provider_session_id, provider_thread_id, \
-          active_turn_id, last_error, updated_at, runtime_mode) \
+          active_turn_id, last_error, updated_at, runtime_mode, provider_instance_id) \
          VALUES (?1, 'running', ?5, NULL, ?2, ?3, NULL, ?4, \
-          COALESCE((SELECT runtime_mode FROM projection_thread_sessions WHERE thread_id = ?1), 'full-access'))",
+          COALESCE((SELECT runtime_mode FROM projection_thread_sessions WHERE thread_id = ?1), 'full-access'), \
+          (SELECT provider_instance_id FROM projection_thread_sessions WHERE thread_id = ?1))",
         params![thread_id, stored_session, turn_id, now, provider],
     )
     .map_err(|e| err(format!("session start: {e}")))?;
@@ -4399,17 +4568,7 @@ fn run_turn(
         }),
     )?;
 
-    let cwd = if !cwd.is_empty() && !std::path::Path::new(&cwd).is_dir() {
-        eprintln!("acp_runner: workspace missing on disk: {cwd} — falling back to home");
-        std::env::var("HOME").unwrap_or_default()
-    } else {
-        cwd.to_string()
-    };
-    let cwd = if cwd.is_empty() {
-        std::env::var("HOME").unwrap_or_else(|_| "/".to_string())
-    } else {
-        cwd
-    };
+    let cwd = cwd.to_string();
     let model_value: Value = conn
         .query_row(
             "SELECT model_selection_json FROM projection_threads WHERE thread_id = ?1",
@@ -4498,6 +4657,13 @@ fn run_turn(
         .and_then(|mut map| map.remove(thread_id))
         .and_then(|mut p| {
             let alive = matches!(p.child.try_wait(), Ok(None));
+            // A process parked before the revert still holds the reverted
+            // turns in its native session; adopting it would undo the
+            // rollback, so it is discarded exactly like a launch mismatch.
+            if alive && rollback_bootstrap_pending {
+                drop_parked(p);
+                return None;
+            }
             if alive && p.launch_key == launch_key {
                 Some(p)
             } else {
@@ -4557,6 +4723,7 @@ fn run_turn(
                 .stdout(Stdio::piped())
                 .stderr(Stdio::null());
             crate::provider_env::sanitize_provider_child(&mut command);
+    crate::turn_idle_watchdog::configure_killable(&mut command);
             crate::provider_instances::apply_instance_environment_for(
                 &mut command,
                 provider,
@@ -4570,6 +4737,7 @@ fn run_turn(
                 Ok(c) => c,
                 Err(e) => {
                     let _ = set_turn_state(&conn, thread_id, &turn_id, "error", true);
+                    crate::orchestration_engine::pause_goal_for_terminal_state(thread_id, "error");
                     let msg = format!(
                         "could not launch `{}` for {} ACP: {e}",
                         launch.binary, launch.display_name
@@ -4827,6 +4995,7 @@ fn run_turn(
                 Ok(None) => {}
                 Err(issue) => {
                     let _ = set_turn_state(&conn, thread_id, &turn_id, "error", true);
+                    crate::orchestration_engine::pause_goal_for_terminal_state(thread_id, "error");
                     let _ = set_session(&conn, thread_id, "error", Some(""), Some(&issue), None);
                     return Err(err(issue));
                 }
@@ -4904,8 +5073,36 @@ fn run_turn(
         let t_id = turn_id.clone();
         let approval_tool_calls = rpc.approval_ctx.as_ref().map(|ctx| ctx.tool_calls.clone());
         let attachments = crate::provider_attachments::message_attachments(thread_id, message_id)?;
-        let prompt_text = crate::provider_attachments::append_file_attachments_prompt_block(
+    // A session id different from the stored cursor means session/load fell
+    // back to session/new: replay the prior transcript into the fresh session.
+    let native_resume_failed =
+        stored_session.as_deref().is_some_and(|sid| sid != session_id_out);
+    let fresh_native_session = stored_session.is_none() || native_resume_failed;
+    let command_candidate = crate::transcript_bootstrap::is_native_command_candidate(text);
+    let text = if (native_resume_failed || rollback_bootstrap_pending) && !command_candidate {
+        std::borrow::Cow::Owned(crate::transcript_bootstrap::with_prior_transcript_bootstrap(
+            &conn,
+            thread_id,
+            Some(message_id),
             text,
+        ))
+    } else {
+        std::borrow::Cow::Borrowed(text)
+    };
+    // ACP agents have no portable system-instruction channel, so upstream
+    // delivers the harness policy ahead of the first prompt; command
+    // candidates stay unwrapped exactly like in the other runners.
+    let text = if fresh_native_session && !command_candidate {
+        std::borrow::Cow::Owned(format!(
+            "{}{}",
+            crate::harness_policy::first_prompt_prefix(),
+            text
+        ))
+    } else {
+        text
+    };
+        let prompt_text = crate::provider_attachments::append_file_attachments_prompt_block(
+            &text,
             &attachments,
             false,
         );
@@ -4917,6 +5114,20 @@ fn run_turn(
         if prompt_parts.is_empty() {
             return Err(err("turn requires non-empty text or attachments"));
         }
+        // Upstream turn idle watchdog (#2518): an ACP child that stays alive
+        // but goes silent never settles session/prompt, so the turn is
+        // abandoned after the configured inactivity budget. Only real
+        // progress kinds reset the clock — usage/mode/config heartbeats must
+        // not keep a hung prompt alive (upstream isAcpTurnProgressEventTag).
+        let idle_budget = crate::turn_idle_watchdog::budget_ms(provider, 600_000);
+        let watchdog = crate::turn_idle_watchdog::arm(
+            thread_id,
+            &turn_id,
+            provider,
+            idle_budget,
+            child.id(),
+        );
+        let watchdog_progress = watchdog.clone();
         let result = rpc.call_streaming(
             "session/prompt",
             json!({
@@ -4927,6 +5138,20 @@ fn run_turn(
             |v| {
                 if v.get("method").and_then(Value::as_str) != Some("session/update") {
                     return;
+                }
+                let progress_kind = v
+                    .pointer("/params/update/sessionUpdate")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                if matches!(
+                    progress_kind,
+                    "agent_message_chunk"
+                        | "agent_thought_chunk"
+                        | "tool_call"
+                        | "tool_call_update"
+                        | "plan"
+                ) {
+                    watchdog_progress.touch();
                 }
                 let mut update = v.pointer("/params/update").cloned().unwrap_or(Value::Null);
                 normalize_devin_fast_context_update(provider, &mut update);
@@ -5237,6 +5462,16 @@ fn run_turn(
             .to_string())
     })();
 
+    let rollback_replay_delivered = rollback_bootstrap_pending
+        && !crate::transcript_bootstrap::is_native_command_candidate(text);
+    if rollback_replay_delivered && matches!(&result, Ok(_)) {
+        // The replayed transcript was delivered inside the prompt, so the
+        // rollback bootstrap is complete; a failed turn — or a slash command
+        // that skipped the replay — keeps the flag so the next ordinary
+        // message still receives the retained context.
+        crate::orchestration_engine::complete_prior_transcript_bootstrap(thread_id);
+    }
+
     if let Some(ctx) = rpc.approval_ctx.as_ref() {
         finish_turn_history(ctx);
     }
@@ -5324,6 +5559,7 @@ fn run_turn(
                 None,
             );
             set_turn_state(&conn, thread_id, &turn_id, state, true)?;
+            crate::orchestration_engine::pause_goal_for_terminal_state(thread_id, state);
             set_session(&conn, thread_id, status, Some(""), None, None)?;
             session_set_event(
                 &conn,
@@ -5342,6 +5578,10 @@ fn run_turn(
             Ok(())
         }
         Err(e) => {
+            // A watchdog-tripped child dies mid-prompt; surface the upstream
+            // abandon message instead of the bare transport error.
+            let idle_trip = crate::turn_idle_watchdog::take_idle_trip(thread_id);
+            let error_detail = idle_trip.unwrap_or_else(|| e.0.clone());
             let (state, status) = if cancelled_flag {
                 ("interrupted", "interrupted")
             } else {
@@ -5357,7 +5597,8 @@ fn run_turn(
                 None,
             );
             set_turn_state(&conn, thread_id, &turn_id, state, true)?;
-            set_session(&conn, thread_id, status, Some(""), Some(&e.0), None)?;
+            crate::orchestration_engine::pause_goal_for_terminal_state(thread_id, state);
+            set_session(&conn, thread_id, status, Some(""), Some(&error_detail), None)?;
             session_set_event(
                 &conn,
                 thread_id,
@@ -5367,7 +5608,7 @@ fn run_turn(
                     "providerName": provider,
                     "activeTurnId": null,
                     "runtimeMode": turn_runtime_mode,
-                    "lastError": sanitize_session_error_detail(&e.0),
+                    "lastError": sanitize_session_error_detail(&error_detail),
                     "updatedAt": iso_now_ms(),
                 }),
             )?;
@@ -6037,6 +6278,103 @@ mod tests {
     }
 
     #[test]
+    fn interaction_activities_refresh_pending_counts() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE projection_thread_activities (
+              activity_id TEXT PRIMARY KEY,
+              thread_id TEXT,
+              turn_id TEXT,
+              tone TEXT,
+              kind TEXT,
+              summary TEXT,
+              payload_json TEXT,
+              created_at TEXT,
+              sequence INTEGER
+            );
+            CREATE TABLE projection_threads (
+              thread_id TEXT PRIMARY KEY,
+              pending_approval_count INTEGER NOT NULL DEFAULT 0,
+              pending_user_input_count INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE TABLE projection_pending_interactions (
+              interaction_kind TEXT,
+              request_id TEXT,
+              thread_id TEXT,
+              status TEXT
+            );
+            CREATE TABLE orchestration_events (
+              sequence INTEGER PRIMARY KEY AUTOINCREMENT,
+              event_id TEXT NOT NULL UNIQUE,
+              aggregate_kind TEXT NOT NULL,
+              stream_id TEXT NOT NULL,
+              stream_version INTEGER NOT NULL,
+              event_type TEXT NOT NULL,
+              occurred_at TEXT NOT NULL,
+              command_id TEXT,
+              causation_event_id TEXT,
+              correlation_id TEXT,
+              actor_kind TEXT NOT NULL,
+              payload_json TEXT NOT NULL,
+              metadata_json TEXT NOT NULL
+            );",
+        )
+        .unwrap();
+        conn.execute("INSERT INTO projection_threads VALUES ('thread', 0, 0)", [])
+            .unwrap();
+        conn.execute(
+            "INSERT INTO projection_pending_interactions VALUES ('approval', 'request', 'thread', 'pending')",
+            [],
+        )
+        .unwrap();
+
+        upsert_activity(
+            &conn,
+            "activity-request",
+            "thread",
+            "turn",
+            "warn",
+            "approval.requested",
+            "Approval requested",
+            &json!({"requestId":"request"}),
+        )
+        .unwrap();
+        let pending: i64 = conn
+            .query_row(
+                "SELECT pending_approval_count FROM projection_threads WHERE thread_id='thread'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(pending, 1);
+
+        conn.execute(
+            "DELETE FROM projection_pending_interactions WHERE thread_id='thread'",
+            [],
+        )
+        .unwrap();
+        upsert_activity(
+            &conn,
+            "activity-resolved",
+            "thread",
+            "turn",
+            "info",
+            "approval.resolved",
+            "Approval resolved",
+            &json!({"requestId":"request","decision":"accept"}),
+        )
+        .unwrap();
+        let pending: i64 = conn
+            .query_row(
+                "SELECT pending_approval_count FROM projection_threads WHERE thread_id='thread'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(pending, 0);
+    }
+
+    #[test]
     fn adopt_or_insert_turn_adopts_pending_start() {
         let conn = Connection::open_in_memory().unwrap();
         conn.execute_batch(
@@ -6100,4 +6438,72 @@ mod tests {
         assert_eq!(row.3, "2026-01-01T00:00:00.000Z");
         assert_eq!(row.4.as_deref(), Some("2026-01-01T00:00:01.000Z"));
     }
+
+    #[test]
+    fn concurrent_append_events_allocate_unique_stream_versions() {
+        let root = std::env::temp_dir().join(format!("synara-append-event-test-{}", uuid_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let db = root.join("state.sqlite");
+        {
+            let conn = Connection::open(&db).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE orchestration_events (
+                  sequence INTEGER PRIMARY KEY AUTOINCREMENT,
+                  event_id TEXT NOT NULL UNIQUE,
+                  aggregate_kind TEXT NOT NULL,
+                  stream_id TEXT NOT NULL,
+                  stream_version INTEGER NOT NULL,
+                  event_type TEXT NOT NULL,
+                  occurred_at TEXT NOT NULL,
+                  command_id TEXT,
+                  causation_event_id TEXT,
+                  correlation_id TEXT,
+                  actor_kind TEXT NOT NULL,
+                  payload_json TEXT NOT NULL,
+                  metadata_json TEXT NOT NULL
+                );
+                CREATE UNIQUE INDEX idx_orch_events_stream_version
+                  ON orchestration_events(aggregate_kind, stream_id, stream_version);",
+            )
+            .unwrap();
+        }
+
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let db = db.clone();
+            handles.push(std::thread::spawn(move || {
+                let conn = Connection::open(db).unwrap();
+                for _ in 0..5 {
+                    append_event(
+                        &conn,
+                        "thread",
+                        "thread.turn-diff-completed",
+                        "2026-01-01T00:00:00.000Z",
+                        json!({"threadId": "thread"}),
+                    )
+                    .unwrap();
+                }
+            }));
+        }
+        for handle in handles {
+            handle.join().unwrap();
+        }
+
+        let conn = Connection::open(&db).unwrap();
+        let count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM orchestration_events", [], |row| row.get(0))
+            .unwrap();
+        let distinct: i64 = conn
+            .query_row(
+                "SELECT COUNT(DISTINCT stream_version) FROM orchestration_events \
+                 WHERE aggregate_kind = 'thread' AND stream_id = 'thread'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 40);
+        assert_eq!(distinct, 40);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
 }

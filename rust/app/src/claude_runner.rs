@@ -135,6 +135,123 @@ fn edge_block_retry_delays_ms() -> Vec<u64> {
     vec![5_000, 15_000, 45_000]
 }
 
+/// Upstream CLAUDE_AUTH_REFRESH_CONTINUATION_PROMPT: Claude Code drops its
+/// API-error message from the model's history, so the conversation resumes
+/// after the last real exchange when the same CLI is re-prompted with it.
+pub(crate) const AUTH_REFRESH_CONTINUATION_PROMPT: &str =
+    "Your previous request failed because the Claude login token had expired before a response arrived. The login has been refreshed. Continue the task from where you left off.";
+
+/// Upstream isClaudeExpiredLoginError: an `authentication_failed` assistant
+/// error whose text carries the HTTP 401 status. Anything else (a direct
+/// credential failing, a 403 edge page, a rate limit) is not refreshable.
+fn is_expired_login_error(error: Option<&str>, text: &str) -> bool {
+    error == Some("authentication_failed") && text.contains("API Error: 401")
+}
+
+/// Upstream claudeLoginIsRefreshable, adapted to the Rust sanitize contract:
+/// a direct credential only reaches the child when external auth passthrough
+/// is active (otherwise sanitize strips it), and a retry against a direct
+/// credential fails the same way, so it is not worth attempting.
+fn claude_login_refreshable() -> bool {
+    let external = [
+        "ANTHROPIC_BASE_URL",
+        "CLAUDE_CODE_USE_BEDROCK",
+        "CLAUDE_CODE_USE_VERTEX",
+        "CLAUDE_CODE_USE_FOUNDRY",
+        "CLAUDE_CODE_USE_MANTLE",
+        "CLAUDE_CODE_USE_ANTHROPIC_AWS",
+    ]
+    .iter()
+    .any(|k| {
+        std::env::var(k)
+            .map(|v| {
+                let n = v.trim().to_lowercase();
+                !n.is_empty() && n != "0" && n != "false"
+            })
+            .unwrap_or(false)
+    });
+    if !external {
+        return true;
+    }
+    [
+        "ANTHROPIC_API_KEY",
+        "ANTHROPIC_AUTH_TOKEN",
+        "CLAUDE_CODE_OAUTH_TOKEN",
+    ]
+    .iter()
+    .all(|k| std::env::var(k).map(|v| v.trim().is_empty()).unwrap_or(true))
+}
+
+/// Run `claude auth status` bounded at the upstream 30s refresh timeout. The
+/// CLI validates and rotates its own stored token through its own ACL, so
+/// Synara never reads, copies, or replays any credential; Claude Code re-reads
+/// the stored token after a 401, which is what makes the in-place retry work.
+/// Shared instance environment application, matching spawn_claude: an
+/// isolated profile owns a separate credential store, so anything validating
+/// the login on the thread's behalf must target the same store.
+fn apply_claude_instance_env(command: &mut Command, instance_id: Option<&str>) {
+    let settings = crate::server_settings::current();
+    if let Some(instance) =
+        crate::provider_instances::resolve_instance(&settings, instance_id, Some("claudeAgent"))
+    {
+        for (key, value) in crate::provider_instances::instance_start_environment(&instance) {
+            command.env(key, value);
+        }
+        if !instance.is_default
+            && crate::provider_instances::instance_home_path(&instance).is_none()
+        {
+            let userdata = crate::todo::state_dir();
+            let home = crate::claude_environment::isolated_home_path(
+                &userdata,
+                Some(&instance.instance_id),
+            );
+            let _ = std::fs::create_dir_all(&home);
+            for (key, value) in crate::claude_environment::home_environment(&home) {
+                command.env(key, value);
+            }
+        }
+    }
+}
+
+fn refresh_claude_login(instance_id: Option<&str>) {
+    let binary = claude_binary();
+    let mut command = Command::new(&binary);
+    command
+        .args(["auth", "status"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    crate::provider_env::sanitize_claude_child(&mut command);
+    apply_claude_instance_env(&mut command, instance_id);
+    let Ok(mut child) = command.spawn() else {
+        return;
+    };
+    let (tx, rx) = std::sync::mpsc::channel();
+    let pid = child.id();
+    std::thread::spawn(move || {
+        let _ = child.wait();
+        let _ = tx.send(());
+    });
+    if rx
+        .recv_timeout(std::time::Duration::from_secs(30))
+        .is_err()
+    {
+        #[cfg(unix)]
+        unsafe {
+            libc::kill(pid as i32, libc::SIGKILL);
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = std::process::Command::new("taskkill")
+                .args(["/PID", &pid.to_string(), "/F", "/T"])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
+        }
+        eprintln!("claude auth refresh: auth status timed out, killed");
+    }
+}
+
 fn user_message(content: Vec<Value>) -> Value {
     json!({
         "type": "user",
@@ -791,6 +908,33 @@ fn selected_claude_effort(model_selection: &Value) -> Option<String> {
     }
 }
 
+/// Identity of everything that changes how the CLI boots: the binary, the
+/// workspace, the permission mode, the model/effort/settings triple and the
+/// provider instance (which owns the credential store and home). A parked
+/// process is adopted only when the turn recomputes the identical key.
+fn claude_launch_key(
+    cwd: &str,
+    runtime_mode: &str,
+    model: Option<&str>,
+    effort: Option<&str>,
+    settings: &Value,
+    model_selection: &Value,
+) -> String {
+    format!(
+        "{}|{}|{}|{}|{}|{}|{}",
+        claude_binary(),
+        cwd,
+        runtime_mode,
+        model.unwrap_or(""),
+        effort.unwrap_or(""),
+        settings,
+        model_selection
+            .get("instanceId")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+    )
+}
+
 fn spawn_claude(
     cwd: &str,
     runtime_mode: &str,
@@ -832,6 +976,12 @@ fn spawn_claude(
         args.push("--resume".to_string());
         args.push(sid.to_string());
     }
+    // Upstream delivers the host policy through the native system channel
+    // (`systemPrompt.append`) on every spawn, so user prompts never carry it
+    // and slash commands can never swallow it for the session lifetime.
+    args.push("--append-system-prompt".to_string());
+    args.push(crate::harness_policy::system_prompt_append());
+
     let mcp_config = json!({
         "mcpServers": {"synara": {
             "type": "http",
@@ -857,27 +1007,7 @@ fn spawn_claude(
     // per-account configuration always wins over ambient filtering. A
     // non-default instance without an explicit home is forced into its
     // isolated provider home, upstream `buildClaudeInstanceProcessEnv`.
-    let settings = crate::server_settings::current();
-    if let Some(instance) =
-        crate::provider_instances::resolve_instance(&settings, instance_id, Some("claudeAgent"))
-    {
-        for (key, value) in crate::provider_instances::instance_start_environment(&instance) {
-            command.env(key, value);
-        }
-        if !instance.is_default
-            && crate::provider_instances::instance_home_path(&instance).is_none()
-        {
-            let userdata = crate::todo::state_dir();
-            let home = crate::claude_environment::isolated_home_path(
-                &userdata,
-                Some(&instance.instance_id),
-            );
-            let _ = std::fs::create_dir_all(&home);
-            for (key, value) in crate::claude_environment::home_environment(&home) {
-                command.env(key, value);
-            }
-        }
-    }
+    apply_claude_instance_env(&mut command, instance_id);
     let mut child = command
         .spawn()
         .map_err(|e| err(format!("could not launch `claude` CLI: {e}")))?;
@@ -1086,6 +1216,88 @@ pub fn discover_catalog(cwd: &str) -> Result<Value, WsErr> {
     result
 }
 
+/// Upstream #2505 draft prewarm: the first typed character of a new-chat
+/// draft boots the Claude runtime before the thread even exists, keyed by the
+/// client-generated draft thread id. thread.create reuses that id, and the
+/// first turn adopts the warm process when its launch inputs are identical.
+pub fn prewarm_draft(
+    thread_id: &str,
+    cwd: &str,
+    runtime_mode: &str,
+    model_selection: &Value,
+) -> Result<bool, WsErr> {
+    if has_running_turn(thread_id) {
+        return Ok(false);
+    }
+    if let Ok(parked_map) = PARKED.lock() {
+        if parked_map.contains_key(thread_id) {
+            return Ok(false);
+        }
+    }
+    // A draft has no stored session by construction: the thread does not
+    // exist yet, so the spawn is always fresh.
+    let started = prewarm_with_input(thread_id, cwd, runtime_mode, model_selection, None)?;
+    if started {
+        // Upstream reaps an unused draft slot after 25s; adoption or an
+        // explicit release makes this a no-op, and the pid guard plus the
+        // thread-existence check keep it from touching anything else.
+        let pid = PARKED
+            .lock()
+            .ok()
+            .and_then(|m| m.get(thread_id).map(|p| p.child.id()));
+        let tid = thread_id.to_string();
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_secs(25));
+            release_draft_if(&tid, pid);
+        });
+    }
+    Ok(started)
+}
+
+/// Release a draft's warm process when the draft is abandoned without ever
+/// becoming a thread. A no-op when the turn already adopted it, when a turn
+/// is running, or when the thread exists by then — a consumed draft id must
+/// never kill the live thread's legitimately parked session.
+pub fn release_draft(thread_id: &str) {
+    release_draft_if(thread_id, None);
+}
+
+/// Upstream reaps the draft slot 25s after the prewarm. The child-pid guard
+/// keeps the timer from killing a different session later parked under the
+/// same thread id once the draft became a real thread.
+pub fn release_draft_if(thread_id: &str, child_id: Option<u32>) {
+    if has_running_turn(thread_id) {
+        return;
+    }
+    if let Ok(conn) = open_state_rw() {
+        let exists: bool = conn
+            .query_row(
+                "SELECT COUNT(*) FROM projection_threads WHERE thread_id=?1",
+                params![thread_id],
+                |r| r.get::<_, i64>(0),
+            )
+            .map(|n| n > 0)
+            .unwrap_or(false);
+        if exists {
+            return;
+        }
+    }
+    let parked = PARKED.lock().ok().and_then(|mut m| {
+        let matches = m
+            .get(thread_id)
+            .map(|p| child_id.is_none() || child_id == Some(p.child.id()))
+            .unwrap_or(false);
+        if matches {
+            m.remove(thread_id)
+        } else {
+            None
+        }
+    });
+    if let Some(parked) = parked {
+        drop_parked(parked);
+    }
+}
+
 /// Compact a warm Claude session with the CLI's native `/compact` command.
 /// This is intentionally limited to idle parked sessions: compaction is a
 /// session mutation, not something to multiplex with a live turn.
@@ -1120,11 +1332,15 @@ pub fn compact_thread(thread_id: &str) -> Result<bool, WsErr> {
     })();
     match result {
         Ok(value) => {
-            if let Ok(mut parked_map) = PARKED.lock() {
+            let reparked = if let Ok(mut parked_map) = PARKED.lock() {
                 parked_map.insert(thread_id.to_string(), parked);
-                crate::parked_lru::register(thread_id, "claude");
+                true
             } else {
                 drop_parked(parked);
+                false
+            };
+            if reparked {
+                crate::parked_lru::register(thread_id, "claude");
             }
             Ok(value)
         }
@@ -1147,14 +1363,13 @@ pub fn prewarm_thread(thread_id: &str) -> Result<bool, WsErr> {
         }
     }
     let conn = open_state_rw()?;
-    let (raw_cwd, runtime_mode, model_selection_json): (String, String, Option<String>) = conn
+    let (runtime_mode, model_selection_json): (String, Option<String>) = conn
         .query_row(
-            "SELECT COALESCE(NULLIF(working_directory, ''), NULLIF(worktree_path, ''), NULLIF(associated_worktree_path, ''), (SELECT workspace_root FROM projection_projects WHERE project_id=projection_threads.project_id), ''), \
-                    COALESCE((SELECT runtime_mode FROM projection_thread_sessions WHERE thread_id=?1), 'full-access'), \
+            "SELECT COALESCE((SELECT runtime_mode FROM projection_thread_sessions WHERE thread_id=?1), 'full-access'), \
                     model_selection_json \
              FROM projection_threads WHERE thread_id=?1",
             params![thread_id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .map_err(|e| err(format!("claude prewarm thread lookup: {e}")))?;
     let stored_session: Option<String> = conn
@@ -1166,33 +1381,47 @@ pub fn prewarm_thread(thread_id: &str) -> Result<bool, WsErr> {
         .ok()
         .flatten()
         .or_else(|| crate::provider_resume::imported_session_id(&conn, thread_id, "claudeAgent"));
-    let cwd = if !raw_cwd.is_empty() && std::path::Path::new(&raw_cwd).is_dir() {
-        raw_cwd
+    // Prewarming a resume of the pre-rollback transcript would resurrect
+    // reverted history; a pending rollback bootstrap forces a fresh spawn.
+    let stored_session = if crate::orchestration_engine::prior_transcript_bootstrap_pending(&conn, thread_id) {
+        None
     } else {
-        std::env::var("HOME").unwrap_or_else(|_| "/".to_string())
+        stored_session
     };
+    let cwd = crate::orchestration_engine::resolve_thread_provider_cwd(&conn, thread_id)
+        .ok_or_else(|| err("thread has no usable provider workspace"))?;
     let model_selection = model_selection_json
         .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
         .unwrap_or(Value::Null);
-    let selected_model = selected_claude_model(&model_selection);
+    prewarm_with_input(thread_id, &cwd, &runtime_mode, &model_selection, stored_session)
+}
+
+/// Shared tail of prewarm_thread/prewarm_draft: spawn the streaming-input CLI
+/// with the exact launch inputs a turn would compute, run the control
+/// initialize handshake and park the process under the thread id. A later
+/// turn adopts it through take_parked only when its launch key is identical,
+/// so a mismatched draft still starts cold, exactly like upstream.
+fn prewarm_with_input(
+    thread_id: &str,
+    cwd: &str,
+    runtime_mode: &str,
+    model_selection: &Value,
+    stored_session: Option<String>,
+) -> Result<bool, WsErr> {
+    let selected_model = selected_claude_model(model_selection);
     let selected_effort = selected_claude_effort(&model_selection);
     let selected_settings = selected_claude_settings(&model_selection);
-    let launch_key = format!(
-        "{}|{}|{}|{}|{}|{}|{}",
-        claude_binary(),
+    let launch_key = claude_launch_key(
         cwd,
         runtime_mode,
-        selected_model.as_deref().unwrap_or(""),
-        selected_effort.as_deref().unwrap_or(""),
-        selected_settings,
-        model_selection
-            .get("instanceId")
-            .and_then(Value::as_str)
-            .unwrap_or("")
+        selected_model.as_deref(),
+        selected_effort.as_deref(),
+        &selected_settings,
+        model_selection,
     );
     let (mut child, stdin_raw, stdout) = spawn_claude(
-        &cwd,
-        &runtime_mode,
+        cwd,
+        runtime_mode,
         selected_model.as_deref(),
         selected_effort.as_deref(),
         Some(&selected_settings),
@@ -1204,20 +1433,41 @@ pub fn prewarm_thread(thread_id: &str) -> Result<bool, WsErr> {
     let mut reader = BufReader::new(stdout);
     match initialize_cli(&stdin, &mut reader) {
         Ok(()) => {
+            // A prewarm can finish after the first turn already ran cold and
+            // parked its real session: the warm empty process must never
+            // replace it, or the next turn adopts a context-less CLI and the
+            // continuation history is lost. An existing live parked session
+            // always wins; a dead one is replaced as before.
+            let mut reparked = false;
             if let Ok(mut parked_map) = PARKED.lock() {
-                parked_map.insert(
-                    thread_id.to_string(),
-                    ParkedClaude {
-                        child,
-                        stdin,
-                        reader,
-                        session_id: stored_session,
-                        launch_key,
-                    },
-                );
+                let existing_alive = parked_map
+                    .get_mut(thread_id)
+                    .map(|parked| parked.child.try_wait().ok().flatten().is_none())
+                    .unwrap_or(false);
+                if existing_alive {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                } else {
+                    parked_map.insert(
+                        thread_id.to_string(),
+                        ParkedClaude {
+                            child,
+                            stdin,
+                            reader,
+                            session_id: stored_session,
+                            launch_key,
+                        },
+                    );
+                    reparked = true;
+                }
+            } else {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+            if reparked {
                 crate::parked_lru::register(thread_id, "claude");
             }
-            Ok(true)
+            Ok(reparked)
         }
         Err(e) => {
             let _ = child.kill();
@@ -1279,6 +1529,8 @@ fn run_turn(thread_id: &str, message_id: &str, text: &str, cwd: &str) -> Result<
     let conn = open_state_rw()?;
     conn.execute_batch("PRAGMA busy_timeout = 5000;")
         .map_err(|e| err(e.to_string()))?;
+    let rollback_bootstrap_pending =
+        crate::orchestration_engine::prior_transcript_bootstrap_pending(&conn, thread_id);
     let stored_session: Option<String> = conn
         .query_row(
             "SELECT provider_thread_id FROM projection_thread_sessions WHERE thread_id = ?1",
@@ -1288,6 +1540,13 @@ fn run_turn(thread_id: &str, message_id: &str, text: &str, cwd: &str) -> Result<
         .ok()
         .flatten()
         .or_else(|| crate::provider_resume::imported_session_id(&conn, thread_id, "claudeAgent"));
+    // A restart-session rollback invalidated the native transcript: resuming it
+    // would resurrect the reverted history, so the session must start fresh.
+    let stored_session = if rollback_bootstrap_pending {
+        None
+    } else {
+        stored_session
+    };
     let turn_runtime_mode: String = conn
         .query_row(
             "SELECT runtime_mode FROM projection_thread_sessions WHERE thread_id = ?1",
@@ -1308,19 +1567,14 @@ fn run_turn(thread_id: &str, message_id: &str, text: &str, cwd: &str) -> Result<
     let selected_model = selected_claude_model(&model_selection);
     let selected_effort = selected_claude_effort(&model_selection);
     let selected_settings = selected_claude_settings(&model_selection);
-    let cwd = if !cwd.is_empty() && std::path::Path::new(cwd).is_dir() {
-        cwd.to_string()
-    } else {
-        std::env::var("HOME").unwrap_or_else(|_| "/".to_string())
-    };
-    let launch_key = format!(
-        "{}|{}|{}|{}|{}|{}",
-        claude_binary(),
-        cwd,
-        turn_runtime_mode,
-        selected_model.as_deref().unwrap_or(""),
-        selected_effort.as_deref().unwrap_or(""),
-        selected_settings
+    let cwd = cwd.to_string();
+    let launch_key = claude_launch_key(
+        &cwd,
+        &turn_runtime_mode,
+        selected_model.as_deref(),
+        selected_effort.as_deref(),
+        &selected_settings,
+        &model_selection,
     );
 
     let turn_id = uuid_v4();
@@ -1335,7 +1589,7 @@ fn run_turn(thread_id: &str, message_id: &str, text: &str, cwd: &str) -> Result<
         &now,
     )?;
     conn.execute(
-        "INSERT OR REPLACE INTO projection_thread_sessions (thread_id, status, provider_name, provider_session_id, provider_thread_id, active_turn_id, last_error, updated_at, runtime_mode) VALUES (?1, 'running', 'claudeAgent', NULL, ?2, ?3, NULL, ?4, COALESCE((SELECT runtime_mode FROM projection_thread_sessions WHERE thread_id = ?1), 'full-access'))",
+        "INSERT OR REPLACE INTO projection_thread_sessions (thread_id, status, provider_name, provider_session_id, provider_thread_id, active_turn_id, last_error, updated_at, runtime_mode, provider_instance_id) VALUES (?1, 'running', 'claudeAgent', NULL, ?2, ?3, NULL, ?4, COALESCE((SELECT runtime_mode FROM projection_thread_sessions WHERE thread_id = ?1), 'full-access'), (SELECT provider_instance_id FROM projection_thread_sessions WHERE thread_id = ?1))",
         params![thread_id, stored_session, turn_id, now],
     )
     .map_err(|e| err(format!("session start: {e}")))?;
@@ -1346,6 +1600,17 @@ fn run_turn(thread_id: &str, message_id: &str, text: &str, cwd: &str) -> Result<
     )?;
 
     let parked = take_parked(thread_id, &launch_key);
+    // A process parked before the revert still holds the pre-rollback native
+    // transcript in memory; adopting it would undo the rollback, so it is
+    // discarded and a fresh session spawns instead.
+    let parked = if rollback_bootstrap_pending {
+        if let Some(stale) = parked {
+            drop_parked(stale);
+        }
+        None
+    } else {
+        parked
+    };
     let fresh = parked.is_none();
     let mut monitor_cursor = crate::claude_monitor::MonitorCursor::default();
     let turn_started_at = {
@@ -1354,6 +1619,7 @@ fn run_turn(thread_id: &str, message_id: &str, text: &str, cwd: &str) -> Result<
             .unwrap_or_default();
         crate::claude_monitor::iso_from_ms(now.as_millis() as i64)
     };
+    let mut native_resume_failed = false;
     let (mut child, stdin, mut reader, mut session_id) = if let Some(parked) = parked {
         (
             parked.child,
@@ -1362,30 +1628,67 @@ fn run_turn(thread_id: &str, message_id: &str, text: &str, cwd: &str) -> Result<
             parked.session_id.or_else(|| stored_session.clone()),
         )
     } else {
-        let (child, stdin_raw, stdout) = spawn_claude(
-            &cwd,
-            &turn_runtime_mode,
-            selected_model.as_deref(),
-            selected_effort.as_deref(),
-            Some(&selected_settings),
-            stored_session.as_deref(),
-            Some(thread_id),
-            model_selection.get("instanceId").and_then(Value::as_str),
-        )?;
-        let stdin = Arc::new(Mutex::new(stdin_raw));
-        let mut reader = BufReader::new(stdout);
-        initialize_cli(&stdin, &mut reader)?;
-        (child, stdin, reader, stored_session.clone())
+        // Upstream resume fallback: when the persisted native transcript can
+        // no longer be resumed, the session starts fresh and the prior Synara
+        // transcript replays into the first prompt instead of failing the turn.
+        let attempt = |resume: Option<&str>| -> Result<(std::process::Child, Arc<Mutex<std::process::ChildStdin>>, BufReader<std::process::ChildStdout>), WsErr> {
+            let (child, stdin_raw, stdout) = spawn_claude(
+                &cwd,
+                &turn_runtime_mode,
+                selected_model.as_deref(),
+                selected_effort.as_deref(),
+                Some(&selected_settings),
+                resume,
+                Some(thread_id),
+                model_selection.get("instanceId").and_then(Value::as_str),
+            )?;
+            let stdin = Arc::new(Mutex::new(stdin_raw));
+            let mut reader = BufReader::new(stdout);
+            initialize_cli(&stdin, &mut reader)?;
+            Ok((child, stdin, reader))
+        };
+        match attempt(stored_session.as_deref()) {
+            Ok((child, stdin, reader)) => (child, stdin, reader, stored_session.clone()),
+            Err(first_error) => {
+                if stored_session.is_none() {
+                    return Err(first_error);
+                }
+                match attempt(None) {
+                    Ok((child, stdin, reader)) => {
+                        native_resume_failed = true;
+                        (child, stdin, reader, None)
+                    }
+                    Err(_) => return Err(first_error),
+                }
+            }
+        }
     };
 
-    let prompt_text = if fresh && stored_session.is_none() {
-        format!("{}{}", crate::harness_policy::first_prompt_prefix(), text)
+    // Native slash commands must reach the CLI unwrapped even on a recovered
+    // session: bootstrap framing turns them into plain chat text. The harness
+    // policy itself rides the native system channel on every spawn instead.
+    let command_candidate = crate::transcript_bootstrap::is_native_command_candidate(text);
+    let replay_transcript = (native_resume_failed || rollback_bootstrap_pending) && !command_candidate;
+    let prompt_text = if replay_transcript {
+        crate::transcript_bootstrap::with_prior_transcript_bootstrap(
+            &conn,
+            thread_id,
+            Some(message_id),
+            text,
+        )
     } else {
         text.to_string()
     };
     let attachments = crate::provider_attachments::message_attachments(thread_id, message_id)?;
     let content = claude_content_blocks(&prompt_text, &attachments)?;
     write_line(&stdin, &user_message(content.clone()))?;
+    if rollback_bootstrap_pending && replay_transcript {
+        // The replayed transcript is now part of the provider's native state,
+        // so the rollback bootstrap is complete even if the turn later fails.
+        // A slash command skips the replay and must keep the flag pending so
+        // the next ordinary message still receives the retained context.
+        crate::orchestration_engine::complete_prior_transcript_bootstrap(thread_id);
+    }
     let cancelled = Arc::new(AtomicBool::new(false));
     let pending_steers = Arc::new(Mutex::new(std::collections::HashSet::<String>::new()));
     {
@@ -1402,6 +1705,8 @@ fn run_turn(thread_id: &str, message_id: &str, text: &str, cwd: &str) -> Result<
 
     let mut usage_windows = json!({"windows": {}});
     let mut edge_attempt = 0usize;
+    let mut expired_login_seen = false;
+    let mut auth_refresh_retried = false;
     let mut tracked_tasks: HashMap<String, crate::claude_tasks::TrackedTask> = HashMap::new();
     let mut pending_tools: HashMap<String, (String, Value)> = HashMap::new();
     let mut subagent_threads: HashMap<String, (String, String)> = HashMap::new();
@@ -1562,7 +1867,26 @@ fn run_turn(thread_id: &str, message_id: &str, text: &str, cwd: &str) -> Result<
                                 .join("")
                         })
                         .unwrap_or_default();
-                    if !text_out.is_empty() {
+                    // Upstream #2466 detection: the OAuth access token lasts a
+                    // few hours and its refresh token is single-use, so one of
+                    // several Claude processes sharing the account can lose the
+                    // refresh and send the next request with the expired token.
+                    if is_expired_login_error(
+                        v.get("error").and_then(Value::as_str),
+                        &text_out,
+                    ) {
+                        expired_login_seen = true;
+                    }
+                    // The expired-login error text is an internal transport
+                    // failure, not reply content: a recovered turn must not
+                    // keep "API Error: 401" in the transcript, and upstream
+                    // treats the message as a retry signal only.
+                    let expired_error = expired_login_seen
+                        && is_expired_login_error(
+                            v.get("error").and_then(Value::as_str),
+                            &text_out,
+                        );
+                    if !text_out.is_empty() && !expired_error {
                         if let Ok(c) = open_state_rw() {
                             let _ = append_assistant_text(
                                 &c,
@@ -1840,6 +2164,39 @@ fn run_turn(thread_id: &str, message_id: &str, text: &str, cwd: &str) -> Result<
                         .or_else(|| v.pointer("/error/message").and_then(Value::as_str))
                         .unwrap_or("claude turn error")
                         .to_string();
+                    // Expired login (#2466): refresh the stored token through
+                    // the official CLI and re-prompt the same process once in
+                    // place. Claude Code re-reads the stored credential after a
+                    // 401, so the turn continues instead of failing with
+                    // "Claude is not authenticated" while the account is still
+                    // logged in. A second 401 falls through and fails the turn.
+                    if expired_login_seen
+                        && !auth_refresh_retried
+                        && !cancelled.load(Ordering::SeqCst)
+                        && claude_login_refreshable()
+                    {
+                        auth_refresh_retried = true;
+                        refresh_claude_login(
+                            model_selection.get("instanceId").and_then(Value::as_str),
+                        );
+                        // The stop may have landed while the bounded refresh
+                        // blocked this thread; the interrupt already tore the
+                        // CLI down, so a late prompt must not resurrect it.
+                        if cancelled.load(Ordering::SeqCst) {
+                            continue;
+                        }
+                        if write_line(
+                            &stdin,
+                            &user_message(vec![json!({
+                                "type": "text",
+                                "text": AUTH_REFRESH_CONTINUATION_PROMPT,
+                            })]),
+                        )
+                        .is_ok()
+                        {
+                            continue;
+                        }
+                    }
                     // Edge block: keep the turn open and re-prompt the same
                     // live CLI after a backoff, mirroring upstream
                     // retryEdgeBlockedTurn. Interrupts and cancel stop it.
@@ -1881,6 +2238,7 @@ fn run_turn(thread_id: &str, message_id: &str, text: &str, cwd: &str) -> Result<
 
     let cancelled_flag = cancelled.load(Ordering::SeqCst);
     let clean = matches!(result, Ok(ref reason) if reason == "completed") && !cancelled_flag;
+    let mut reparked = false;
     if clean {
         if child.try_wait().ok().flatten().is_none() {
             if let Ok(mut parked_map) = PARKED.lock() {
@@ -1894,7 +2252,7 @@ fn run_turn(thread_id: &str, message_id: &str, text: &str, cwd: &str) -> Result<
                         launch_key,
                     },
                 );
-                crate::parked_lru::register(thread_id, "claude");
+                reparked = true;
             }
         } else {
             let _ = child.kill();
@@ -1903,6 +2261,9 @@ fn run_turn(thread_id: &str, message_id: &str, text: &str, cwd: &str) -> Result<
     } else {
         let _ = child.kill();
         let _ = child.wait();
+    }
+    if reparked {
+        crate::parked_lru::register(thread_id, "claude");
     }
 
     let conn = open_state_rw()?;
@@ -1927,13 +2288,7 @@ fn run_turn(thread_id: &str, message_id: &str, text: &str, cwd: &str) -> Result<
                 None,
             );
             set_turn_state(&conn, thread_id, &turn_id, state, true)?;
-            if state == "completed" {
-                crate::checkpointing::capture_turn_checkpoint(
-                    thread_id,
-                    &turn_id,
-                    std::path::PathBuf::from(&cwd),
-                );
-            }
+            crate::orchestration_engine::pause_goal_for_terminal_state(thread_id, state);
             set_session(
                 &conn,
                 thread_id,
@@ -1976,9 +2331,22 @@ fn run_turn(thread_id: &str, message_id: &str, text: &str, cwd: &str) -> Result<
                 if let Some(reset_at) =
                     crate::usage_limit::usage_limit_reset_at(&usage_windows, now_ms)
                 {
-                    let epoch = format!("claude-{turn_id}");
+                    let recovery_settings = crate::server_settings::current();
+                    let recovery_enabled = recovery_settings
+                        .get("autoResumeAfterUsageLimits")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    let epoch = if recovery_enabled {
+                        recovery_settings
+                            .get("usageLimitRecoveryEpoch")
+                            .cloned()
+                            .unwrap_or(Value::Null)
+                    } else {
+                        Value::Null
+                    };
                     let binding = json!({
                         "turnId": turn_id,
+                        "autoResume": true,
                         "bindingKey": "detection",
                         "policyEpoch": epoch,
                     });
@@ -2014,16 +2382,19 @@ fn run_turn(thread_id: &str, message_id: &str, text: &str, cwd: &str) -> Result<
                         "providerInstanceId": model_sel.get("instanceId").or_else(|| model_sel.get("provider")).cloned().unwrap_or(json!("claudeAgent")),
                         "model": model_sel.get("model").cloned().unwrap_or(Value::Null),
                     }));
-                    let _ = crate::orchestration_engine::handle(
-                        "orchestration.dispatchCommand",
-                        &Value::Object(src),
-                    );
-                    let _ = crate::orchestration_engine::handle(
-                        "orchestration.dispatchCommand",
-                        &Value::Object(sched),
-                    );
+                    if recovery_enabled {
+                        let _ = crate::orchestration_engine::handle(
+                            "orchestration.dispatchCommand",
+                            &Value::Object(src),
+                        );
+                        let _ = crate::orchestration_engine::handle(
+                            "orchestration.dispatchCommand",
+                            &Value::Object(sched),
+                        );
+                    }
                 }
             }
+            crate::orchestration_engine::pause_goal_for_terminal_state(thread_id, state);
             set_session(
                 &conn,
                 thread_id,
@@ -2037,9 +2408,7 @@ fn run_turn(thread_id: &str, message_id: &str, text: &str, cwd: &str) -> Result<
                 thread_id,
                 &json!({"threadId": thread_id, "status": status, "providerName": "claudeAgent", "activeTurnId": null, "runtimeMode": turn_runtime_mode, "lastError": e.0, "updatedAt": iso_now_ms()}),
             )?;
-            if cancelled_flag {
-                crate::orchestration_engine::continue_queued_turn(thread_id);
-            }
+            crate::orchestration_engine::continue_queued_turn(thread_id);
             Err(e)
         }
     }
@@ -2229,6 +2598,723 @@ for line in sys.stdin:
         assert!(
             child_text.contains("Checking token storage"),
             "missing second progress: {child_text:?}"
+        );
+        unsafe {
+            std::env::remove_var("SYNARA_CLAUDE_CLI");
+        }
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// Upstream resume fallback end to end: the fake CLI refuses `--resume`
+    /// (native transcript gone); the runner must retry fresh, replay the
+    /// prior transcript as `<thread_context>` and still complete the turn.
+    #[test]
+    fn failed_native_resume_restarts_fresh_with_transcript_bootstrap() {
+        if std::process::Command::new("python3")
+            .arg("--version")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_err()
+        {
+            eprintln!("skipping: python3 unavailable");
+            return;
+        }
+        let _env_guard = crate::subagent_threads::INTEGRATION_ENV_LOCK
+            .lock()
+            .unwrap();
+        let unique = format!(
+            "synara-claude-resume-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_millis()
+        );
+        let home = std::env::temp_dir().join(&unique);
+        std::fs::create_dir_all(home.join("userdata")).unwrap();
+        let log_path = home.join("claude-log.txt");
+        let fake = home.join("fake-claude.py");
+        std::fs::write(
+            &fake,
+            format!(
+                r#"#!/usr/bin/env python3
+import json, sys
+
+with open({log:?}, "a") as log:
+    log.write("argv=" + json.dumps(sys.argv[1:]) + "\n")
+
+if "--resume" in sys.argv:
+    sys.stderr.write("Error: No conversation found with session ID\n")
+    sys.exit(1)
+
+def emit(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    try:
+        msg = json.loads(line)
+    except json.JSONDecodeError:
+        continue
+    if msg.get("type") == "control_request":
+        emit({{"type": "control_response", "response": {{
+            "request_id": msg.get("request_id"), "subtype": "success",
+            "response": {{"commands": [], "models": []}}}}}})
+        continue
+    if msg.get("type") == "user":
+        text = json.dumps(msg)
+        with open({log:?}, "a") as log:
+            log.write("user=" + text + "\n")
+        emit({{"type": "system", "subtype": "init", "session_id": "claude-fresh-1"}})
+        emit({{"type": "assistant", "message": {{"content": [
+            {{"type": "text", "text": "done"}}]}}}})
+        emit({{"type": "result", "subtype": "success", "session_id": "claude-fresh-1"}})
+"#,
+                log = log_path.display().to_string()
+            ),
+        )
+        .unwrap();
+        let wrapper = home.join("claude");
+        std::fs::write(
+            &wrapper,
+            format!("#!/bin/sh\nexec python3 '{}' \"$@\"\n", fake.display()),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        unsafe {
+            std::env::set_var("SYNARA_HOME", &home);
+            std::env::set_var("SYNARA_CLAUDE_CLI", &wrapper);
+        }
+
+        let conn = crate::orchestration_engine::open_state_rw().unwrap();
+        crate::migrations::run_pending(&conn).unwrap();
+        conn.execute(
+            "INSERT INTO projection_projects              (project_id, kind, title, workspace_root, scripts_json, created_at, updated_at)              VALUES ('proj-r', 'project', 'Resume Project', '/tmp', '[]', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+
+        let mut cmd = serde_json::Map::new();
+        cmd.insert("type".into(), serde_json::json!("thread.create"));
+        cmd.insert(
+            "commandId".into(),
+            serde_json::json!(crate::orchestration_engine::uuid_v4()),
+        );
+        cmd.insert("threadId".into(), serde_json::json!("claude-resume-t"));
+        cmd.insert("projectId".into(), serde_json::json!("proj-r"));
+        cmd.insert("title".into(), serde_json::json!("Claude resume"));
+        cmd.insert(
+            "createdAt".into(),
+            serde_json::json!("2026-01-01T00:00:01.000Z"),
+        );
+        crate::orchestration_engine::thread_create(&cmd).unwrap();
+
+        let conn = crate::orchestration_engine::open_state_rw().unwrap();
+        conn.execute(
+            "INSERT INTO projection_thread_sessions              (thread_id, status, provider_name, provider_session_id, provider_thread_id, updated_at)              VALUES ('claude-resume-t', 'ready', 'claudeAgent', NULL, 'claude-dead-session', '2026-01-01T00:00:02.000Z')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO projection_thread_messages              (message_id, thread_id, role, text, created_at, updated_at, is_streaming, source)              VALUES ('prior-u', 'claude-resume-t', 'user', 'earlier investigation',                      '2026-01-01T00:00:03.000Z', '2026-01-01T00:00:03.000Z', 0, 'native')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO projection_thread_messages              (message_id, thread_id, role, text, created_at, updated_at, is_streaming, source)              VALUES ('prior-a', 'claude-resume-t', 'assistant', 'earlier findings',                      '2026-01-01T00:00:04.000Z', '2026-01-01T00:00:04.000Z', 0, 'native')",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+
+        super::start_turn(
+            "claude-resume-t".to_string(),
+            crate::orchestration_engine::uuid_v4(),
+            "continue the work".to_string(),
+            "/tmp".to_string(),
+        );
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        let mut log = String::new();
+        while std::time::Instant::now() < deadline {
+            if let Ok(contents) = std::fs::read_to_string(&log_path) {
+                if contents.contains("user=") {
+                    log = contents;
+                    break;
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        }
+        let user_line = log
+            .split("user=")
+            .nth(1)
+            .unwrap_or_else(|| panic!("fake claude never got a user message: {log:?}"));
+        assert!(
+            user_line.contains("<thread_context>"),
+            "missing transcript bootstrap: {}",
+            &user_line[..user_line.len().min(400)]
+        );
+        assert!(user_line.contains("earlier investigation"));
+        assert!(user_line.contains("<latest_user_message>"));
+        assert!(user_line.contains("continue the work"));
+        let spawns: Vec<&str> = log.lines().filter(|l| l.starts_with("argv=")).collect();
+        assert!(
+            spawns.len() >= 2,
+            "expected a failed resume spawn plus a fresh retry: {spawns:?}"
+        );
+        assert!(spawns[0].contains("--resume"), "first spawn must attempt resume");
+        assert!(
+            !spawns.last().unwrap().contains("--resume"),
+            "final spawn must be fresh: {spawns:?}"
+        );
+        unsafe {
+            std::env::remove_var("SYNARA_CLAUDE_CLI");
+        }
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn restart_session_rollback_starts_fresh_with_transcript_bootstrap() {
+        if std::process::Command::new("python3")
+            .arg("--version")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_err()
+        {
+            eprintln!("skipping: python3 unavailable");
+            return;
+        }
+        let _env_guard = crate::subagent_threads::INTEGRATION_ENV_LOCK
+            .lock()
+            .unwrap();
+        let unique = format!(
+            "synara-claude-rollback-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_millis()
+        );
+        let home = std::env::temp_dir().join(&unique);
+        std::fs::create_dir_all(home.join("userdata")).unwrap();
+        let log_path = home.join("claude-log.txt");
+        let fake = home.join("fake-claude.py");
+        std::fs::write(
+            &fake,
+            format!(
+                r#"#!/usr/bin/env python3
+import json, sys
+
+with open({log:?}, "a") as log:
+    log.write("argv=" + json.dumps(sys.argv[1:]) + "\n")
+
+def emit(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    try:
+        msg = json.loads(line)
+    except json.JSONDecodeError:
+        continue
+    if msg.get("type") == "control_request":
+        emit({{"type": "control_response", "response": {{
+            "request_id": msg.get("request_id"), "subtype": "success",
+            "response": {{"commands": [], "models": []}}}}}})
+        continue
+    if msg.get("type") == "user":
+        text = json.dumps(msg)
+        with open({log:?}, "a") as log:
+            log.write("user=" + text + "\n")
+        emit({{"type": "system", "subtype": "init", "session_id": "claude-fresh-rb"}})
+        emit({{"type": "assistant", "message": {{"content": [
+            {{"type": "text", "text": "done"}}]}}}})
+        emit({{"type": "result", "subtype": "success", "session_id": "claude-fresh-rb"}})
+"#,
+                log = log_path.display().to_string()
+            ),
+        )
+        .unwrap();
+        let wrapper = home.join("claude");
+        std::fs::write(
+            &wrapper,
+            format!("#!/bin/sh\nexec python3 '{}' \"$@\"\n", fake.display()),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        unsafe {
+            std::env::set_var("SYNARA_HOME", &home);
+            std::env::set_var("SYNARA_CLAUDE_CLI", &wrapper);
+        }
+
+        let conn = crate::orchestration_engine::open_state_rw().unwrap();
+        crate::migrations::run_pending(&conn).unwrap();
+        conn.execute(
+            "INSERT INTO projection_projects              (project_id, kind, title, workspace_root, scripts_json, created_at, updated_at)              VALUES ('proj-rb', 'project', 'Rollback Project', '/tmp', '[]', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+
+        let mut cmd = serde_json::Map::new();
+        cmd.insert("type".into(), serde_json::json!("thread.create"));
+        cmd.insert(
+            "commandId".into(),
+            serde_json::json!(crate::orchestration_engine::uuid_v4()),
+        );
+        cmd.insert("threadId".into(), serde_json::json!("claude-rollback-t"));
+        cmd.insert("projectId".into(), serde_json::json!("proj-rb"));
+        cmd.insert("title".into(), serde_json::json!("Claude rollback"));
+        cmd.insert(
+            "createdAt".into(),
+            serde_json::json!("2026-01-01T00:00:01.000Z"),
+        );
+        crate::orchestration_engine::thread_create(&cmd).unwrap();
+
+        let conn = crate::orchestration_engine::open_state_rw().unwrap();
+        // Post-revert state: a live-looking binding whose native transcript is
+        // stale, plus the pending bootstrap flag the revert marked.
+        conn.execute(
+            "INSERT INTO projection_thread_sessions              (thread_id, status, provider_name, provider_session_id, provider_thread_id, updated_at)              VALUES ('claude-rollback-t', 'stopped', 'claudeAgent', NULL, 'claude-stale-session', '2026-01-01T00:00:02.000Z')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO provider_session_runtime              (thread_id, provider_name, adapter_key, status, last_seen_at, resume_cursor_json, provider_instance_id, runtime_payload_json)              VALUES ('claude-rollback-t', 'claudeAgent', 'claudeAgent', 'stopped', '2026-01-01T00:00:02.000Z', NULL, NULL, '{\"priorTranscriptBootstrapPending\":true}')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO projection_thread_messages              (message_id, thread_id, role, text, created_at, updated_at, is_streaming, source)              VALUES ('rb-prior-u', 'claude-rollback-t', 'user', 'retained pre-revert investigation',                      '2026-01-01T00:00:03.000Z', '2026-01-01T00:00:03.000Z', 0, 'native')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO projection_thread_messages              (message_id, thread_id, role, text, created_at, updated_at, is_streaming, source)              VALUES ('rb-prior-a', 'claude-rollback-t', 'assistant', 'retained findings',                      '2026-01-01T00:00:04.000Z', '2026-01-01T00:00:04.000Z', 0, 'native')",
+            [],
+        )
+        .unwrap();
+        assert!(crate::orchestration_engine::prior_transcript_bootstrap_pending(
+            &conn,
+            "claude-rollback-t"
+        ));
+        drop(conn);
+
+        super::start_turn(
+            "claude-rollback-t".to_string(),
+            crate::orchestration_engine::uuid_v4(),
+            "continue after the revert".to_string(),
+            "/tmp".to_string(),
+        );
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        let mut log = String::new();
+        while std::time::Instant::now() < deadline {
+            if let Ok(contents) = std::fs::read_to_string(&log_path) {
+                if contents.contains("user=") {
+                    log = contents;
+                    break;
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        }
+        let user_line = log
+            .split("user=")
+            .nth(1)
+            .unwrap_or_else(|| panic!("fake claude never got a user message: {log:?}"));
+        assert!(
+            user_line.contains("<thread_context>"),
+            "missing transcript bootstrap: {}",
+            &user_line[..user_line.len().min(400)]
+        );
+        assert!(user_line.contains("retained pre-revert investigation"));
+        assert!(user_line.contains("continue after the revert"));
+        let spawns: Vec<&str> = log.lines().filter(|l| l.starts_with("argv=")).collect();
+        assert_eq!(
+            spawns.len(),
+            1,
+            "rollback must spawn exactly one fresh session, never a resume attempt: {spawns:?}"
+        );
+        assert!(
+            !spawns[0].contains("--resume"),
+            "stale native session must not be resumed: {spawns:?}"
+        );
+
+        // The bootstrap completed once the replayed transcript was delivered.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let conn = crate::orchestration_engine::open_state_rw().unwrap();
+            let pending =
+                crate::orchestration_engine::prior_transcript_bootstrap_pending(&conn, "claude-rollback-t");
+            drop(conn);
+            if !pending {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "bootstrap pending flag was never completed"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        }
+        unsafe {
+            std::env::remove_var("SYNARA_CLAUDE_CLI");
+        }
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// Upstream #2466 end to end: the first prompt dies with an
+    /// authentication_failed assistant error carrying "API Error: 401"; the
+    /// runner must refresh the login through `claude auth status` and
+    /// re-prompt the same process with the continuation prompt instead of
+    /// failing the turn, and the retry completes the turn successfully.
+    #[test]
+    fn expired_login_refreshes_and_continues_turn_in_place() {
+        if std::process::Command::new("python3")
+            .arg("--version")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_err()
+        {
+            eprintln!("skipping: python3 unavailable");
+            return;
+        }
+        let _env_guard = crate::subagent_threads::INTEGRATION_ENV_LOCK
+            .lock()
+            .unwrap();
+        let unique = format!(
+            "synara-claude-authrefresh-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_millis()
+        );
+        let home = std::env::temp_dir().join(&unique);
+        std::fs::create_dir_all(home.join("userdata")).unwrap();
+        let log_path = home.join("claude-log.txt");
+        let marker = home.join("auth-status-ran");
+        let fake = home.join("fake-claude.py");
+        std::fs::write(
+            &fake,
+            format!(
+                r#"#!/usr/bin/env python3
+import json, sys, os
+
+if sys.argv[1:] == ["auth", "status"]:
+    open(r"{marker}", "w").write("ran")
+    sys.exit(0)
+
+def emit(obj):
+    sys.stdout.write(json.dumps(obj) + chr(10))
+    sys.stdout.flush()
+
+count = 0
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    try:
+        msg = json.loads(line)
+    except json.JSONDecodeError:
+        continue
+    if msg.get("type") == "control_request":
+        emit({{"type": "control_response", "response": {{
+            "request_id": msg.get("request_id"),
+            "subtype": "success",
+            "response": {{"commands": [], "models": []}},
+        }}}})
+        continue
+    if msg.get("type") == "user":
+        count += 1
+        parts = msg.get("message", {{}}).get("content", [])
+        text = " ".join(
+            p.get("text", "") for p in parts if isinstance(p, dict) and p.get("type") == "text"
+        )
+        with open(r"{log}", "a") as f:
+            f.write("user=" + text + chr(10))
+        if count == 1:
+            emit({{"type": "system", "subtype": "init", "session_id": "claude-auth-1"}})
+            emit({{"type": "assistant", "error": "authentication_failed", "message": {{"content": [
+                {{"type": "text", "text": "API Error: 401 Unauthorized"}}]}}}})
+            emit({{"type": "result", "subtype": "error", "error": "API Error: 401", "session_id": "claude-auth-1"}})
+        else:
+            emit({{"type": "assistant", "message": {{"content": [
+                {{"type": "text", "text": "continued fine"}}]}}}})
+            emit({{"type": "result", "subtype": "success", "session_id": "claude-auth-1"}})
+"#,
+                marker = marker.display().to_string(),
+                log = log_path.display().to_string()
+            ),
+        )
+        .unwrap();
+        let wrapper = home.join("claude");
+        std::fs::write(
+            &wrapper,
+            format!("#!/bin/sh\nexec python3 '{}' \"$@\"\n", fake.display()),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        unsafe {
+            std::env::set_var("SYNARA_HOME", &home);
+            std::env::set_var("SYNARA_CLAUDE_CLI", &wrapper);
+        }
+
+        let conn = crate::orchestration_engine::open_state_rw().unwrap();
+        crate::migrations::run_pending(&conn).unwrap();
+        conn.execute(
+            "INSERT INTO projection_projects              (project_id, kind, title, workspace_root, scripts_json, created_at, updated_at)              VALUES ('proj-a', 'project', 'Auth Project', '/tmp', '[]', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+
+        let mut cmd = serde_json::Map::new();
+        cmd.insert("type".into(), serde_json::json!("thread.create"));
+        cmd.insert(
+            "commandId".into(),
+            serde_json::json!(crate::orchestration_engine::uuid_v4()),
+        );
+        cmd.insert("threadId".into(), serde_json::json!("claude-auth-t"));
+        cmd.insert("projectId".into(), serde_json::json!("proj-a"));
+        cmd.insert("title".into(), serde_json::json!("Claude auth"));
+        cmd.insert(
+            "createdAt".into(),
+            serde_json::json!("2026-01-01T00:00:01.000Z"),
+        );
+        crate::orchestration_engine::thread_create(&cmd).unwrap();
+
+        super::start_turn(
+            "claude-auth-t".to_string(),
+            crate::orchestration_engine::uuid_v4(),
+            "do the work".to_string(),
+            "/tmp".to_string(),
+        );
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        let mut log = String::new();
+        while std::time::Instant::now() < deadline {
+            if let Ok(contents) = std::fs::read_to_string(&log_path) {
+                if contents.lines().count() >= 2 {
+                    log = contents;
+                    break;
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        }
+        let lines: Vec<&str> = log.lines().collect();
+        assert_eq!(lines.len(), 2, "expected exactly two prompts: {log:?}");
+        assert_eq!(lines[0], "user=do the work");
+        assert!(
+            lines[1].contains("login has been refreshed"),
+            "second prompt must be the continuation prompt: {log:?}"
+        );
+        assert!(
+            marker.exists(),
+            "claude auth status never ran during the refresh"
+        );
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let mut status = String::new();
+        while std::time::Instant::now() < deadline {
+            if let Ok(conn) = crate::orchestration_engine::open_state_rw() {
+                let row: Option<String> = conn
+                    .query_row(
+                        "SELECT status FROM projection_thread_sessions WHERE thread_id='claude-auth-t'",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .ok();
+                if let Some(row) = row {
+                    if row == "ready" {
+                        status = row;
+                        break;
+                    }
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        }
+        assert_eq!(status, "ready", "turn must complete after the refresh");
+        unsafe {
+            std::env::remove_var("SYNARA_CLAUDE_CLI");
+        }
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// Upstream #2505 end to end: a draft prewarmed while typing is adopted
+    /// by the first turn of the thread created with the draft id, so the CLI
+    /// boots exactly once instead of once for prewarm and once for the turn.
+    #[test]
+    fn draft_prewarm_is_adopted_by_first_turn() {
+        if std::process::Command::new("python3")
+            .arg("--version")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_err()
+        {
+            eprintln!("skipping: python3 unavailable");
+            return;
+        }
+        let _env_guard = crate::subagent_threads::INTEGRATION_ENV_LOCK
+            .lock()
+            .unwrap();
+        let unique = format!(
+            "synara-claude-prewarm-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_millis()
+        );
+        let home = std::env::temp_dir().join(&unique);
+        std::fs::create_dir_all(home.join("userdata")).unwrap();
+        let boot_log = home.join("boots.txt");
+        let fake = home.join("fake-claude.py");
+        std::fs::write(
+            &fake,
+            format!(
+                r#"#!/usr/bin/env python3
+import json, sys, os
+
+with open(r"{boots}", "a") as f:
+    f.write("boot" + chr(10))
+
+def emit(obj):
+    sys.stdout.write(json.dumps(obj) + chr(10))
+    sys.stdout.flush()
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    try:
+        msg = json.loads(line)
+    except json.JSONDecodeError:
+        continue
+    if msg.get("type") == "control_request":
+        emit({{"type": "control_response", "response": {{
+            "request_id": msg.get("request_id"),
+            "subtype": "success",
+            "response": {{"commands": [], "models": []}},
+        }}}})
+        continue
+    if msg.get("type") == "user":
+        emit({{"type": "system", "subtype": "init", "session_id": "claude-pw-1"}})
+        emit({{"type": "assistant", "message": {{"content": [
+            {{"type": "text", "text": "warm answer"}}]}}}})
+        emit({{"type": "result", "subtype": "success", "session_id": "claude-pw-1"}})
+"#,
+                boots = boot_log.display().to_string()
+            ),
+        )
+        .unwrap();
+        let wrapper = home.join("claude");
+        std::fs::write(
+            &wrapper,
+            format!("#!/bin/sh\nexec python3 '{}' \"$@\"\n", fake.display()),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        unsafe {
+            std::env::set_var("SYNARA_HOME", &home);
+            std::env::set_var("SYNARA_CLAUDE_CLI", &wrapper);
+        }
+
+        let conn = crate::orchestration_engine::open_state_rw().unwrap();
+        crate::migrations::run_pending(&conn).unwrap();
+        conn.execute(
+            "INSERT INTO projection_projects              (project_id, kind, title, workspace_root, scripts_json, created_at, updated_at)              VALUES ('proj-pw', 'project', 'Prewarm Project', '/tmp', '[]', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+
+        let model_selection = serde_json::json!({"provider": "claudeAgent", "model": ""});
+        let started = super::prewarm_draft("claude-pw-t", "/tmp", "full-access", &model_selection)
+            .expect("prewarm should not error");
+        assert!(started, "prewarm should start the warm runtime");
+
+        // The draft becomes a real thread with the same id, like the shell's
+        // create_thread reusing draft_prewarm_id.
+        let mut cmd = serde_json::Map::new();
+        cmd.insert("type".into(), serde_json::json!("thread.create"));
+        cmd.insert(
+            "commandId".into(),
+            serde_json::json!(crate::orchestration_engine::uuid_v4()),
+        );
+        cmd.insert("threadId".into(), serde_json::json!("claude-pw-t"));
+        cmd.insert("projectId".into(), serde_json::json!("proj-pw"));
+        cmd.insert("title".into(), serde_json::json!("Prewarm thread"));
+        cmd.insert(
+            "createdAt".into(),
+            serde_json::json!("2026-01-01T00:00:01.000Z"),
+        );
+        crate::orchestration_engine::thread_create(&cmd).unwrap();
+        let conn = crate::orchestration_engine::open_state_rw().unwrap();
+        conn.execute(
+            "UPDATE projection_threads SET model_selection_json=?1 WHERE thread_id='claude-pw-t'",
+            rusqlite::params![model_selection.to_string()],
+        )
+        .unwrap();
+        drop(conn);
+
+        super::start_turn(
+            "claude-pw-t".to_string(),
+            crate::orchestration_engine::uuid_v4(),
+            "hello warm runtime".to_string(),
+            "/tmp".to_string(),
+        );
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        let mut done = false;
+        while std::time::Instant::now() < deadline {
+            if let Ok(conn) = crate::orchestration_engine::open_state_rw() {
+                let status: Option<String> = conn
+                    .query_row(
+                        "SELECT status FROM projection_thread_sessions WHERE thread_id='claude-pw-t'",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .ok();
+                if status.as_deref() == Some("ready") {
+                    done = true;
+                    break;
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        }
+        assert!(done, "turn should complete on the warm runtime");
+        let boots = std::fs::read_to_string(&boot_log).unwrap_or_default();
+        assert_eq!(
+            boots.lines().count(),
+            1,
+            "the turn must adopt the prewarmed process, boots: {boots:?}"
         );
         unsafe {
             std::env::remove_var("SYNARA_CLAUDE_CLI");

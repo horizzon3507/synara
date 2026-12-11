@@ -128,6 +128,19 @@ pub(crate) fn runtime_flavor() -> &'static str {
         .unwrap_or("production")
 }
 
+/// Desktop-entry stem used on Linux for Wayland `app_id`, X11 startup class
+/// matching, `.desktop` filenames and hicolor icon names. Keep these exactly
+/// flavor-specific: compositors resolve icons through this string.
+pub(crate) fn linux_desktop_entry_name(flavor: &str) -> &'static str {
+    match flavor {
+        "beta" => "synara-beta",
+        "remote" => "synara-remote",
+        "canary" => "synara-canary",
+        "cua" => "synara-cua",
+        _ => "synara",
+    }
+}
+
 pub(crate) fn default_home_directory_name(flavor: &str) -> &'static str {
     match flavor {
         "canary" => ".synara-canary",
@@ -202,5 +215,14 @@ mod tests {
         assert_eq!(default_home_directory_name("remote"), ".synara-remote");
         assert_eq!(default_home_directory_name("canary"), ".synara-canary");
         assert_eq!(default_home_directory_name("cua"), ".synara-cua");
+    }
+
+    #[test]
+    fn linux_desktop_entries_match_flavor_executable_names() {
+        assert_eq!(linux_desktop_entry_name("production"), "synara");
+        assert_eq!(linux_desktop_entry_name("beta"), "synara-beta");
+        assert_eq!(linux_desktop_entry_name("remote"), "synara-remote");
+        assert_eq!(linux_desktop_entry_name("canary"), "synara-canary");
+        assert_eq!(linux_desktop_entry_name("cua"), "synara-cua");
     }
 }

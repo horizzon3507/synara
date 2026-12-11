@@ -1,4 +1,5 @@
 #![recursion_limit = "256"]
+mod linux_compat;
 mod account;
 mod account_usage;
 mod acp_runner;
@@ -7,6 +8,7 @@ mod agent_gateway_mcp;
 mod agent_gateway_synara;
 mod secret_requests;
 mod attachments_http;
+mod provider_prewarm_http;
 mod auth_connections;
 mod auth_http;
 mod auth_sessions;
@@ -124,6 +126,7 @@ mod remote_test_controller;
 mod remote_tls;
 mod remote_tunnel;
 mod runtime_status;
+mod scratch_workspaces;
 mod server_beta_usage;
 mod server_desktop_update;
 mod server_diagnostics;
@@ -144,6 +147,8 @@ mod terminal;
 mod textgen;
 mod thread_export;
 mod thread_git_metadata;
+mod transcript_bootstrap;
+mod turn_idle_watchdog;
 mod todo;
 mod turn_format;
 mod units;
@@ -340,9 +345,27 @@ async fn main() {
         if cancelled_secret_requests > 0 {
             eprintln!("startup recovery: cancelled {cancelled_secret_requests} orphaned secret request(s)");
         }
-        let orphans = orchestration_engine::recover_orphaned_turns();
+        // An explicit quit-resume record takes precedence over crash capture,
+        // exactly as upstream: including an unreadable/invalid record. The
+        // orphan turns are still settled below, and the record consumer applies
+        // its own preconditions before dispatching continuations.
+        let quit_resume_record_pending = std::path::PathBuf::from(todo::state_dir())
+            .join("quit-resume.json")
+            .exists();
+        let crash_candidates = if quit_resume_record_pending {
+            Vec::new()
+        } else {
+            orchestration_engine::running_turn_thread_ids()
+        };
+        let crash_record_persisted = !quit_resume_record_pending
+            && orchestration_engine::persist_crash_resume_record(&crash_candidates);
+        let (orphans, pending_decision_threads) = orchestration_engine::recover_orphaned_turns();
         if !orphans.is_empty() {
-            let crash_resumed = orchestration_engine::resume_orphaned_turns(&orphans);
+            let crash_resumed = if quit_resume_record_pending || crash_record_persisted {
+                0
+            } else {
+                orchestration_engine::resume_orphaned_turns(&crash_candidates, &pending_decision_threads)
+            };
             eprintln!(
                 "startup recovery: settled {} orphaned thread(s), resumed {crash_resumed}",
                 orphans.len()
@@ -378,11 +401,21 @@ async fn main() {
         )
         .route(
             "/api/attachments/upload",
-            axum::routing::post(attachments_http::upload),
+            axum::routing::post(attachments_http::upload).layer(
+                axum::extract::DefaultBodyLimit::max(attachments_http::MAX_UPLOAD_BODY_BYTES),
+            ),
         )
         .route(
             "/api/attachments/cancel",
             axum::routing::post(attachments_http::cancel),
+        )
+        .route(
+            "/api/provider/prewarm-draft",
+            axum::routing::post(provider_prewarm_http::prewarm_draft),
+        )
+        .route(
+            "/api/provider/release-draft",
+            axum::routing::post(provider_prewarm_http::release_draft),
         )
         .route(
             "/attachments/{id}",

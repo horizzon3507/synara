@@ -388,14 +388,13 @@ pub fn prewarm_thread(thread_id: &str) -> Result<bool, WsErr> {
         }
     }
     let conn = open_state_rw()?;
-    let (cwd, runtime_mode, model_selection_json): (String, String, Option<String>) = conn
+    let (runtime_mode, model_selection_json): (String, Option<String>) = conn
         .query_row(
-            "SELECT COALESCE(NULLIF(working_directory, ''), NULLIF(worktree_path, ''), NULLIF(associated_worktree_path, ''), (SELECT workspace_root FROM projection_projects WHERE project_id=projection_threads.project_id), ''), \
-                    COALESCE((SELECT runtime_mode FROM projection_thread_sessions WHERE thread_id=?1), 'full-access'), \
+            "SELECT COALESCE((SELECT runtime_mode FROM projection_thread_sessions WHERE thread_id=?1), 'full-access'), \
                     model_selection_json \
              FROM projection_threads WHERE thread_id=?1",
             params![thread_id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .map_err(|e| err(format!("pi prewarm thread lookup: {e}")))?;
     let model_selection = model_selection_json
@@ -417,11 +416,8 @@ pub fn prewarm_thread(thread_id: &str) -> Result<bool, WsErr> {
             .map(|variant| format!("{model}:{variant}"))
             .unwrap_or(model)
     });
-    let cwd = if !cwd.is_empty() && std::path::Path::new(&cwd).is_dir() {
-        cwd
-    } else {
-        std::env::var("HOME").unwrap_or_else(|_| "/".to_string())
-    };
+    let cwd = crate::orchestration_engine::resolve_thread_provider_cwd(&conn, thread_id)
+        .ok_or_else(|| err("thread has no usable provider workspace"))?;
     let launch_key = format!(
         "{}|{}|{}|{}",
         cwd,
@@ -507,10 +503,11 @@ fn run_turn(thread_id: &str, message_id: &str, text: &str, cwd: &str) -> Result<
         .unwrap_or_else(|_| "full-access".to_string());
     conn.execute(
         "INSERT OR REPLACE INTO projection_thread_sessions \
-         (thread_id, status, provider_name, provider_session_id, provider_thread_id, active_turn_id, last_error, updated_at, runtime_mode) \
-         VALUES (?1, 'running', 'pi', NULL, NULL, ?2, NULL, ?3, \
-          COALESCE((SELECT runtime_mode FROM projection_thread_sessions WHERE thread_id = ?1), 'full-access'))",
-        params![thread_id, turn_id, now],
+         (thread_id, status, provider_name, provider_session_id, provider_thread_id, active_turn_id, last_error, updated_at, runtime_mode, provider_instance_id) \
+         VALUES (?1, 'running', 'pi', ?4, ?4, ?2, NULL, ?3, \
+          COALESCE((SELECT runtime_mode FROM projection_thread_sessions WHERE thread_id = ?1), 'full-access'), \
+          (SELECT provider_instance_id FROM projection_thread_sessions WHERE thread_id = ?1))",
+        params![thread_id, turn_id, now, stored_session],
     )
     .map_err(|e| err(format!("session start: {e}")))?;
     session_set_event(
@@ -519,11 +516,7 @@ fn run_turn(thread_id: &str, message_id: &str, text: &str, cwd: &str) -> Result<
         &json!({"threadId": thread_id, "status": "running", "providerName": "pi", "activeTurnId": turn_id, "runtimeMode": turn_runtime_mode, "lastError": null, "updatedAt": now}),
     )?;
 
-    let cwd = if !cwd.is_empty() && std::path::Path::new(cwd).is_dir() {
-        cwd.to_string()
-    } else {
-        std::env::var("HOME").unwrap_or_else(|_| "/".to_string())
-    };
+    let cwd = cwd.to_string();
     let model_selection = conn
         .query_row(
             "SELECT model_selection_json FROM projection_threads WHERE thread_id = ?1",
@@ -723,6 +716,7 @@ fn run_turn(thread_id: &str, message_id: &str, text: &str, cwd: &str) -> Result<
                 &conn, thread_id, &turn_id, state, "pi", None, None,
             );
             set_turn_state(&conn, thread_id, &turn_id, state, true)?;
+            crate::orchestration_engine::pause_goal_for_terminal_state(thread_id, state);
             set_session(&conn, thread_id, status, Some(""), None, Some(thread_id))?;
             session_set_event(
                 &conn,
@@ -742,6 +736,7 @@ fn run_turn(thread_id: &str, message_id: &str, text: &str, cwd: &str) -> Result<
                 &conn, thread_id, &turn_id, state, "pi", None, None,
             );
             set_turn_state(&conn, thread_id, &turn_id, state, true)?;
+            crate::orchestration_engine::pause_goal_for_terminal_state(thread_id, state);
             set_session(
                 &conn,
                 thread_id,

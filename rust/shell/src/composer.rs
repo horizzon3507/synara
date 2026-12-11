@@ -101,38 +101,62 @@ pub fn mention_candidates(s: &ShellState, query: &str) -> Vec<(String, String)> 
     out
 }
 
-/// Capture an image from the macOS pasteboard (PNG/TIFF) into `~/.synara/paste-cache/`
-/// and return the saved file path if the clipboard contains an image.
-pub fn paste_clipboard_image() -> Option<String> {
-    let home = std::env::var("HOME").ok()?;
-    let dir = std::path::PathBuf::from(home).join(".synara").join("paste-cache");
+/// Save clipboard PNG bytes into the flavor-owned paste-cache and return the
+/// saved file name. Rune has already decoded and size-capped the clipboard
+/// image; the header check remains as a narrow invariant before writing it.
+pub fn save_clipboard_image_png(bytes: &[u8]) -> Option<String> {
+    if bytes.len() < 8 || &bytes[..8] != b"\x89PNG\r\n\x1a\n" {
+        return None;
+    }
+    let dir = crate::desktop_identity::configured_home_dir().join("paste-cache");
     let _ = std::fs::create_dir_all(&dir);
     let ts = chrono::Utc::now().timestamp_millis();
-    let out = dir.join(format!("paste-{ts}.png"));
-    let script = format!(
-        "try\nset img to the clipboard as «class PNGf»\nset fp to open for access POSIX file \"{}\" with write permission\nwrite img to fp\nclose access fp\nreturn \"ok\"\non error\nreturn \"none\"\nend try",
-        out.display()
-    );
-    let output = std::process::Command::new("osascript")
-        .arg("-e")
-        .arg(&script)
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
+    for attempt in 0..100 {
+        let suffix = if attempt == 0 { String::new() } else { format!("-{attempt}") };
+        let out = dir.join(format!("paste-{ts}{suffix}.png"));
+        let written = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&out)
+            .and_then(|mut file| std::io::Write::write_all(&mut file, bytes))
+            .is_ok();
+        if written {
+            return Some(out.file_name()?.to_string_lossy().to_string());
+        }
     }
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    if stdout.trim() != "ok" {
-        let _ = std::fs::remove_file(&out);
-        return None;
+    None
+}
+
+pub(crate) fn attachment_display_name(value: &str) -> String {
+    if value.starts_with('@') || (!value.contains('/') && !value.contains('\\')) {
+        return value.to_string();
     }
-    let bytes = std::fs::read(&out).ok()?;
-    if bytes.len() >= 8 && &bytes[..8] == b"\x89PNG\r\n\x1a\n" {
-        Some(out.file_name()?.to_string_lossy().to_string())
-    } else {
-        let _ = std::fs::remove_file(&out);
-        None
+    value
+        .rsplit(|ch| ch == '/' || ch == '\\')
+        .next()
+        .filter(|name| !name.is_empty())
+        .unwrap_or(value)
+        .to_string()
+}
+
+pub fn attach_clipboard_image(
+    s: &mut crate::state::ShellState,
+    content: &rune::ClipboardContent,
+) -> bool {
+    let Some(image) = content.image() else { return false };
+    let Some(name) = save_clipboard_image_png(image.png()) else {
+        return false;
+    };
+    if !s.attachments.contains(&name) {
+        s.attachments.push(name.clone());
     }
+    s.toasts.push(crate::state::ToastRow {
+        id: s.toasts.len() as u64 + 1,
+        title: "Image pasted".into(),
+        body: format!("Attached {name} from clipboard."),
+        provider_actions: false,
+    });
+    true
 }
 
 fn mentions_popover(s: &ShellState, t: &Synara) -> El {
@@ -272,8 +296,12 @@ fn model_chip(s: &ShellState, t: &Synara) -> El {
     })
 }
 
+fn has_sendable_attachment(s: &ShellState) -> bool {
+    s.attachments.iter().any(|name| !name.starts_with('@'))
+}
+
 fn send_button(s: &ShellState, t: &Synara) -> El {
-    let has_text = !s.prompt.text.trim().is_empty();
+    let has_content = !s.prompt.text.trim().is_empty() || has_sendable_attachment(s);
     if s.working {
         // upstream: while a turn runs the send circle becomes a stop control —
         // prominent fill with a small filled square glyph inside
@@ -299,7 +327,7 @@ fn send_button(s: &ShellState, t: &Synara) -> El {
         .size(28.0, 28.0)
         .radius(9999.0)
         .center()
-        .fill(if has_text {
+        .fill(if has_content {
             t.foreground
         } else {
             // measured upstream disabled prominent circle: #3a3a3a dark / #cdcdcd light
@@ -308,7 +336,7 @@ fn send_button(s: &ShellState, t: &Synara) -> El {
         .press_scale(0.94)
         .press_motion(crate::motion::press_in(), crate::motion::press_out())
         .child(
-            rune::icon(&ARROW_UP, 14.0).color(if has_text {
+            rune::icon(&ARROW_UP, 14.0).color(if has_content {
                 t.background
             } else {
                 crate::theme::c(if s.dark_theme { "#141414" } else { "#ffffff" })
@@ -316,9 +344,11 @@ fn send_button(s: &ShellState, t: &Synara) -> El {
         )
         .on_press(|s: &mut ShellState| {
             let text = s.prompt.text.clone();
-            if !text.trim().is_empty() {
+            if !text.trim().is_empty() || has_sendable_attachment(s) {
+                let attachments = s.attachments.clone();
                 s.prompt = rune::TextEdit::new("");
-                crate::commands::send(crate::commands::ShellCommand::SendMessage(text));
+                s.attachments.clear();
+                crate::commands::send(crate::commands::ShellCommand::SendMessage(text, attachments));
             }
         })
 }
@@ -352,102 +382,43 @@ fn plus_button(t: &Synara) -> El {
 }
 
 fn input_editor(s: &ShellState, t: &Synara, placeholder: &str, min_lines: usize, max_lines: usize) -> El {
-    let placeholder_color = if s.dark_theme {
-        crate::theme::c("#666666")
-    } else {
-        t.muted_foreground
-    };
+    // upstream `COMPOSER_PLACEHOLDER_TEXT_CLASS_NAME`: muted ink at 40%, so
+    // the empty prompt never reads as already-typed content.
+    let placeholder_color = t.muted_foreground.alpha(0.4);
     let field = text_input(&s.prompt, type_::BODY)
         .key("prompt")
         .label("Message composer")
         .w_full()
         .placeholder(placeholder, placeholder_color)
+        .color(t.foreground)
         .on_edit(|s: &mut ShellState| &mut s.prompt)
+        .on_input_paste(|s: &mut ShellState, content, _tx| {
+            attach_clipboard_image(s, content);
+            false
+        })
+        .on_input_change(|s: &mut ShellState, _tx| {
+            maybe_prewarm_draft(s);
+        })
         .on_submit(|s: &mut ShellState, _tx| {
             let text = s.prompt.text.clone();
-            if !text.trim().is_empty() {
+            if !text.trim().is_empty() || has_sendable_attachment(s) {
+                let attachments = s.attachments.clone();
                 s.prompt = rune::TextEdit::new("");
-                crate::commands::send(crate::commands::ShellCommand::SendMessage(text));
+                s.attachments.clear();
+                crate::commands::send(crate::commands::ShellCommand::SendMessage(text, attachments));
             }
         });
     rune::auto_grow(field, min_lines, max_lines).grow(1.0)
 }
 
-fn pill_composer(s: &ShellState, t: &Synara) -> El {
-    // upstream in-thread composer: ONE card contains both the input pill row and
-    // the strip below (runtime mode accent left, model chip right).
-    let pill = row().key("composer-pill")
-        .w_full()
-        .min_h(40.0)
-        .pl(8.0)
-        .pr(6.0)
-        .py(5.0)
-        .gap(6.0)
-        .items_center()
-        .fill(t.card)
-        .radius(20.0)
-        .border(1.0, t.border)
-        .child(plus_button(t))
-        .child(input_editor(s, t, if s.working { "Ask for follow-up changes" } else { "Do anything in Synara" }, 1, 6))
-        .child(send_button(s, t));
-    let strip = row().key("composer-strip")
-        .w_full()
-        .px(10.0)
-        .py(6.0)
-        .items_center()
-        .child(
-            crate::motion::interactive_button(
-                row().key("runtime-mode-chip")
-                    .role("button")
-                    .label("Runtime mode")
-                    .px(6.0)
-                    .py(3.0)
-                    .radius(7.0)
-                    .gap(4.0)
-                    .items_center()
-                    .child(rune::icon(&crate::central_icons::CI_SHIELD_ALERT, 12.0).color(t.accent_orange))
-                    .child(text(if s.runtime_mode == "approval-required" { "Approval required".to_string() } else { "Full access".to_string() }).font(type_::LABEL).color(t.accent_orange))
-                    .child(rune::icon(&CHEVRON_DOWN, 10.0).color(t.accent_orange)),
-                t.chip_fill,
-            )
-            .on_press(|s: &mut ShellState| {
-                s.runtime_menu_open = !s.runtime_menu_open;
-            }),
-        )
-        .child(el().key("strip-spacer").grow(1.0))
-        .child(
-            row().key("strip-right").gap(8.0).items_center()
-                .child(model_chip(s, t))
-                .child(if s.surface == "chat" && s.selected_thread.is_some() { context_meter(t) } else { el().key("context-meter-empty").into() }),
-        );
-    // upstream: the pill and the strip both live inside one outer surface card
-    // (near-white fill, hairline border, large radius); the pill itself is a
-    // lighter inset.
-    col().key("composer-column")
-        .w_full()
-        .child(mentions_popover(s, t))
-        .child(
-            col().key("composer-outer")
-                .w_full()
-                .fill(t.composer_outer_fill(s.dark_theme))
-                .border(1.0, t.border)
-                .radius(22.0)
-                .px(6.0)
-                .py(6.0)
-                .child(row().key("pill-row").child(pill))
-                .child(strip),
-        )
-}
-
-fn block_composer(s: &ShellState, t: &Synara) -> El {
-    // upstream home/empty-state composer: three rows inside the card —
-    // project/branch + workspace row, editor row with change-model hint,
-    // footer row with + / full-access / model chip / send.
+fn attachment_chips(s: &ShellState, t: &Synara) -> Option<El> {
+    if s.attachments.is_empty() {
+        return None;
+    }
     let mut chips = row().key("composer-attachments").px(12.0).pb(2.0).gap(6.0).items_center();
-    let mut has_chips = false;
     for (i, name) in s.attachments.iter().enumerate() {
-        has_chips = true;
         let nm = name.clone();
+        let display = attachment_display_name(name);
         chips = chips.child(
             crate::motion::chip_motion(
                 crate::motion::interactive_button(
@@ -460,7 +431,7 @@ fn block_composer(s: &ShellState, t: &Synara) -> El {
                         .border(1.0, t.border)
                         .fill(t.chip_fill)
                         .child(rune::icon(&rune_theme_opencode::icons::FILE_DOCUMENT, 10.0).color(t.muted_foreground))
-                        .child(text(nm.clone()).font(type_::LABEL).color(t.foreground))
+                        .child(text(display).font(type_::LABEL).color(t.foreground))
                         .child(
                             text("\u{00d7}".to_string())
                                 .font(type_::LABEL)
@@ -476,28 +447,170 @@ fn block_composer(s: &ShellState, t: &Synara) -> El {
             }),
         );
     }
-    let attach_row: El = if has_chips { chips.into() } else { el().key("composer-attachments-none").into() };
+    Some(chips.into())
+}
+
+/// Started threads use upstream's compact row while the draft is one short
+/// plain line. Attachments or multiline/long drafts expand to the block, as
+/// does a narrow pane where the single-row controls would consume the prompt.
+fn thread_uses_single_row(s: &ShellState, composer_width: f32) -> bool {
+    if !s.attachments.is_empty() || s.prompt.text.contains('\n') || s.prompt.text.chars().count() > 56 {
+        return false;
+    }
+    let label_width = |value: &str| value.chars().count() as f32 * 6.4;
+    let runtime_label = if s.runtime_mode == "approval-required" {
+        "Approval required"
+    } else {
+        "Full access"
+    };
+    let model_label = if s.model_explicit {
+        display_name(&s.model_name)
+    } else {
+        "Adaptive".to_string()
+    };
+    // Approximate upstream's measured fit check: fixed circular buttons,
+    // context meter, padding and gaps plus the two text-bearing chips. Below
+    // 160px of editor the row is not a usable reply field.
+    let fixed = 12.0 + 25.0 + 28.0 + 13.0 + 28.0;
+    let runtime_w = 46.0 + label_width(runtime_label);
+    let mut model_w = 39.0 + label_width(&model_label);
+    if s.fast_mode {
+        model_w += 10.0;
+    }
+    if s.model_explicit {
+        model_w += 50.0;
+    }
+    composer_width >= fixed + runtime_w + model_w + 160.0
+}
+
+/// Upstream #2505: the first typed character of a new-chat draft boots the
+/// Claude runtime in the background, keyed by a client-generated thread id
+/// that thread.create later reuses, so the first turn skips process start,
+/// init and the MCP handshake. Clearing the draft releases the warm process.
+pub fn maybe_prewarm_draft(s: &mut ShellState) {
+    // Only the home composer is a draft for a chat that does not exist yet.
+    if s.selected_thread.is_some() {
+        return;
+    }
+    if s.prompt.text.trim().is_empty() {
+        if let Some(tid) = s.draft_prewarm_id.take() {
+            crate::commands::send(crate::commands::ShellCommand::ReleaseDraft(tid));
+        }
+        return;
+    }
+    if s.draft_prewarm_id.is_some() {
+        return;
+    }
+    let Some(project) = s.projects.first() else {
+        return;
+    };
+    let thread_id = crate::commands::uuid_pub();
+    let found = s
+        .models
+        .iter()
+        .find(|m| m.slug == s.model_slug)
+        .or_else(|| s.models.first());
+    let model_selection = match found {
+        Some(m) if !m.slug.is_empty() => {
+            serde_json::json!({"provider": m.provider, "model": m.slug})
+        }
+        _ => serde_json::json!({"provider": "commandcode", "model": "deepseek/deepseek-v4.1-flash"}),
+    };
+    s.draft_prewarm_id = Some(thread_id.clone());
+    crate::commands::send(crate::commands::ShellCommand::PrewarmDraft {
+        thread_id,
+        project_id: project.id.clone(),
+        runtime_mode: s.runtime_mode.clone(),
+        model_selection,
+    });
+}
+
+fn single_row_composer(s: &ShellState, t: &Synara) -> El {
+    // upstream `COMPOSER_SINGLE_ROW_SURFACE_CLASS_NAME`: the leading controls,
+    // editor, pickers and send button all live in one pill-shaped glass row.
+    let runtime_color = if s.dark_theme {
+        crate::theme::c("#e07b42")
+    } else {
+        t.accent_orange
+    };
+    let runtime = crate::motion::interactive_button(
+        row().key("runtime-mode-chip")
+            .role("button")
+            .label("Runtime mode")
+            .px(6.0)
+            .py(3.0)
+            .radius(7.0)
+            .gap(4.0)
+            .items_center()
+            .child(rune::icon(&crate::central_icons::CI_SHIELD_ALERT, 12.0).color(runtime_color))
+            .child(text(if s.runtime_mode == "approval-required" { "Approval required".to_string() } else { "Full access".to_string() }).font(type_::LABEL).color(runtime_color))
+            .child(rune::icon(&CHEVRON_DOWN, 10.0).color(runtime_color)),
+        t.chip_fill,
+    )
+    .on_press(|s: &mut ShellState| {
+        s.runtime_menu_open = !s.runtime_menu_open;
+    });
+    let surface_border = crate::theme::c(if s.dark_theme { "#ffffff06" } else { "#00000006" });
+    col().key("composer-column")
+        .w_full()
+        .child(mentions_popover(s, t))
+        .child(
+            row().key("composer-surface")
+                .w_full()
+                .min_h(40.0)
+                .pl(6.0)
+                .pr(6.0)
+                .py(6.0)
+                .gap(5.0)
+                .items_center()
+                .fill(t.card.alpha(0.55))
+                .backdrop_blur(28.0)
+                .shadow(
+                    if s.dark_theme { 6.0 } else { 4.0 },
+                    if s.dark_theme { 24.0 } else { 18.0 },
+                    Color::BLACK.alpha(if s.dark_theme { 0.30 } else { 0.07 }),
+                )
+                .border(1.0, surface_border)
+                .radius(9999.0)
+                .child(plus_button(t))
+                .child(runtime)
+                .child(input_editor(s, t, if s.working { "Ask for follow-up changes" } else { "Do anything in Synara" }, 1, 1))
+                .child(model_chip(s, t))
+                .child(context_meter(t))
+                .child(send_button(s, t)),
+        )
+}
+
+fn block_composer(s: &ShellState, t: &Synara, include_project_tray: bool) -> El {
+    // upstream home/empty-state composer: three rows inside the card —
+    // project/branch + workspace row, editor row with change-model hint,
+    // footer row with + / full-access / model chip / send.
+    let attach_row: El = attachment_chips(s, t).unwrap_or_else(|| el().key("composer-attachments-none").into());
 
     // upstream: the editor row is only the input; "Change model" is the chip's
     // accessibility label, never visible text.
+    // upstream block editor geometry: 12/14px horizontal padding, 12px top,
+    // 8px bottom, and a two-line minimum editor height.
     let editor = row().key("composer-editor")
-        .px(14.0)
+        .pl(12.0)
+        .pr(14.0)
         .pt(12.0)
-        .pb(6.0)
-        .min_h(74.0)
+        .pb(8.0)
+        .min_h(68.0)
         .items_start()
-        .child(input_editor(s, t, "Do anything in Synara", 2, 8));
+        .child(input_editor(s, t, if s.working { "Ask for follow-up changes" } else { "Do anything in Synara" }, 2, 8));
 
     let runtime_color = if s.dark_theme {
         crate::theme::c("#e07b42")
     } else {
         t.accent_orange
     };
+    // upstream footer is flush to the shell edges: 6px left/bottom, 8px right.
     let footer = row().key("composer-footer")
-        .px(12.0)
-        .pt(4.0)
-        .pb(10.0)
-        .gap(10.0)
+        .pl(6.0)
+        .pr(8.0)
+        .pb(6.0)
+        .gap(6.0)
         .items_center()
         .child(
             crate::motion::interactive_button(
@@ -566,21 +679,18 @@ fn block_composer(s: &ShellState, t: &Synara) -> El {
         "temporary" => "Temporary",
         _ => "Worktree",
     };
-    let chip_border = if s.dark_theme {
-        crate::theme::c("#ffffff18")
-    } else {
-        crate::theme::c("#e4e4e7")
-    };
+    // Upstream's empty-landing controls are ghost toolbar capsules: no filled
+    // well or outline at rest, only the shared hover wash.
     let chip_bg = if s.dark_theme {
         crate::theme::c("#ffffff08")
     } else {
-        crate::theme::c("#f4f4f5")
+        crate::theme::c("#00000006")
     };
     let proj_chip = row().key("composer-projchip")
         .w_full()
-        .h(38.0)
-        .px(12.0)
-        .gap(6.0)
+        .h(32.0)
+        .px(6.0)
+        .gap(4.0)
         .items_center()
         .child(
             row().key("projchip-host")
@@ -589,9 +699,8 @@ fn block_composer(s: &ShellState, t: &Synara) -> El {
                 .radius(6.0)
                 .gap(4.0)
                 .items_center()
-                .fill(chip_bg)
-                .border(1.0, chip_border)
-                .child(text("This computer").font(type_::LABEL).color(t.muted_foreground))
+                .hover_fill(chip_bg)
+                .child(text("This computer").font(type_::LABEL).color(t.foreground))
                 .child(rune::icon(&rune_theme_opencode::icons::CHEVRON_DOWN, 10.0).color(t.muted_foreground)),
         )
         .child(
@@ -619,8 +728,7 @@ fn block_composer(s: &ShellState, t: &Synara) -> El {
                 .radius(6.0)
                 .gap(4.0)
                 .items_center()
-                .fill(chip_bg)
-                .border(1.0, chip_border)
+                .hover_fill(chip_bg)
                 .child(text("Rune").font(type_::MONO_CAPTION).color(t.muted_foreground))
                 .child(rune::icon(&rune_theme_opencode::icons::CHEVRON_DOWN, 10.0).color(t.muted_foreground))
                 .into()
@@ -637,9 +745,7 @@ fn block_composer(s: &ShellState, t: &Synara) -> El {
                 .radius(6.0)
                 .gap(5.0)
                 .items_center()
-                .fill(chip_bg)
-                .border(1.0, chip_border)
-                .hover_fill(t.chip_fill)
+                .hover_fill(chip_bg)
                 .child(rune::icon(&crate::central_icons::CI_CLOCK, 11.5).color(t.muted_foreground))
                 .child(text(mode_label.to_string()).font(type_::LABEL).color(t.muted_foreground))
                 .on_press(|s: &mut ShellState| {
@@ -651,65 +757,53 @@ fn block_composer(s: &ShellState, t: &Synara) -> El {
                 })
                 .into()
         });
-    let outer_fill = if s.dark_theme {
-        crate::theme::c("#151515")
-    } else {
-        t.composer_outer_fill(false)
-    };
-    let outer_border = if s.dark_theme {
-        crate::theme::c("#ffffff12")
-    } else {
-        t.border
-    };
-    let inner_border = if s.dark_theme {
-        crate::theme::c("#ffffff0e")
-    } else {
-        t.border
-    };
-    // Electron two-layer concentric home composer: outer #151515 shell (radius 20)
-    // holding the project header + inner elevated #171717 editor card (radius 15, inset 5px).
+    // Current upstream uses one glass composer surface. The workspace controls
+    // float directly above it; they are not wrapped in a second filled card.
+    let surface_border = crate::theme::c(if s.dark_theme { "#ffffff06" } else { "#00000006" });
     col().key("composer-column")
         .w_full()
         .child(mentions_popover(s, t))
+        .child(if include_project_tray { proj_chip } else { el().key("composer-projchip-none").h(0.0).into() })
         .child(
-            col().key("composer-outer")
+            col().key("composer-surface")
                 .w_full()
-                .fill(outer_fill)
-                .border(1.0, outer_border)
+                .fill(t.card.alpha(0.55))
+                .backdrop_blur(28.0)
+                .shadow(
+                    if s.dark_theme { 6.0 } else { 4.0 },
+                    if s.dark_theme { 24.0 } else { 18.0 },
+                    Color::BLACK.alpha(if s.dark_theme { 0.30 } else { 0.07 }),
+                )
+                .border(1.0, surface_border)
                 .radius(COMPOSER_RADIUS)
-                .px(5.0)
-                .pb(5.0)
-                .child(proj_chip)
-                .child(
-                    col().key("composer-surface")
-                        .w_full()
-                        .fill(t.card)
-                        .border(1.0, inner_border)
-                        .radius(15.0)
-                        .child(attach_row)
-                        .child(editor)
-                        .child(footer),
-                ),
+                .child(attach_row)
+                .child(editor)
+                .child(footer),
         )
 }
 
-pub fn composer(s: &ShellState, t: &Synara) -> El {
+fn composer(s: &ShellState, t: &Synara, pane_width: f32) -> El {
     if s.selected_thread.is_some() {
-        pill_composer(s, t)
+        let composer_width = (pane_width - 40.0).clamp(0.0, CHAT_COLUMN_MAX);
+        if thread_uses_single_row(s, composer_width) {
+            single_row_composer(s, t)
+        } else {
+            block_composer(s, t, false)
+        }
     } else {
-        block_composer(s, t)
+        block_composer(s, t, true)
     }
 }
 
 /// Centered wrapper: the composer column fills the available chat pane up to
 /// `CHAT_COLUMN_MAX` so split-view docks never clip the composer or right pane.
-pub fn composer_wrap(s: &ShellState, t: &Synara) -> El {
+pub fn composer_wrap(s: &ShellState, t: &Synara, pane_width: f32) -> El {
     row().key("composer-wrap")
         .w_full()
         .px(20.0)
         .py(12.0)
         .center()
-        .child(composer(s, t).grow(1.0).max_w(CHAT_COLUMN_MAX).min_w(0.0))
+        .child(composer(s, t, pane_width).grow(1.0).max_w(CHAT_COLUMN_MAX).min_w(0.0))
 }
 
 /// Frosted-glass `/` slash-command popover anchored above the composer surface,
