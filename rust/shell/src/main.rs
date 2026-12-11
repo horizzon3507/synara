@@ -11755,6 +11755,11 @@ fn main() {
             if s.selected_thread.is_some() {
                 s.selected_thread = None;
                 s.messages.clear();
+                // Closing the chat mid-edit abandons the edit: keeping the
+                // target would dispatch the next freshly typed message as an
+                // edit-and-resend, overwriting the original prompt and reply.
+                s.edit_target = None;
+                s.edit_stashed_draft = None;
                 return true;
             }
         }
