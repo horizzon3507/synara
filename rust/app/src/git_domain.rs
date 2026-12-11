@@ -635,10 +635,14 @@ pub(crate) fn list_branches(cwd: &str) -> Result<Value, WsErr> {
         .map(|s| s.trim().to_string())
         .ok()
         .filter(|s| !s.is_empty())
+        .map(|short| (remote, short))
     });
     let default_local = default_remote
-        .as_deref()
-        .and_then(|d| d.split_once('/').map(|(_, b)| b.to_string()))
+        .as_ref()
+        // The branch name is the ref minus its `<remote>/` prefix — splitting
+        // at the first slash misreads remotes whose own name contains one
+        // (e.g. `team/upstream`) as a branch nested one level down.
+        .and_then(|(remote, d)| d.strip_prefix(&format!("{remote}/")).map(str::to_string))
         .or_else(|| {
             ["main", "master"]
                 .iter()
@@ -686,7 +690,7 @@ pub(crate) fn list_branches(cwd: &str) -> Result<Value, WsErr> {
                 "isRemote": true,
                 "remoteName": remote,
                 "current": false,
-                "isDefault": default_remote.as_deref() == Some(rest),
+                "isDefault": default_remote.as_ref().map(|(_, s)| s.as_str()) == Some(rest),
                 "worktreePath": Value::Null,
             }));
         }
