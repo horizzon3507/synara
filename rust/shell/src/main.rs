@@ -228,6 +228,7 @@ mod state {
         pub thread_menu_delete_confirm: Option<String>,
         pub revert_confirm: Option<String>,
         pub edit_target: Option<(String, String)>,
+        pub edit_stashed_draft: Option<String>,
         pub turn_checkpoint_counts: std::collections::HashMap<String, i64>,
         pub rename_thread: Option<String>,
         pub rename_input: TextEdit,
@@ -563,6 +564,7 @@ mod state {
             thread_menu_delete_confirm: None,
             revert_confirm: None,
             edit_target: None,
+            edit_stashed_draft: None,
             turn_checkpoint_counts: std::collections::HashMap::new(),
             rename_thread: None,
             rename_input: TextEdit::default(),
@@ -604,7 +606,7 @@ mod state {
     pub fn apply_thread_detail(s: &mut ShellState, detail: &Value) {
         if let Some(turns) = detail
             .get("thread")
-            .and_then(|t| t.get("turns"))
+            .and_then(|t| t.get("checkpoints"))
             .and_then(Value::as_array)
         {
             for turn in turns {
@@ -2757,6 +2759,13 @@ fn transcript(s: &ShellState, k: &Kit, _win_h: f32) -> El {
                             let Some(tid) = s.selected_thread.clone() else {
                                 return;
                             };
+                            // An unsent draft in the composer must survive the
+                            // edit: stash it and hand it back once the edit is
+                            // sent (or the user leaves the thread).
+                            let existing = s.prompt.text.clone();
+                            if !existing.trim().is_empty() && existing != edit_body {
+                                s.edit_stashed_draft = Some(existing);
+                            }
                             s.prompt = rune::TextEdit::new(edit_body.clone());
                             s.edit_target = Some((tid, edit_id.clone()));
                             s.status = "Editing message — send to resubmit".into();

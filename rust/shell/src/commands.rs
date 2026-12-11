@@ -1081,6 +1081,15 @@ fn open_thread(client: &Arc<Client>, handle: &AppHandle<ShellState>, tid: String
             s.selected_thread = Some(tid);
             s.messages.clear();
             s.transcript_visible_limit = 80;
+            // A pending edit belongs to the thread it started in: without
+            // clearing it here the prefilled text would post as a new prompt
+            // in this chat instead of editing the original message.
+            if s.edit_target.is_some() {
+                s.edit_target = None;
+                if let Some(stashed) = s.edit_stashed_draft.take() {
+                    s.prompt = rune::TextEdit::new(stashed);
+                }
+            }
             s.status = "loading thread…".into();
             // upstream navigates to the thread route regardless of origin surface
             s.surface = "chat".into();
@@ -1575,18 +1584,38 @@ fn send_message(
                 "createdAt": now_iso(),
             });
             let result = client.call_result("orchestration.dispatchCommand", cmd);
+            let edit_text = text.clone();
+            let queued_attachments = attachment_names.clone();
             handle.update(move |s, _tx| {
                 s.edit_target = None;
                 match result {
                     Ok(Some(_)) => {
-                        s.status = "sent".into();
-                        s.prompt = rune::TextEdit::default();
+                        // Edit-and-resend carries the original message's
+                        // attachments; anything newly queued cannot ride
+                        // along, so hand it back instead of dropping it.
+                        if !queued_attachments.is_empty() {
+                            s.attachments = queued_attachments.clone();
+                            s.status = "edited — new attachments can't edit in place, still queued".into();
+                        } else {
+                            s.status = "sent".into();
+                        }
+                        // Hand the stashed pre-edit draft back rather than
+                        // clearing the composer over it.
+                        if let Some(stashed) = s.edit_stashed_draft.take() {
+                            s.prompt = rune::TextEdit::new(stashed);
+                        } else {
+                            s.prompt = rune::TextEdit::default();
+                        }
                     }
-                    Ok(None) => {
-                        s.status = "edit resend failed: empty reply".into();
-                    }
-                    Err(e) => {
-                        s.status = format!("edit resend failed: {e}");
+                    other => {
+                        // Rejected edits must not lose the typed replacement:
+                        // the composer already cleared on submit.
+                        s.prompt = rune::TextEdit::new(edit_text.clone());
+                        s.status = match other {
+                            Ok(None) => "edit resend failed: empty reply".into(),
+                            Err(e) => format!("edit resend failed: {e}"),
+                            Ok(Some(_)) => unreachable!(),
+                        };
                     }
                 }
             });
