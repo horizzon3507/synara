@@ -583,6 +583,17 @@ fn commit_worktree_tree(cwd: &Path, tree_id: &str, reference: &str) -> Result<Op
     if let Some(existing) = ref_commit(cwd, reference) {
         return Ok(Some(existing));
     }
+    commit_worktree_tree_force(cwd, tree_id, reference)
+}
+
+/// Variant of commit_worktree_tree that always writes a fresh commit and
+/// overwrites the ref. Used by File Undo, which must recapture the target
+/// checkpoint on the post-undo state even though the ref already exists.
+fn commit_worktree_tree_force(
+    cwd: &Path,
+    tree_id: &str,
+    reference: &str,
+) -> Result<Option<String>, WsErr> {
     let mut commit_args: Vec<String> = vec![tree_id.to_string()];
     let head = head_commit(cwd);
     if let Some(head) = &head {
@@ -1308,20 +1319,44 @@ fn list_changed_paths_project_relative(
 /// checked out, paths absent from the tree are deleted — upstream
 /// restoreWorktreePathsFromTree.
 fn restore_worktree_paths_from_tree(cwd: &Path, tree_oid: &str, paths: &[String]) {
-    let listed = git_stdout(cwd, &["ls-tree", "-r", "--name-only", tree_oid]).unwrap_or_default();
-    let tracked: std::collections::HashSet<&str> = listed.lines().collect();
-    let mut checkout: Vec<&str> = Vec::new();
+    if paths.is_empty() {
+        return;
+    }
+    // Upstream restoreWorktreePathsFromTree: ls-tree must run with `-z` —
+    // without it git quotes non-ASCII or whitespace-carrying filenames and
+    // the tracked comparison mismatches, deleting the file instead of
+    // restoring it. The restore itself is `--worktree` only: touching the
+    // index would clobber versions of the affected files the user staged
+    // independently, even though the undo reports failure.
+    let mut ls_args: Vec<&str> = vec!["ls-tree", "-r", "--name-only", "-z", tree_oid, "--"];
+    ls_args.extend(paths.iter().map(|p| p.as_str()));
+    let listed = Command::new("git")
+        .arg("-C")
+        .arg(cwd)
+        .args(&ls_args)
+        .output();
+    let tracked: std::collections::HashSet<String> = match listed {
+        Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout)
+            .split('\0')
+            .filter(|entry| !entry.is_empty())
+            .map(str::to_string)
+            .collect(),
+        _ => return,
+    };
+    if !tracked.is_empty() {
+        // `:(literal)` keeps glob characters in filenames from matching
+        // files the undo never touched.
+        let mut cmd = Command::new("git");
+        cmd.arg("-C").arg(cwd).args(["restore", "--source", tree_oid, "--worktree", "--"]);
+        for path in &tracked {
+            cmd.arg(format!(":(literal){path}"));
+        }
+        let _ = cmd.output();
+    }
     for path in paths {
-        if tracked.contains(path.as_str()) {
-            checkout.push(path.as_str());
-        } else {
+        if !tracked.contains(path) {
             let _ = std::fs::remove_file(cwd.join(path));
         }
-    }
-    if !checkout.is_empty() {
-        let mut args: Vec<&str> = vec!["checkout", tree_oid, "--"];
-        args.extend(checkout);
-        let _ = Command::new("git").arg("-C").arg(cwd).args(&args).output();
     }
 }
 
@@ -1401,12 +1436,17 @@ fn reverse_apply_in_tempdir(
     }
 
     if !affected_paths.is_empty() {
-        let mut args: Vec<&str> = vec!["reset", "--quiet", from_commit, "--"];
-        args.extend(affected_paths.iter().map(|p| p.as_str()));
-        let reset = Command::new("git")
-            .arg("-C")
+        let mut cmd = Command::new("git");
+        cmd.arg("-C")
             .arg(cwd)
-            .args(&args)
+            .args(["reset", "--quiet", from_commit, "--"]);
+        // `:(literal)` keeps filenames containing glob characters from being
+        // treated as pathspec patterns, which would reset staged content of
+        // files the turn never touched.
+        for path in affected_paths {
+            cmd.arg(format!(":(literal){path}"));
+        }
+        let reset = cmd
             .output()
             .map_err(|e| err(format!("git reset: {e}")))?;
         if !reset.status.success() {
@@ -2266,7 +2306,16 @@ fn capture_tree_at_head(cwd: &Path, reference: &str) -> Result<Option<String>, W
 /// Upstream File Undo: reverse-patch the turn's authored diff onto the
 /// current worktree without touching the conversation, then recapture the
 /// checkpoint so later diffs reflect the undo.
+/// Reverse-patching mutates the worktree and the shared checkpoint refs, so
+/// concurrent file undos must never overlap. The upstream reactor gets this
+/// ordering for free from per-thread command serialization; the Rust runtime
+/// spawns undo work off-thread instead, hence the explicit mutex.
+static UNDO_FILES_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 fn undo_files_inner(thread_id: &str, turn_count: i64, root: &Path) -> Result<(), WsErr> {
+    let _undo_guard = UNDO_FILES_MUTEX
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let reference = ref_for_turn(thread_id, turn_count);
     if ref_commit(root, &reference).is_none() {
         return Err(err(format!(
@@ -2286,7 +2335,9 @@ fn undo_files_inner(thread_id: &str, turn_count: i64, root: &Path) -> Result<(),
         )
         .ok();
     drop(conn);
-    let turn_start_ref = turn_id.map(|tid| ref_for_turn_start(thread_id, &tid));
+    let turn_start_ref = turn_id
+        .as_deref()
+        .map(|tid| ref_for_turn_start(thread_id, tid));
     let from_ref = match turn_start_ref {
         Some(reference) if checkpoint_ref_exists(root, &reference) => reference,
         _ => ref_for_turn(thread_id, turn_count - 1),
@@ -2304,8 +2355,50 @@ fn undo_files_inner(thread_id: &str, turn_count: i64, root: &Path) -> Result<(),
         )));
     }
     // Upstream recaptures the target checkpoint after the undo so subsequent
-    // turn diffs build on the reversed state.
-    let _ = capture(root, &reference)?;
+    // turn diffs build on the reversed state. Plain `capture`/`commit_worktree_tree`
+    // no-op when the ref already exists, so this must use the force variant —
+    // otherwise the checkpoint keeps the pre-undo state, the turn diff never
+    // clears and the change card stays pending forever.
+    let Some(tree_id) = write_worktree_tree(root)? else {
+        return Err(err("File undo completed but the workspace could not be snapshotted."));
+    };
+    let _ = commit_worktree_tree_force(root, &tree_id, &reference)?
+        .ok_or_else(|| err("File undo completed but the checkpoint recapture failed."))?;
+
+    // Publish the recomputed diff/files exactly like a terminal capture:
+    // without the projection update and journaled turn-diff-completed event
+    // subscribers never learn the undo finished.
+    if let Some(turn_id) = &turn_id {
+        let conn = open_state_rw()?;
+        let diff = diff_refs(root, &from_ref, &reference).unwrap_or_default();
+        let diff_ignore_whitespace =
+            diff_refs_with_options(root, &from_ref, &reference, true).unwrap_or_default();
+        let files = json!(changed_files(root, &from_ref, &reference));
+        let now = crate::todo::iso_now_ms();
+        let turn_diff_blob = encode_diff_blob(&diff, &diff_ignore_whitespace);
+        let full_diff_blob = if turn_count > 1 {
+            let base_ref = ref_for_turn(thread_id, 0);
+            diff_refs(root, &base_ref, &reference).map(|full| {
+                let full_ignore = diff_refs_with_options(root, &base_ref, &reference, true)
+                    .unwrap_or_default();
+                encode_diff_blob(&full, &full_ignore)
+            })
+        } else {
+            Some(turn_diff_blob.clone())
+        };
+        publish_terminal_checkpoint_projection(
+            &conn,
+            thread_id,
+            turn_id,
+            turn_count,
+            &reference,
+            "ready",
+            &files,
+            &turn_diff_blob,
+            full_diff_blob.as_deref(),
+            &now,
+        )?;
+    }
     Ok(())
 }
 
