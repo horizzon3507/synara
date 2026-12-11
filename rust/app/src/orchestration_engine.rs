@@ -8330,6 +8330,20 @@ fn message_edit_resend(command: &Map<String, Value>) -> Result<Value, WsErr> {
     // and the fresh turn is dispatched through thread_turn_start itself so
     // the message row, turn-start journal, checkpoint capture and provider
     // spawn all behave exactly like a normal send.
+    // Pre-flight the input-length rejection thread_turn_start applies: the
+    // checkpoint cleanup and conversation pruning below are irreversible, so
+    // every rejection the replacement turn can raise must fire before them.
+    let preflight_text =
+        provider_input_for_thread_turn(&conn, &thread_id, &text, false, Some(&message_id));
+    if preflight_text.chars().count() > PROVIDER_SEND_TURN_MAX_INPUT_CHARS {
+        if active_thread_goal(&conn, &thread_id).is_some() {
+            return Err(err(
+                "The latest message is too long to include the persistent thread goal. Shorten the message and retry.",
+            ));
+        }
+        return Err(err("the message exceeds the maximum message length"));
+    }
+
     // The replacement turn reuses the rolled-back turn's checkpoint count,
     // and the resend reuses the message id — but checkpoint capture
     // early-returns on an existing ref, so the replaced turn's snapshots
