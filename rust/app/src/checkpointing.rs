@@ -683,6 +683,530 @@ pub(crate) fn checkpoint_ref_exists(cwd: &Path, reference: &str) -> bool {
     ref_commit(cwd, reference).is_some()
 }
 
+// ---------------------------------------------------------------------------
+// Upstream #2130: authored-diff resolution. Checkpoints record the workspace
+// HEAD plus a sha256 anchor of its newest reflog record; when two checkpoint
+// commits span a history integration (merge/pull/rebase/checkout/reset), the
+// raw checkpoint diff would attribute externally authored changes to the
+// turn. These helpers reproduce upstream historyIntegration.ts and the
+// CheckpointStore resolution so reads show only what the workspace authored.
+// ---------------------------------------------------------------------------
+
+const REFLOG_MAX_ENTRIES: usize = 1000;
+const HISTORY_INTEGRATION_MAX_TIPS: usize = 8;
+
+/// (head, reflog anchor) trailers of a checkpoint commit.
+fn checkpoint_head_metadata(cwd: &Path, commit: &str) -> (Option<String>, Option<String>) {
+    let body = match git_stdout(cwd, &["show", "-s", "--format=%B", commit]) {
+        Some(body) => body,
+        None => return (None, None),
+    };
+    let mut head = None;
+    let mut anchor = None;
+    for line in body.lines() {
+        if let Some(value) = line.strip_prefix("Synara-Head: ") {
+            let value = value.trim();
+            if value.len() >= 40 && value.chars().all(|c| c.is_ascii_hexdigit()) {
+                head = Some(value.to_string());
+            }
+        } else if let Some(value) = line.strip_prefix("Synara-Head-Reflog: ") {
+            let value = value.trim();
+            if value.len() == 64 && value.chars().all(|c| c.is_ascii_hexdigit()) {
+                anchor = Some(value.to_string());
+            }
+        }
+    }
+    (head, anchor)
+}
+
+struct ReflogTransition {
+    head: String,
+    action: String,
+}
+
+/// Port of upstream `checkpointHeadTransitions`: slice the reflog window
+/// between the two anchors, oldest first. None when the slice is ambiguous.
+fn checkpoint_head_transitions(
+    raw: &[u8],
+    from: (&str, &str),
+    to: (&str, &str),
+) -> Option<Vec<ReflogTransition>> {
+    let text = String::from_utf8_lossy(raw);
+    let mut entries: Vec<(String, String, String)> = Vec::new(); // head, action, anchor
+    for record in text.split('\0') {
+        if record.is_empty() {
+            continue;
+        }
+        let mut parts = record.splitn(3, '\t');
+        let head = parts.next()?;
+        let selector = parts.next()?;
+        let action = parts.next()?;
+        if head.len() < 40
+            || !head.chars().all(|c| c.is_ascii_hexdigit())
+            || !selector.starts_with("HEAD@{")
+        {
+            return None;
+        }
+        entries.push((
+            head.to_string(),
+            action.to_string(),
+            checkpoint_reflog_anchor(record),
+        ));
+    }
+    let starts: Vec<usize> = entries
+        .iter()
+        .enumerate()
+        .filter(|(_, (h, _, a))| h == from.0 && a == from.1)
+        .map(|(i, _)| i)
+        .collect();
+    let ends: Vec<usize> = entries
+        .iter()
+        .enumerate()
+        .filter(|(_, (h, _, a))| h == to.0 && a == to.1)
+        .map(|(i, _)| i)
+        .collect();
+    if starts.len() != 1 || ends.len() != 1 {
+        return None;
+    }
+    let (start, end) = (starts[0], ends[0]);
+    if start <= end {
+        return None;
+    }
+    // entries are newest-first: slice end..=start and reverse to oldest-first
+    Some(
+        entries[end..=start]
+            .iter()
+            .rev()
+            .map(|(h, a, _)| ReflogTransition {
+                head: h.clone(),
+                action: a.clone(),
+            })
+            .collect(),
+    )
+}
+
+struct RawDiffEntry {
+    path: String,
+    source_mode: String,
+    source_object: String,
+    status: char,
+}
+
+/// Port of upstream `parseRawDiff` for `git diff --raw -z --no-renames --no-abbrev`.
+fn parse_raw_diff(stdout: &[u8]) -> Vec<RawDiffEntry> {
+    let text = String::from_utf8_lossy(stdout);
+    let fields: Vec<&str> = text.split('\0').collect();
+    let mut entries = Vec::new();
+    let mut index = 0;
+    while index + 1 < fields.len() {
+        let meta = fields[index];
+        let path = fields[index + 1];
+        index += 2;
+        if !meta.starts_with(':') || path.is_empty() {
+            continue;
+        }
+        let parts: Vec<&str> = meta[1..].split(' ').collect();
+        if parts.len() < 5 {
+            continue;
+        }
+        let status = match parts[4].chars().next() {
+            Some(c) => c,
+            None => continue,
+        };
+        entries.push(RawDiffEntry {
+            path: path.to_string(),
+            source_mode: parts[0].to_string(),
+            source_object: parts[2].to_string(),
+            status,
+        });
+    }
+    entries
+}
+
+fn list_changed_paths(cwd: &Path, from: &str, to: &str) -> std::collections::HashSet<String> {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(cwd)
+        .args([
+            "diff",
+            "--name-only",
+            "-z",
+            "--no-renames",
+            "--no-relative",
+            from,
+            to,
+        ])
+        .output();
+    match out {
+        Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout)
+            .split('\0')
+            .filter(|p| !p.is_empty())
+            .map(str::to_string)
+            .collect(),
+        _ => std::collections::HashSet::new(),
+    }
+}
+
+struct IntegratedTip {
+    commit: String,
+    incoming: bool,
+}
+
+/// Port of upstream `resolveIntegratedHistoryTips`: the reflog state machine
+/// classifying each transition as authored work or external integration.
+/// None means the window cannot be classified (rewritten/expired/unexpected).
+fn resolve_integrated_history_tips(
+    cwd: &Path,
+    from: (&str, &str),
+    to: (&str, &str),
+) -> Option<Vec<IntegratedTip>> {
+    let raw = read_head_reflog_raw(cwd, REFLOG_MAX_ENTRIES + 1)?;
+    let entries = checkpoint_head_transitions(&raw, from, to)?;
+    if entries.len() > REFLOG_MAX_ENTRIES || entries.len() < 2 {
+        return None;
+    }
+
+    // Batch-read parents of every commit produced by an authoring or
+    // integrating action so a partially expired reflog cannot pass.
+    let re_action = |action: &str| -> bool {
+        action.starts_with("commit")
+            || action.starts_with("cherry-pick: ")
+            || action.starts_with("revert: ")
+            || action.starts_with("merge ")
+            || action.starts_with("pull:")
+            || action.starts_with("pull ")
+            || action.starts_with("rebase (")
+    };
+    let commits: Vec<&str> = entries[1..]
+        .iter()
+        .filter(|e| re_action(&e.action))
+        .map(|e| e.head.as_str())
+        .collect();
+    let mut parents_by_commit: std::collections::HashMap<String, Vec<String>> =
+        std::collections::HashMap::new();
+    if !commits.is_empty() {
+        let mut args: Vec<&str> = vec![
+            "show",
+            "--no-patch",
+            "--no-show-signature",
+            "--no-notes",
+            "--no-decorate",
+            "--no-color",
+            "--format=%H%x09%P",
+        ];
+        args.extend(commits.iter().copied());
+        let out = git_stdout(cwd, &args)?;
+        for line in out.lines() {
+            let mut parts = line.splitn(2, '\t');
+            if let (Some(commit), Some(parents)) = (parts.next(), parts.next()) {
+                parents_by_commit.insert(
+                    commit.to_string(),
+                    parents.split(' ').map(str::to_string).collect(),
+                );
+            }
+        }
+    }
+
+    let mut previous = entries[0].head.clone();
+    let mut rebasing = false;
+    let mut integration_found = false;
+    let mut authored: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut tips: Vec<IntegratedTip> = Vec::new();
+    for entry in &entries[1..] {
+        let head = entry.head.as_str();
+        let action = entry.action.as_str();
+        let parents = parents_by_commit.get(head);
+        // "<cmd> (step):" shapes for rebase/pull variants.
+        let rebase_step: Option<String> = (|| {
+            if !(action.starts_with("rebase") || action.starts_with("pull")) {
+                return None;
+            }
+            let open = action.find('(')?;
+            let close = action.find("):")?;
+            if close > open + 1 {
+                Some(action[open + 1..close].to_string())
+            } else {
+                None
+            }
+        })();
+        if rebasing {
+            if rebase_step.as_deref() == Some("finish") && head == previous {
+                rebasing = false;
+            } else if !(rebase_step.as_deref() == Some("pick")
+                || rebase_step.as_deref() == Some("continue"))
+                || parents
+                    .and_then(|p| p.first())
+                    .map(|p| p.as_str())
+                    != Some(previous.as_str())
+            {
+                return None;
+            } else {
+                authored.insert(head.to_string());
+            }
+        } else if rebase_step.as_deref() == Some("start") {
+            if integration_found || authored.contains(head) {
+                return None;
+            }
+            integration_found = true;
+            rebasing = true;
+            tips.push(IntegratedTip {
+                commit: head.to_string(),
+                incoming: true,
+            });
+        } else if head != previous {
+            let direct = action.starts_with("checkout: moving from ")
+                || action.starts_with("reset: moving to ")
+                || ((action.starts_with("merge ")
+                    || action.starts_with("pull:")
+                    || action.starts_with("pull "))
+                    && action.ends_with(": Fast-forward"));
+            let authored_action = action.starts_with("commit:")
+                || action.starts_with("commit (merge):")
+                || action.starts_with("cherry-pick: ")
+                || action.starts_with("revert: ")
+                || action.starts_with("merge ")
+                || action.starts_with("pull:")
+                || action.starts_with("pull ");
+            if direct {
+                // Resetting or checking out an edit made in this range does
+                // not import it; a previous integration must explain it.
+                if !authored.contains(head) && head != from.0 {
+                    if integration_found {
+                        return None;
+                    }
+                    integration_found = true;
+                    tips.push(IntegratedTip {
+                        commit: head.to_string(),
+                        incoming: false,
+                    });
+                }
+            } else if authored_action {
+                if parents
+                    .and_then(|p| p.first())
+                    .map(|p| p.as_str())
+                    != Some(previous.as_str())
+                {
+                    return None;
+                }
+                authored.insert(head.to_string());
+                let incoming: Vec<String> = parents
+                    .map(|p| {
+                        p[1..]
+                            .iter()
+                            .filter(|c| !authored.contains(*c))
+                            .cloned()
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if !incoming.is_empty() {
+                    if integration_found || incoming.len() > HISTORY_INTEGRATION_MAX_TIPS {
+                        return None;
+                    }
+                    integration_found = true;
+                    for commit in incoming {
+                        tips.push(IntegratedTip {
+                            commit,
+                            incoming: true,
+                        });
+                    }
+                }
+            } else {
+                return None;
+            }
+        }
+        previous = head.to_string();
+    }
+    if rebasing {
+        return None;
+    }
+    Some(tips)
+}
+
+/// Port of upstream `listIntegratedPaths`: for merge/rebase tips only paths
+/// changed since the common ancestor count; a direct checkout/reset replaces
+/// the starting tree instead. Paths still differing in the final head are
+/// excluded (they were authored afterwards).
+fn list_integrated_paths(
+    cwd: &Path,
+    from_head: &str,
+    to_head: &str,
+    tip: &IntegratedTip,
+) -> Option<std::collections::HashSet<String>> {
+    let mut baseline = from_head.to_string();
+    if tip.incoming {
+        let bases = git_stdout(cwd, &["merge-base", "--all", from_head, &tip.commit])?;
+        let bases = bases.trim();
+        if bases.is_empty() || bases.contains('\n') {
+            return None;
+        }
+        baseline = bases.to_string();
+    }
+    let mut incoming_paths = list_changed_paths(cwd, &baseline, &tip.commit);
+    if tip.commit != to_head {
+        let final_differences = list_changed_paths(cwd, &tip.commit, to_head);
+        for path in final_differences {
+            incoming_paths.remove(&path);
+        }
+    }
+    Some(incoming_paths)
+}
+
+/// Port of upstream `resolveAuthoredDiffTarget` for reads: returns the
+/// tree-ish the checkpoint diff should use instead of `to_commit` — the
+/// to-commit itself when unfiltered, the from-commit when every change was
+/// integrated externally (an empty diff), or a synthetic tree with the
+/// integrated paths restored to their source content.
+fn authored_diff_target(cwd: &Path, from_commit: &str, to_commit: &str) -> String {
+    let unfiltered = || to_commit.to_string();
+    let (from_head, from_anchor) = match checkpoint_head_metadata(cwd, from_commit) {
+        (Some(h), Some(a)) => (h, a),
+        _ => return unfiltered(),
+    };
+    let (to_head, to_anchor) = match checkpoint_head_metadata(cwd, to_commit) {
+        (Some(h), Some(a)) => (h, a),
+        _ => return unfiltered(),
+    };
+    if from_head == to_head {
+        return unfiltered();
+    }
+    let tips = match resolve_integrated_history_tips(
+        cwd,
+        (&from_head, &from_anchor),
+        (&to_head, &to_anchor),
+    ) {
+        Some(tips) => tips,
+        None => return unfiltered(),
+    };
+    if tips.is_empty() {
+        return unfiltered();
+    }
+
+    let raw = match git_stdout(
+        cwd,
+        &[
+            "diff",
+            "--raw",
+            "-z",
+            "--no-renames",
+            "--no-abbrev",
+            "--no-relative",
+            from_commit,
+            to_commit,
+        ],
+    ) {
+        Some(raw) => raw,
+        None => return unfiltered(),
+    };
+    let changes = parse_raw_diff(raw.as_bytes());
+    if changes.is_empty() {
+        return unfiltered();
+    }
+
+    let dirty_at_start = list_changed_paths(cwd, &from_head, from_commit);
+    let dirty_at_end = list_changed_paths(cwd, &to_head, to_commit);
+    let mut integrated_sets: Vec<std::collections::HashSet<String>> = Vec::new();
+    for tip in &tips {
+        match list_integrated_paths(cwd, &from_head, &to_head, tip) {
+            Some(paths) => integrated_sets.push(paths),
+            None => return unfiltered(),
+        }
+    }
+    let integrated: Vec<&RawDiffEntry> = changes
+        .iter()
+        .filter(|change| {
+            !dirty_at_start.contains(&change.path)
+                && !dirty_at_end.contains(&change.path)
+                && integrated_sets.iter().any(|paths| paths.contains(&change.path))
+        })
+        .collect();
+    if integrated.is_empty() {
+        return unfiltered();
+    }
+    if integrated.len() == changes.len() {
+        return from_commit.to_string();
+    }
+
+    // Partial filtering: build a synthetic tree in a temporary index with the
+    // integrated entries restored to their source content.
+    let top_level = match git_stdout(cwd, &["rev-parse", "--show-toplevel"]) {
+        Some(t) => PathBuf::from(t.trim()),
+        None => return unfiltered(),
+    };
+    let temp_dir = match std::env::temp_dir().canonicalize() {
+        Ok(base) => {
+            let dir = base.join(format!("synara-authored-{}", uuid_v4()));
+            if std::fs::create_dir_all(&dir).is_err() {
+                return unfiltered();
+            }
+            dir
+        }
+        Err(_) => return unfiltered(),
+    };
+    let index_file = temp_dir.join("index");
+    let result = (|| -> Option<String> {
+        let run = |args: &[&str]| -> Option<()> {
+            let status = Command::new("git")
+                .arg("-C")
+                .arg(&top_level)
+                .args(args)
+                .env("GIT_INDEX_FILE", &index_file)
+                .output()
+                .ok()?;
+            status.status.success().then_some(())
+        };
+        run(&["read-tree", to_commit])?;
+        for change in integrated.iter().filter(|c| c.status == 'A') {
+            run(&["update-index", "--force-remove", "--", &change.path])?;
+        }
+        for change in integrated.iter().filter(|c| c.status != 'A') {
+            run(&[
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                &change.source_mode,
+                &change.source_object,
+                &change.path,
+            ])?;
+        }
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(&top_level)
+            .args(["write-tree"])
+            .env("GIT_INDEX_FILE", &index_file)
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let tree = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        (!tree.is_empty()).then_some(tree)
+    })();
+    let _ = std::fs::remove_dir_all(&temp_dir);
+    result.unwrap_or_else(unfiltered)
+}
+
+fn read_head_reflog_raw(cwd: &Path, limit: usize) -> Option<Vec<u8>> {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(cwd)
+        .args([
+            "reflog",
+            "show",
+            "--date=raw",
+            "--no-color",
+            "--no-decorate",
+            "--no-show-signature",
+            "--format=%H%x09%gD%x09%gs",
+            "-z",
+            "-n",
+            &limit.to_string(),
+            "HEAD",
+        ])
+        .output()
+        .ok()?;
+    out.status.success().then_some(out.stdout)
+}
+
 /// `git diff` between two refs, bounded like upstream
 /// (`CHECKPOINT_DIFF_MAX_OUTPUT_BYTES`); empty-string diff when the refs
 /// resolve to the same tree. None when either ref is missing.
@@ -692,9 +1216,13 @@ pub(crate) fn diff_refs_with_options(
     to_ref: &str,
     ignore_whitespace: bool,
 ) -> Option<String> {
-    if ref_commit(cwd, from_ref).is_none() || ref_commit(cwd, to_ref).is_none() {
-        return None;
-    }
+    let from_commit = ref_commit(cwd, from_ref)?;
+    let to_commit = ref_commit(cwd, to_ref)?;
+    // Upstream #2130: when both endpoints are checkpoint commits whose HEAD
+    // metadata spans a history integration, diff against the authored-only
+    // target (a synthetic tree, or the from-commit itself for a fully
+    // integrated range, which naturally yields an empty patch).
+    let effective_to = authored_diff_target(cwd, &from_commit, &to_commit);
     let mut cmd = Command::new("git");
     cmd.arg("-C").arg(cwd).args([
         "diff",
@@ -707,7 +1235,7 @@ pub(crate) fn diff_refs_with_options(
     if ignore_whitespace {
         cmd.arg("--ignore-all-space");
     }
-    let out = cmd.args([from_ref, to_ref]).output().ok()?;
+    let out = cmd.args([&from_commit, &effective_to]).output().ok()?;
     if !out.status.success() {
         return None;
     }
@@ -753,6 +1281,12 @@ pub(crate) fn decode_diff_blob(stored: &str, ignore_whitespace: bool) -> Option<
 /// Upstream turnSummary files carry per-file stats; capture them at write
 /// time via --numstat + --name-status so readers never re-parse the diff.
 fn changed_files(cwd: &Path, from_ref: &str, to_ref: &str) -> Vec<Value> {
+    // Upstream #2130: file lists must agree with the authored-only patch.
+    let (from_commit, effective_to) = match (ref_commit(cwd, from_ref), ref_commit(cwd, to_ref)) {
+        (Some(from), Some(to)) => (from.clone(), authored_diff_target(cwd, &from, &to)),
+        _ => (from_ref.to_string(), to_ref.to_string()),
+    };
+    let (from_ref, to_ref) = (from_commit.as_str(), effective_to.as_str());
     let stats = Command::new("git")
         .arg("-C")
         .arg(cwd)
@@ -2939,6 +3473,98 @@ exit 0
             "refs/synara/checkpoints/t/turn/1",
         );
         assert_eq!(files[0].get("path").and_then(Value::as_str), Some("a.txt"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn diff_refs_filters_externally_integrated_history() {
+        // Upstream #2130: a merge that lands between two checkpoints must not
+        // attribute the merged-in files to the turn; only the paths the
+        // workspace itself authored may appear in the checkpoint diff.
+        let dir = temp_repo();
+        let run = |args: &[&str]| {
+            let out = Command::new("git")
+                .arg("-C")
+                .arg(&dir)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        // A side branch committed *before* the first checkpoint: its content
+        // is external to the window the two checkpoints span.
+        run(&["checkout", "-b", "side"]);
+        std::fs::write(dir.join("external.txt"), "external").unwrap();
+        run(&["add", "."]);
+        run(&["commit", "-m", "side"]);
+        run(&["checkout", "-"]); // back to the starting branch, pre-checkpoint
+
+        capture(&dir, "refs/synara/checkpoints/t/turn/0").unwrap();
+        run(&["merge", "--no-ff", "--no-edit", "side"]);
+        std::fs::write(dir.join("own.txt"), "authored").unwrap();
+        capture(&dir, "refs/synara/checkpoints/t/turn/1").unwrap();
+
+        let diff = diff_refs(
+            &dir,
+            "refs/synara/checkpoints/t/turn/0",
+            "refs/synara/checkpoints/t/turn/1",
+        )
+        .unwrap();
+        assert!(
+            diff.contains("own.txt"),
+            "authored file missing from diff: {diff}"
+        );
+        assert!(
+            !diff.contains("external.txt"),
+            "integrated file leaked into authored diff: {diff}"
+        );
+        let files = changed_files(
+            &dir,
+            "refs/synara/checkpoints/t/turn/0",
+            "refs/synara/checkpoints/t/turn/1",
+        );
+        let paths: Vec<&str> = files
+            .iter()
+            .filter_map(|f| f.get("path").and_then(Value::as_str))
+            .collect();
+        assert_eq!(paths, vec!["own.txt"], "files: {files:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn diff_refs_keeps_authored_commits_visible() {
+        // The counterpart: a commit authored on HEAD between the checkpoints
+        // is the turn's own work and must stay in the diff.
+        let dir = temp_repo();
+        let run = |args: &[&str]| {
+            let out = Command::new("git")
+                .arg("-C")
+                .arg(&dir)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {:?} failed", args);
+        };
+        capture(&dir, "refs/synara/checkpoints/t/turn/0").unwrap();
+        std::fs::write(dir.join("committed.txt"), "mine").unwrap();
+        run(&["add", "."]);
+        run(&["commit", "-m", "authored in window"]);
+        capture(&dir, "refs/synara/checkpoints/t/turn/1").unwrap();
+        let diff = diff_refs(
+            &dir,
+            "refs/synara/checkpoints/t/turn/0",
+            "refs/synara/checkpoints/t/turn/1",
+        )
+        .unwrap();
+        assert!(
+            diff.contains("committed.txt"),
+            "authored commit content missing: {diff}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
