@@ -8147,7 +8147,23 @@ fn message_edit_resend(command: &Map<String, Value>) -> Result<Value, WsErr> {
     }
     let rollback_count = removed_turns.len() as i64;
     if removed_turns.is_empty() && active_turn_id.is_none() {
-        return Err(reject("missing-turn-metadata"));
+        // Upstream #2492: a turn that settled error/interrupted before its
+        // first assistant message never bound turn_id onto its prompt, so
+        // message-only tail resolution finds nothing — yet the turn exists
+        // and is the rollback target when its pending message is the edited
+        // one (model unavailable, provider error; retry after switching
+        // model must not be rejected).
+        let failed_tail: Option<String> = conn
+            .query_row(
+                "SELECT turn_id FROM projection_turns                  WHERE thread_id = ?1 AND pending_message_id = ?2                  AND state IN ('error', 'interrupted') AND assistant_message_id IS NULL                  AND turn_id IS NOT NULL                  ORDER BY requested_at DESC LIMIT 1",
+                params![thread_id, message_id],
+                |r| r.get(0),
+            )
+            .ok();
+        match failed_tail {
+            Some(turn_id) => removed_turns.push(turn_id),
+            None => return Err(reject("missing-turn-metadata")),
+        }
     }
     let removed: Vec<String> = if removed_turns.is_empty() {
         Vec::new()
@@ -15682,5 +15698,110 @@ mod auto_review_tests {
         assert!(!should_fire_auto_review(true, Some("completed"), Some(&review_text)));
         // A missing consumed text (unresolvable message) also blocks firing.
         assert!(!should_fire_auto_review(true, Some("completed"), None));
+    }
+}
+
+
+#[cfg(test)]
+mod edit_resend_failed_tail_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn seed_thread(conn: &rusqlite::Connection) {
+        conn.execute(
+            "INSERT INTO projection_projects \
+             (project_id, kind, title, workspace_root, scripts_json, created_at, updated_at) \
+             VALUES ('proj-ft', 'project', 'T', '/tmp', '[]', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO projection_threads \
+             (thread_id, project_id, title, created_at, updated_at) \
+             VALUES ('thread-ft', 'proj-ft', 'T', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO projection_thread_messages \
+             (message_id, thread_id, turn_id, role, text, is_streaming, created_at, updated_at, \
+              attachments_json, source, skills_json, mentions_json, dispatch_mode, dispatch_origin, \
+              starts_new_turn, async_user_input_json) \
+             VALUES ('msg-ft', 'thread-ft', NULL, 'user', 'do the thing', 0, \
+              '2026-01-01T00:00:01.000Z', '2026-01-01T00:00:01.000Z', \
+              '[]', 'native', '[]', '[]', NULL, NULL, 1, NULL)",
+            [],
+        )
+        .unwrap();
+    }
+
+    fn edit_command() -> Map<String, Value> {
+        let mut cmd = Map::new();
+        cmd.insert("commandId".into(), json!(uuid_v4()));
+        cmd.insert("threadId".into(), json!("thread-ft"));
+        cmd.insert("messageId".into(), json!("msg-ft"));
+        cmd.insert("text".into(), json!("do the thing edited"));
+        cmd.insert("createdAt".into(), json!("2026-01-01T00:00:02.000Z"));
+        cmd
+    }
+
+    /// Upstream #2492: a turn that fails before its first assistant message
+    /// must not block edit-and-resend with missing-turn-metadata.
+    #[test]
+    fn failed_tail_turn_allows_edit_and_resend() {
+        let _guard = crate::subagent_threads::INTEGRATION_ENV_LOCK
+            .lock()
+            .unwrap();
+        let unique = format!(
+            "synara-ftedit-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_millis()
+        );
+        let home = std::env::temp_dir().join(&unique);
+        std::fs::create_dir_all(home.join("userdata")).unwrap();
+        unsafe {
+            std::env::set_var("SYNARA_HOME", &home);
+        }
+        let conn = open_state_rw().unwrap();
+        crate::migrations::run_pending(&conn).unwrap();
+        seed_thread(&conn);
+
+        // Control: with no turn rows at all the edit is rejected.
+        let control = message_edit_resend(&edit_command());
+        assert!(
+            control
+                .as_ref()
+                .err()
+                .is_some_and(|e| format!("{e:?}").contains("missing-turn-metadata")),
+            "control should reject: {control:?}"
+        );
+
+        // A settled error turn with no assistant output whose pending message
+        // is the edited prompt becomes the rollback target instead.
+        conn.execute(
+            "INSERT INTO projection_turns \
+             (thread_id, turn_id, pending_message_id, assistant_message_id, state, \
+              requested_at, started_without_git_workspace, checkpoint_files_json) \
+             VALUES ('thread-ft', 'turn-failed', 'msg-ft', NULL, 'error', \
+              '2026-01-01T00:00:01.500Z', 0, '[]')",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+        let outcome = message_edit_resend(&edit_command());
+        if let Err(e) = &outcome {
+            assert!(
+                !format!("{e:?}").contains("missing-turn-metadata"),
+                "failed tail turn must pass the gate: {e:?}"
+            );
+        }
+
+        unsafe {
+            std::env::remove_var("SYNARA_HOME");
+        }
+        let _ = std::fs::remove_dir_all(&home);
     }
 }
