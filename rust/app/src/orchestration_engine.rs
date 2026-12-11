@@ -8314,6 +8314,50 @@ fn message_edit_resend(command: &Map<String, Value>) -> Result<Value, WsErr> {
             upsert_session_projection(&conn, &thread_id, session)?;
         }
     }
+
+    // Execution: upstream's reactor consumes the request by rolling the
+    // conversation back to the target message and starting a fresh turn with
+    // the edited text. Without this the journaled request was dead — no
+    // worker consumed it. The rollback pruning reuses the revert machinery,
+    // and the fresh turn is dispatched through thread_turn_start itself so
+    // the message row, turn-start journal, checkpoint capture and provider
+    // spawn all behave exactly like a normal send.
+    let original_attachments: String = conn
+        .query_row(
+            "SELECT COALESCE(attachments_json, '[]') FROM projection_thread_messages \
+             WHERE thread_id = ?1 AND message_id = ?2",
+            params![thread_id, message_id],
+            |r| r.get(0),
+        )
+        .unwrap_or_else(|_| "[]".to_string());
+    let attachments_value =
+        serde_json::from_str::<Value>(&original_attachments).unwrap_or(json!([]));
+    apply_conversation_rollback_projection(
+        &conn,
+        &thread_id,
+        &message_id,
+        &removed,
+        seq,
+        &created_at,
+    )?;
+    let turn_command = json!({
+        "type": "thread.turn.start",
+        "commandId": uuid_v4(),
+        "threadId": thread_id,
+        "createdAt": created_at,
+        "message": {
+            "messageId": message_id,
+            "role": "user",
+            "text": text,
+            "attachments": attachments_value,
+        },
+        "runtimeMode": command.get("runtimeMode").cloned().unwrap_or(Value::Null),
+        "interactionMode": command.get("interactionMode").cloned().unwrap_or(Value::Null),
+        "modelSelection": model_sel.clone(),
+    });
+    if let Some(turn_command) = turn_command.as_object() {
+        thread_turn_start(turn_command)?;
+    }
     Ok(json!({ "sequence": seq }))
 }
 
