@@ -388,13 +388,52 @@ fn legacy_cwd_matches(cwd: &Path, recorded: &str) -> bool {
         || scoped_cwd_hash(cwd).as_deref() == Some(recorded)
 }
 
+/// HEAD's reflog is worktree-local; read it in the exact byte format upstream
+/// anchors captures with, so a later branch switch cannot rewrite provenance.
+fn read_head_reflog(cwd: &Path, limit: usize) -> Option<String> {
+    git_stdout(
+        cwd,
+        &[
+            "reflog",
+            "show",
+            "--date=raw",
+            "--no-color",
+            "--no-decorate",
+            "--no-show-signature",
+            "--format=%H%x09%gD%x09%gs",
+            "-z",
+            "-n",
+            &limit.to_string(),
+            "HEAD",
+        ],
+    )
+}
+
+/// sha256 of one raw reflog record — the anchor a checkpoint diff later uses
+/// to slice exactly the transitions between two captures, upstream #2130.
+fn checkpoint_reflog_anchor(entry: &str) -> String {
+    format!("{:x}", Sha256::digest(entry.as_bytes()))
+}
+
 fn checkpoint_message(cwd: &Path, subject: &str, head: &str) -> Result<String, WsErr> {
     let instance_hash = checkout_instance_hash(cwd)
         .ok_or_else(|| err("checkpoint workspace provenance could not be recorded"))?;
     let cwd_hash = scoped_cwd_hash(cwd)
         .ok_or_else(|| err("checkpoint scoped cwd provenance could not be recorded"))?;
+    // Anchor the recorded HEAD without trusting commit timestamps: only the
+    // newest reflog record matching the captured head proves the position.
+    let reflog_trailer = if head.is_empty() {
+        String::new()
+    } else {
+        read_head_reflog(cwd, 1)
+            .filter(|out| out.starts_with(&format!("{head}\t")))
+            .and_then(|out| out.split('\0').next().map(str::to_string))
+            .filter(|record| !record.is_empty())
+            .map(|record| format!("\nSynara-Head-Reflog: {}", checkpoint_reflog_anchor(&record)))
+            .unwrap_or_default()
+    };
     Ok(format!(
-        "{subject}\n\nSynara-Head: {head}\nSynara-Workspace-Instance-Sha256: {instance_hash}\nSynara-Scoped-Cwd-Sha256: {cwd_hash}"
+        "{subject}\n\nSynara-Head: {head}{reflog_trailer}\nSynara-Workspace-Instance-Sha256: {instance_hash}\nSynara-Scoped-Cwd-Sha256: {cwd_hash}"
     ))
 }
 
