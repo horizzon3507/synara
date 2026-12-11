@@ -1328,13 +1328,17 @@ fn restore_worktree_paths_from_tree(cwd: &Path, tree_oid: &str, paths: &[String]
     // restoring it. The restore itself is `--worktree` only: touching the
     // index would clobber versions of the affected files the user staged
     // independently, even though the undo reports failure.
-    let mut ls_args: Vec<&str> = vec!["ls-tree", "-r", "--name-only", "-z", tree_oid, "--"];
-    ls_args.extend(paths.iter().map(|p| p.as_str()));
-    let listed = Command::new("git")
-        .arg("-C")
+    let mut cmd = Command::new("git");
+    cmd.arg("-C")
         .arg(cwd)
-        .args(&ls_args)
-        .output();
+        .args(["ls-tree", "-r", "--name-only", "-z", tree_oid, "--"]);
+    // `:(literal)` here too: a leading colon is pathspec magic syntax, so a
+    // file literally named `:notes.txt` would otherwise match nothing and be
+    // deleted as "untracked" instead of restored.
+    for path in paths {
+        cmd.arg(format!(":(literal){path}"));
+    }
+    let listed = cmd.output();
     let tracked: std::collections::HashSet<String> = match listed {
         Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout)
             .split('\0')
@@ -2306,16 +2310,7 @@ fn capture_tree_at_head(cwd: &Path, reference: &str) -> Result<Option<String>, W
 /// Upstream File Undo: reverse-patch the turn's authored diff onto the
 /// current worktree without touching the conversation, then recapture the
 /// checkpoint so later diffs reflect the undo.
-/// Reverse-patching mutates the worktree and the shared checkpoint refs, so
-/// concurrent file undos must never overlap. The upstream reactor gets this
-/// ordering for free from per-thread command serialization; the Rust runtime
-/// spawns undo work off-thread instead, hence the explicit mutex.
-static UNDO_FILES_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
 fn undo_files_inner(thread_id: &str, turn_count: i64, root: &Path) -> Result<(), WsErr> {
-    let _undo_guard = UNDO_FILES_MUTEX
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let reference = ref_for_turn(thread_id, turn_count);
     if ref_commit(root, &reference).is_none() {
         return Err(err(format!(
@@ -2402,12 +2397,57 @@ fn undo_files_inner(thread_id: &str, turn_count: i64, root: &Path) -> Result<(),
     Ok(())
 }
 
+/// Reverse-patching mutates the worktree and the shared checkpoint refs, so
+/// concurrent file undos must never overlap — and because undo diffs are
+/// computed against contiguous checkpoint states, they must run in submission
+/// order (the change card submits newest-first). The upstream reactor gets
+/// both guarantees for free from per-thread command serialization; the Rust
+/// runtime spawns work off-thread instead, hence this FIFO queue drained by a
+/// single worker.
+static UNDO_FILES_QUEUE: std::sync::Mutex<std::collections::VecDeque<(String, i64, PathBuf)>> =
+    std::sync::Mutex::new(std::collections::VecDeque::new());
+static UNDO_FILES_WORKER_ACTIVE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
 pub(crate) fn spawn_undo_files(
     thread_id: String,
     turn_count: i64,
     root: PathBuf,
 ) {
-    std::thread::spawn(move || {
+    UNDO_FILES_QUEUE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .push_back((thread_id, turn_count, root));
+    if UNDO_FILES_WORKER_ACTIVE.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        return;
+    }
+    std::thread::spawn(|| loop {
+        let job = UNDO_FILES_QUEUE
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .pop_front();
+        let Some((thread_id, turn_count, root)) = job else {
+            let empty = {
+                let queue = UNDO_FILES_QUEUE
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let empty = queue.is_empty();
+                if empty {
+                    UNDO_FILES_WORKER_ACTIVE.store(false, std::sync::atomic::Ordering::SeqCst);
+                }
+                empty
+            };
+            if empty {
+                return;
+            }
+            continue;
+        };
+        run_undo_files_job(thread_id, turn_count, root);
+    });
+}
+
+fn run_undo_files_job(thread_id: String, turn_count: i64, root: PathBuf) {
+    {
         let outcome = undo_files_inner(&thread_id, turn_count, &root);
         let mut command = serde_json::Map::new();
         command.insert(
@@ -2452,7 +2492,7 @@ pub(crate) fn spawn_undo_files(
             "orchestration.dispatchCommand",
             &serde_json::Value::Object(command),
         );
-    });
+    }
 }
 
 pub(crate) fn spawn_revert(

@@ -7030,28 +7030,34 @@ fn thread_has_in_flight(conn: &Connection, thread_id: &str) -> Result<bool, WsEr
 
 /// threadHasCheckpointRevertInProgress: latest checkpoint-revert lifecycle
 /// activity is the started marker.
-fn thread_has_revert_in_progress(conn: &Connection, thread_id: &str) -> Result<bool, WsErr> {
-    Ok(thread_revert_in_progress_scope(conn, thread_id)?.is_some())
-}
-
-/// Scope of the in-progress checkpoint revert, if any. Legacy activities
-/// without a scope payload count as thread-scope (the strict default).
-fn thread_revert_in_progress_scope(
+/// Scopes of checkpoint reverts still in progress, oldest first. File undos
+/// queue: several started markers can precede their completions, so the old
+/// latest-activity check wrongly reported the thread idle once the first
+/// queued undo finished. Undo execution is strictly FIFO, so completion k
+/// always pairs with the k-th started marker — anything beyond the completion
+/// count is still in progress. Legacy activities without a scope payload count
+/// as thread-scope (the strict default).
+fn thread_revert_unmatched_scopes(
     conn: &Connection,
     thread_id: &str,
-) -> Result<Option<String>, WsErr> {
-    let row: Option<(String, Option<String>)> = conn
-        .query_row(
+) -> Result<Vec<String>, WsErr> {
+    let mut st = conn
+        .prepare(
             "SELECT kind, payload_json FROM projection_thread_activities \
              WHERE thread_id = ?1 \
                AND kind IN ('checkpoint.revert.started','checkpoint.revert.succeeded','checkpoint.revert.failed') \
-             ORDER BY sequence DESC, created_at DESC, activity_id DESC LIMIT 1",
-            params![thread_id],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+             ORDER BY sequence, created_at, activity_id",
         )
-        .ok();
-    match row {
-        Some((kind, payload)) if kind == "checkpoint.revert.started" => {
+        .map_err(|e| err(e.to_string()))?;
+    let rows: Vec<(String, Option<String>)> = st
+        .query_map(params![thread_id], |r| Ok((r.get(0)?, r.get(1)?)))
+        .map_err(|e| err(e.to_string()))?
+        .collect::<Result<_, _>>()
+        .map_err(|e| err(e.to_string()))?;
+    let mut started: Vec<String> = Vec::new();
+    let mut completions = 0usize;
+    for (kind, payload) in rows {
+        if kind == "checkpoint.revert.started" {
             let scope = payload
                 .and_then(|p| serde_json::from_str::<serde_json::Value>(&p).ok())
                 .and_then(|v| {
@@ -7060,10 +7066,17 @@ fn thread_revert_in_progress_scope(
                         .map(str::to_string)
                 })
                 .unwrap_or_else(|| "thread".to_string());
-            Ok(Some(scope))
+            started.push(scope);
+        } else {
+            completions += 1;
         }
-        _ => Ok(None),
     }
+    let skip = completions.min(started.len());
+    Ok(started.into_iter().skip(skip).collect())
+}
+
+fn thread_has_revert_in_progress(conn: &Connection, thread_id: &str) -> Result<bool, WsErr> {
+    Ok(!thread_revert_unmatched_scopes(conn, thread_id)?.is_empty())
 }
 
 fn project_meta_update(command: &Map<String, Value>) -> Result<Value, WsErr> {
@@ -7479,12 +7492,13 @@ fn checkpoint_revert(command: &Map<String, Value>) -> Result<Value, WsErr> {
             "Thread '{thread_id}' has an active turn. Interrupt the current turn before reverting checkpoints."
         )));
     }
-    if let Some(inflight_scope) = thread_revert_in_progress_scope(&conn, &thread_id)? {
+    let unmatched_reverts = thread_revert_unmatched_scopes(&conn, &thread_id)?;
+    if !unmatched_reverts.is_empty() {
         // Multi-turn file-undo cards fire one undo per turn back-to-back, and
-        // the undo worker serializes execution behind a mutex, so queueing
-        // files-scope requests is safe. Anything overlapping a thread-scope
-        // restore would race the worktree and stays rejected.
-        let queueable = scope == "files" && inflight_scope == "files";
+        // undo execution is serialized FIFO, so queueing files-scope requests
+        // behind other files-scope undos is safe. Anything overlapping a
+        // thread-scope restore would race the worktree and stays rejected.
+        let queueable = scope == "files" && unmatched_reverts.iter().all(|s| s == "files");
         if !queueable {
             return Err(err(format!(
                 "Thread '{thread_id}' already has a checkpoint revert in progress."
