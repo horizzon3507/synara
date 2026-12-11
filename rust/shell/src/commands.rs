@@ -1550,6 +1550,49 @@ fn send_message(
         handle_goal_slash_message(client, handle, &text, &attachment_names, action);
         return;
     }
+    // Edit-and-resend: when the composer was prefilled from a user message,
+    // the send goes through the rollback-aware upstream command instead of a
+    // fresh turn.
+    let edit_target: Option<(String, String)> = {
+        let (tx, rx) = channel();
+        handle.update(move |s, _tx| {
+            let _ = tx.send(s.edit_target.clone());
+        });
+        rx.recv().ok().flatten()
+    };
+    if let Some((edit_tid, edit_mid)) = edit_target {
+        let current = handle_thread_target(handle);
+        if current.as_deref() == Some(edit_tid.as_str()) {
+            let cmd = json!({
+                "type": "thread.message.edit-and-resend",
+                "commandId": uuid(),
+                "threadId": edit_tid,
+                "messageId": edit_mid,
+                "text": text,
+                "runtimeMode": runtime_mode(handle),
+                "interactionMode": interaction_mode(handle),
+                "modelSelection": model_selection(handle),
+                "createdAt": now_iso(),
+            });
+            let result = client.call_result("orchestration.dispatchCommand", cmd);
+            handle.update(move |s, _tx| {
+                s.edit_target = None;
+                match result {
+                    Ok(Some(_)) => {
+                        s.status = "sent".into();
+                        s.prompt = rune::TextEdit::default();
+                    }
+                    Ok(None) => {
+                        s.status = "edit resend failed: empty reply".into();
+                    }
+                    Err(e) => {
+                        s.status = format!("edit resend failed: {e}");
+                    }
+                }
+            });
+            return;
+        }
+    }
     let tid = handle_thread_target(handle);
     let tid = match tid {
         Some(t) => t,

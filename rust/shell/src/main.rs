@@ -227,6 +227,7 @@ mod state {
         pub thread_menu: Option<(String, f32, f32)>,
         pub thread_menu_delete_confirm: Option<String>,
         pub revert_confirm: Option<String>,
+        pub edit_target: Option<(String, String)>,
         pub turn_checkpoint_counts: std::collections::HashMap<String, i64>,
         pub rename_thread: Option<String>,
         pub rename_input: TextEdit,
@@ -561,6 +562,7 @@ mod state {
             thread_menu: None,
             thread_menu_delete_confirm: None,
             revert_confirm: None,
+            edit_target: None,
             turn_checkpoint_counts: std::collections::HashMap::new(),
             rename_thread: None,
             rename_input: TextEdit::default(),
@@ -2736,14 +2738,30 @@ fn transcript(s: &ShellState, k: &Kit, _win_h: f32) -> El {
                             tx.copy(ucopy.clone());
                         }),
                 )
-                .child(
+                .child({
+                    // Upstream edit-and-resend: prefill the composer with the
+                    // message body; the send path dispatches
+                    // thread.message.edit-and-resend with the edit target.
+                    let edit_body = m.body.clone();
+                    let edit_id = m.id.clone();
                     el().key(format!("uedit-{i}"))
                         .role("button")
                         .label("Edit message")
                         .size(16.0, 16.0)
                         .center()
-                        .child(rune::icon(&crate::central_icons::CI_PENCIL, 11.0).color(k.c.text_faint)),
-                )
+                        .child(rune::icon(&crate::central_icons::CI_PENCIL, 11.0).color(k.c.text_faint))
+                        .on_press(move |s: &mut ShellState| {
+                            if edit_id.is_empty() {
+                                return;
+                            }
+                            let Some(tid) = s.selected_thread.clone() else {
+                                return;
+                            };
+                            s.prompt = rune::TextEdit::new(edit_body.clone());
+                            s.edit_target = Some((tid, edit_id.clone()));
+                            s.status = "Editing message — send to resubmit".into();
+                        })
+                })
                 .child({
                     // Upstream revert-to-message targets the checkpoint BEFORE
                     // the turn this user message started (checkpointTurnCount - 1).
