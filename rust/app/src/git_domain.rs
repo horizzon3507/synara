@@ -144,17 +144,41 @@ fn branch_base(cwd: &str) -> String {
     EMPTY_TREE.to_string()
 }
 
-/// Default branch ref for diff/base purposes: `origin/HEAD` target, else a
-/// local `main`/`master`.
+/// Upstream #2442: the primary remote is `origin` when it exists, else the
+/// first configured remote — repositories cloned or initialized with a
+/// differently named remote still have a default branch.
+fn primary_remote_name(cwd: &str) -> Option<String> {
+    if let Ok(remotes) = stdout(cwd, &["remote"], "git") {
+        let mut names = remotes.lines().map(str::trim).filter(|l| !l.is_empty());
+        let list: Vec<&str> = names.by_ref().collect();
+        if list.contains(&"origin") {
+            return Some("origin".to_string());
+        }
+        if let Some(first) = list.first() {
+            return Some((*first).to_string());
+        }
+    }
+    None
+}
+
+/// Default branch ref for diff/base purposes: the primary remote's `HEAD`
+/// target, else a local `main`/`master`.
 fn default_branch_ref(cwd: &str) -> Option<String> {
-    if let Ok(t) = stdout(
-        cwd,
-        &["symbolic-ref", "-q", "--short", "refs/remotes/origin/HEAD"],
-        "git",
-    ) {
-        let t = t.trim();
-        if !t.is_empty() {
-            return Some(t.to_string());
+    if let Some(remote) = primary_remote_name(cwd) {
+        if let Ok(t) = stdout(
+            cwd,
+            &[
+                "symbolic-ref",
+                "-q",
+                "--short",
+                &format!("refs/remotes/{remote}/HEAD"),
+            ],
+            "git",
+        ) {
+            let t = t.trim();
+            if !t.is_empty() {
+                return Some(t.to_string());
+            }
         }
     }
     for name in ["main", "master"] {
@@ -593,14 +617,21 @@ pub(crate) fn list_branches(cwd: &str) -> Result<Value, WsErr> {
             wt_path.clear();
         }
     }
-    let default_remote = stdout(
-        cwd,
-        &["symbolic-ref", "-q", "--short", "refs/remotes/origin/HEAD"],
-        "git",
-    )
-    .map(|s| s.trim().to_string())
-    .ok()
-    .filter(|s| !s.is_empty());
+    let default_remote = primary_remote_name(cwd).and_then(|remote| {
+        stdout(
+            cwd,
+            &[
+                "symbolic-ref",
+                "-q",
+                "--short",
+                &format!("refs/remotes/{remote}/HEAD"),
+            ],
+            "git",
+        )
+        .map(|s| s.trim().to_string())
+        .ok()
+        .filter(|s| !s.is_empty())
+    });
     let default_local = default_remote
         .as_deref()
         .and_then(|d| d.split_once('/').map(|(_, b)| b.to_string()))
@@ -1413,5 +1444,52 @@ mod commit_history_tests {
         let (commit, message) = parse_commit_detail_log(&output).unwrap();
         assert_eq!(commit["subject"], "Subject");
         assert_eq!(message, "Subject\n\nBody");
+    }
+
+    fn run_git(dir: &std::path::Path, args: &[&str]) {
+        let status = std::process::Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("HOME", dir)
+            .output()
+            .expect("git spawn");
+        assert!(status.status.success(), "git {args:?} failed");
+    }
+
+    /// Upstream #2442: a repository whose only remote is not named `origin`
+    /// still resolves its default branch through that remote's HEAD.
+    #[test]
+    fn default_branch_uses_non_origin_remote() {
+        let unique = format!(
+            "synara-gitdom-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_millis()
+        );
+        let base = std::env::temp_dir().join(&unique);
+        let seed = base.join("seed");
+        let work = base.join("work");
+        std::fs::create_dir_all(&seed).unwrap();
+        run_git(&seed, &["init", "-b", "main"]);
+        run_git(&seed, &["config", "user.email", "test@example.com"]);
+        run_git(&seed, &["config", "user.name", "test"]);
+        std::fs::write(seed.join("a.txt"), "x").unwrap();
+        run_git(&seed, &["add", "."]);
+        run_git(&seed, &["commit", "-m", "init"]);
+        run_git(&seed, &["clone", "--bare", ".", "../remote.git"]);
+        run_git(&seed, &["clone", "../remote.git", "../work"]);
+        // Renaming the remote leaves the clone without any `origin`: the
+        // default branch lookup must follow the surviving remote instead.
+        run_git(&work, &["remote", "rename", "origin", "upstream"]);
+        run_git(&work, &["fetch", "upstream"]);
+        let head = super::default_branch_ref(work.to_str().unwrap());
+        assert!(
+            head.as_deref().is_some_and(|h| h.starts_with("upstream/")),
+            "expected upstream/* default branch, got {head:?}"
+        );
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
