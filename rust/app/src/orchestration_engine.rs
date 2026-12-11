@@ -7448,11 +7448,6 @@ fn checkpoint_revert(command: &Map<String, Value>) -> Result<Value, WsErr> {
         .and_then(Value::as_i64)
         .unwrap_or(0);
     let scope = s(command, "scope").unwrap_or_else(|| "thread".to_string());
-    if scope == "files" {
-        return Err(err(
-            "File Undo is not yet supported by the Rust backend. Revert the thread checkpoint instead.",
-        ));
-    }
     let conn = open_state_rw()?;
     conn.execute_batch("PRAGMA busy_timeout = 5000;")
         .map_err(|e| err(e.to_string()))?;
@@ -7522,12 +7517,22 @@ fn checkpoint_revert(command: &Map<String, Value>) -> Result<Value, WsErr> {
     // `thread.revert.complete` internally.
     let workspace = resolve_thread_workspace_cwd(&conn, &thread_id);
     if let Some(root) = workspace {
-        crate::checkpointing::spawn_revert(
-            thread_id.clone(),
-            turn_count,
-            std::path::PathBuf::from(root),
-            &revert_event_id,
-        );
+        if scope == "files" {
+            // Upstream File Undo: reverse-patch the turn's authored diff in
+            // place — no worktree restore, no conversation rollback.
+            crate::checkpointing::spawn_undo_files(
+                thread_id.clone(),
+                turn_count,
+                std::path::PathBuf::from(root),
+            );
+        } else {
+            crate::checkpointing::spawn_revert(
+                thread_id.clone(),
+                turn_count,
+                std::path::PathBuf::from(root),
+                &revert_event_id,
+            );
+        }
     }
     Ok(json!({ "sequence": seq }))
 }

@@ -1057,7 +1057,41 @@ fn list_integrated_paths(
 /// integrated externally (an empty diff), or a synthetic tree with the
 /// integrated paths restored to their source content.
 fn authored_diff_target(cwd: &Path, from_commit: &str, to_commit: &str) -> String {
-    let unfiltered = || to_commit.to_string();
+    authored_diff_target_impl(cwd, from_commit, to_commit, false)
+        .unwrap_or_else(|_| to_commit.to_string())
+}
+
+/// Undo variant: when the reflog window cannot be classified, undo is only
+/// permitted while the checkpoint diff is independent of the recorded HEAD
+/// movement — otherwise upstream raises the invariant error instead of
+/// reverse-patching content the workspace no longer owns.
+fn authored_diff_target_for_undo(
+    cwd: &Path,
+    from_commit: &str,
+    to_commit: &str,
+) -> Result<String, WsErr> {
+    authored_diff_target_impl(cwd, from_commit, to_commit, true)
+}
+
+fn authored_diff_target_impl(
+    cwd: &Path,
+    from_commit: &str,
+    to_commit: &str,
+    for_undo: bool,
+) -> Result<String, WsErr> {
+    let unclassifiable = |from_head: &str, to_head: &str| -> Result<String, WsErr> {
+        if for_undo {
+            let head_paths = list_changed_paths(cwd, from_head, to_head);
+            let checkpoint_paths = list_changed_paths(cwd, from_commit, to_commit);
+            if checkpoint_paths.iter().any(|p| head_paths.contains(p)) {
+                return Err(err(
+                    "Undo could not be applied because the workspace changed since this checkpoint.",
+                ));
+            }
+        }
+        Ok(to_commit.to_string())
+    };
+    let unfiltered = || Ok(to_commit.to_string());
     let (from_head, from_anchor) = match checkpoint_head_metadata(cwd, from_commit) {
         (Some(h), Some(a)) => (h, a),
         _ => return unfiltered(),
@@ -1075,7 +1109,7 @@ fn authored_diff_target(cwd: &Path, from_commit: &str, to_commit: &str) -> Strin
         (&to_head, &to_anchor),
     ) {
         Some(tips) => tips,
-        None => return unfiltered(),
+        None => return unclassifiable(&from_head, &to_head),
     };
     if tips.is_empty() {
         return unfiltered();
@@ -1108,7 +1142,7 @@ fn authored_diff_target(cwd: &Path, from_commit: &str, to_commit: &str) -> Strin
     for tip in &tips {
         match list_integrated_paths(cwd, &from_head, &to_head, tip) {
             Some(paths) => integrated_sets.push(paths),
-            None => return unfiltered(),
+            None => return unclassifiable(&from_head, &to_head),
         }
     }
     let integrated: Vec<&RawDiffEntry> = changes
@@ -1123,7 +1157,7 @@ fn authored_diff_target(cwd: &Path, from_commit: &str, to_commit: &str) -> Strin
         return unfiltered();
     }
     if integrated.len() == changes.len() {
-        return from_commit.to_string();
+        return Ok(from_commit.to_string());
     }
 
     // Partial filtering: build a synthetic tree in a temporary index with the
@@ -1182,7 +1216,214 @@ fn authored_diff_target(cwd: &Path, from_commit: &str, to_commit: &str) -> Strin
         (!tree.is_empty()).then_some(tree)
     })();
     let _ = std::fs::remove_dir_all(&temp_dir);
-    result.unwrap_or_else(unfiltered)
+    match result {
+        Some(tree) => Ok(tree),
+        None => unfiltered(),
+    }
+}
+
+/// Port of upstream `reverseCheckpointDiff`: reverse-patch a turn's authored
+/// diff onto the current worktree, keeping unrelated newer content. Returns
+/// Ok(false) when either checkpoint ref is missing, Ok(true) when the undo
+/// was applied (or the diff was empty), Err on workspace drift or git
+/// failure. Never touches the repository index except through the final
+/// scoped reset, exactly like upstream.
+pub(crate) fn reverse_checkpoint_diff(
+    cwd: &Path,
+    from_ref: &str,
+    to_ref: &str,
+) -> Result<bool, WsErr> {
+    let (from_commit, to_commit) = match (ref_commit(cwd, from_ref), ref_commit(cwd, to_ref)) {
+        (Some(from), Some(to)) => (from, to),
+        _ => return Ok(false),
+    };
+    // Undo reverses the same changes the turn diff shows, never checked-out
+    // history.
+    let target = authored_diff_target_for_undo(cwd, &from_commit, &to_commit)?;
+
+    let diff_out = Command::new("git")
+        .arg("-C")
+        .arg(cwd)
+        .args([
+            "diff",
+            "--patch",
+            "--binary",
+            "--full-index",
+            "--no-color",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--src-prefix=a/",
+            "--dst-prefix=b/",
+            "--no-relative",
+            &from_commit,
+            &target,
+        ])
+        .output()
+        .map_err(|e| err(format!("checkpoint undo diff: {e}")))?;
+    if !diff_out.status.success() {
+        return Err(err(format!(
+            "checkpoint undo diff failed: {}",
+            String::from_utf8_lossy(&diff_out.stderr).trim()
+        )));
+    }
+    if diff_out.stdout.is_empty() {
+        return Ok(true);
+    }
+
+    // Git applies repo-relative patches within cwd; reset and rollback take
+    // project-relative pathspecs and must touch the same files.
+    let affected_paths: Vec<String> =
+        list_changed_paths_project_relative(cwd, &from_commit, &target)
+            .into_iter()
+            .collect();
+
+    let temp_dir = std::env::temp_dir().join(format!("synara-checkpoint-undo-{}", uuid_v4()));
+    std::fs::create_dir_all(&temp_dir).map_err(|e| err(format!("undo tempdir: {e}")))?;
+    let result = reverse_apply_in_tempdir(cwd, &temp_dir, &diff_out.stdout, &affected_paths, &from_commit);
+    let _ = std::fs::remove_dir_all(&temp_dir);
+    result.map(|_| true)
+}
+
+fn list_changed_paths_project_relative(
+    cwd: &Path,
+    from: &str,
+    to: &str,
+) -> std::collections::HashSet<String> {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(cwd)
+        .args(["diff", "--name-only", "--no-renames", "-z", "--relative", from, to])
+        .output();
+    match out {
+        Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout)
+            .split('\0')
+            .filter(|p| !p.is_empty())
+            .map(str::to_string)
+            .collect(),
+        _ => std::collections::HashSet::new(),
+    }
+}
+
+/// Restore the given project-relative paths from a tree: tracked paths are
+/// checked out, paths absent from the tree are deleted — upstream
+/// restoreWorktreePathsFromTree.
+fn restore_worktree_paths_from_tree(cwd: &Path, tree_oid: &str, paths: &[String]) {
+    let listed = git_stdout(cwd, &["ls-tree", "-r", "--name-only", tree_oid]).unwrap_or_default();
+    let tracked: std::collections::HashSet<&str> = listed.lines().collect();
+    let mut checkout: Vec<&str> = Vec::new();
+    for path in paths {
+        if tracked.contains(path.as_str()) {
+            checkout.push(path.as_str());
+        } else {
+            let _ = std::fs::remove_file(cwd.join(path));
+        }
+    }
+    if !checkout.is_empty() {
+        let mut args: Vec<&str> = vec!["checkout", tree_oid, "--"];
+        args.extend(checkout);
+        let _ = Command::new("git").arg("-C").arg(cwd).args(&args).output();
+    }
+}
+
+fn reverse_apply_in_tempdir(
+    cwd: &Path,
+    temp_dir: &Path,
+    patch: &[u8],
+    affected_paths: &[String],
+    from_commit: &str,
+) -> Result<(), WsErr> {
+    let patch_path = temp_dir.join("turn.patch");
+    std::fs::write(&patch_path, patch).map_err(|e| err(format!("undo patch write: {e}")))?;
+    let patch_arg = patch_path.to_string_lossy().to_string();
+
+    let strict = Command::new("git")
+        .arg("-C")
+        .arg(cwd)
+        .args(["apply", "--reverse", "--whitespace=nowarn", "--", &patch_arg])
+        .output()
+        .map_err(|e| err(format!("git apply: {e}")))?;
+    if !strict.status.success() {
+        // Fallback when the working tree drifted after the checkpoint: a
+        // plain reverse apply is all-or-nothing, so any unrelated edit in a
+        // touched hunk aborts the whole undo. `git apply --3way` implies
+        // --index and refuses a dirty real index, so point it at a throwaway
+        // index mirroring the worktree; the repository index stays untouched.
+        let merge_index = temp_dir.join(format!("undo-index-{}", uuid_v4()));
+        let run_index = |args: &[&str]| -> Option<std::process::Output> {
+            Command::new("git")
+                .arg("-C")
+                .arg(cwd)
+                .args(args)
+                .env("GIT_INDEX_FILE", &merge_index)
+                .output()
+                .ok()
+        };
+        let head_exists = ref_commit(cwd, "HEAD").is_some();
+        if head_exists {
+            run_index(&["read-tree", "HEAD"]);
+        }
+        run_index(&["add", "-A", "--", "."]);
+        // Snapshot of the pre-attempt working tree, used to undo a conflicted
+        // 3-way apply (which writes conflict markers before failing).
+        let pre_attempt_tree = run_index(&["write-tree"])
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .unwrap_or_default();
+
+        let applied = run_index(&[
+            "apply",
+            "--reverse",
+            "--3way",
+            "--whitespace=nowarn",
+            "--",
+            &patch_arg,
+        ]);
+        let applied_ok = applied.as_ref().map(|o| o.status.success()).unwrap_or(false);
+        if !applied_ok {
+            if !pre_attempt_tree.is_empty() {
+                restore_worktree_paths_from_tree(cwd, &pre_attempt_tree, affected_paths);
+            }
+            let detail = [
+                "Undo could not be applied because the workspace changed since this checkpoint."
+                    .to_string(),
+                String::from_utf8_lossy(&strict.stderr).trim().to_string(),
+                applied
+                    .as_ref()
+                    .map(|o| String::from_utf8_lossy(&o.stderr).trim().to_string())
+                    .unwrap_or_default(),
+            ]
+            .into_iter()
+            .filter(|part| !part.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ");
+            return Err(err(detail));
+        }
+    }
+
+    if !affected_paths.is_empty() {
+        let mut args: Vec<&str> = vec!["reset", "--quiet", from_commit, "--"];
+        args.extend(affected_paths.iter().map(|p| p.as_str()));
+        let reset = Command::new("git")
+            .arg("-C")
+            .arg(cwd)
+            .args(&args)
+            .output()
+            .map_err(|e| err(format!("git reset: {e}")))?;
+        if !reset.status.success() {
+            // Roll back: re-apply the patch forward so the undo leaves no
+            // half-reversed worktree behind.
+            let _ = Command::new("git")
+                .arg("-C")
+                .arg(cwd)
+                .args(["apply", "--whitespace=nowarn", "--", &patch_arg])
+                .output();
+            return Err(err(format!(
+                "checkpoint undo index reset failed: {}",
+                String::from_utf8_lossy(&reset.stderr).trim()
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn read_head_reflog_raw(cwd: &Path, limit: usize) -> Option<Vec<u8>> {
@@ -2022,6 +2263,105 @@ fn capture_tree_at_head(cwd: &Path, reference: &str) -> Result<Option<String>, W
 /// report completion through the internal command channel so the projection
 /// lifecycle matches upstream (`checkpoint.revert.succeeded` /
 /// `.failed` activities). Runs off the caller thread.
+/// Upstream File Undo: reverse-patch the turn's authored diff onto the
+/// current worktree without touching the conversation, then recapture the
+/// checkpoint so later diffs reflect the undo.
+fn undo_files_inner(thread_id: &str, turn_count: i64, root: &Path) -> Result<(), WsErr> {
+    let reference = ref_for_turn(thread_id, turn_count);
+    if ref_commit(root, &reference).is_none() {
+        return Err(err(format!(
+            "Filesystem checkpoints for turn {turn_count} are unavailable."
+        )));
+    }
+    validate_checkpoint_workspace(root, &reference)?;
+
+    // Same baseline selection as capture: the immutable turn-start checkpoint
+    // when resolvable, otherwise the previous turn's terminal checkpoint.
+    let conn = open_state_rw()?;
+    let turn_id: Option<String> = conn
+        .query_row(
+            "SELECT turn_id FROM projection_turns              WHERE thread_id = ?1 AND checkpoint_turn_count = ?2 AND turn_id IS NOT NULL              ORDER BY requested_at LIMIT 1",
+            params![thread_id, turn_count],
+            |r| r.get(0),
+        )
+        .ok();
+    drop(conn);
+    let turn_start_ref = turn_id.map(|tid| ref_for_turn_start(thread_id, &tid));
+    let from_ref = match turn_start_ref {
+        Some(reference) if checkpoint_ref_exists(root, &reference) => reference,
+        _ => ref_for_turn(thread_id, turn_count - 1),
+    };
+    if ref_commit(root, &from_ref).is_none() {
+        return Err(err(format!(
+            "Starting checkpoint for turn {turn_count} is unavailable."
+        )));
+    }
+
+    let reversed = reverse_checkpoint_diff(root, &from_ref, &reference)?;
+    if !reversed {
+        return Err(err(format!(
+            "Filesystem checkpoints for turn {turn_count} are unavailable."
+        )));
+    }
+    // Upstream recaptures the target checkpoint after the undo so subsequent
+    // turn diffs build on the reversed state.
+    let _ = capture(root, &reference)?;
+    Ok(())
+}
+
+pub(crate) fn spawn_undo_files(
+    thread_id: String,
+    turn_count: i64,
+    root: PathBuf,
+) {
+    std::thread::spawn(move || {
+        let outcome = undo_files_inner(&thread_id, turn_count, &root);
+        let mut command = serde_json::Map::new();
+        command.insert(
+            "commandId".into(),
+            json!(format!("undo-files:{thread_id}:{turn_count}:{}", uuid_v4())),
+        );
+        command.insert("threadId".into(), json!(thread_id.clone()));
+        command.insert("createdAt".into(), json!(crate::todo::iso_now_ms()));
+        match outcome {
+            Ok(()) => {
+                command.insert("type".into(), json!("thread.activity.append"));
+                command.insert(
+                    "activity".into(),
+                    json!({
+                        "id": uuid_v4(),
+                        "tone": "info",
+                        "kind": "checkpoint.revert.succeeded",
+                        "summary": "File undo completed",
+                        "payload": {"turnCount": turn_count, "scope": "files"},
+                        "turnId": null,
+                        "createdAt": crate::todo::iso_now_ms(),
+                    }),
+                );
+            }
+            Err(e) => {
+                command.insert("type".into(), json!("thread.activity.append"));
+                command.insert(
+                    "activity".into(),
+                    json!({
+                        "id": uuid_v4(),
+                        "tone": "error",
+                        "kind": "checkpoint.revert.failed",
+                        "summary": format!("File undo failed: {}", e.0),
+                        "payload": {"turnCount": turn_count, "scope": "files", "error": e.0},
+                        "turnId": null,
+                        "createdAt": crate::todo::iso_now_ms(),
+                    }),
+                );
+            }
+        }
+        let _ = crate::orchestration_engine::handle(
+            "orchestration.dispatchCommand",
+            &serde_json::Value::Object(command),
+        );
+    });
+}
+
 pub(crate) fn spawn_revert(
     thread_id: String,
     turn_count: i64,
@@ -3564,6 +3904,87 @@ exit 0
         assert!(
             diff.contains("committed.txt"),
             "authored commit content missing: {diff}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reverse_checkpoint_diff_undoes_turn_edits_and_keeps_drift() {
+        let dir = temp_repo();
+        capture(&dir, "refs/synara/checkpoints/t/turn/0").unwrap();
+        std::fs::write(dir.join("turn-work.txt"), "turn output").unwrap();
+        capture(&dir, "refs/synara/checkpoints/t/turn/1").unwrap();
+        // Unrelated drift after the checkpoint: a different file the turn
+        // never touched must survive the undo.
+        std::fs::write(dir.join("unrelated.txt"), "newer work").unwrap();
+        let reversed = reverse_checkpoint_diff(
+            &dir,
+            "refs/synara/checkpoints/t/turn/0",
+            "refs/synara/checkpoints/t/turn/1",
+        )
+        .unwrap();
+        assert!(reversed, "undo should apply");
+        assert!(
+            !dir.join("turn-work.txt").exists(),
+            "turn-authored file should be reversed away"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join("unrelated.txt")).unwrap(),
+            "newer work",
+            "unrelated drift must survive"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reverse_checkpoint_diff_merges_overlapping_drift_three_way() {
+        let dir = temp_repo();
+        let base = "l1\nl2\nl3\nl4\nl5\nl6\nl7\nl8\nl9\nl10\n";
+        std::fs::write(dir.join("code.txt"), base).unwrap();
+        let run = |args: &[&str]| {
+            let out = Command::new("git")
+                .arg("-C")
+                .arg(&dir)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {:?} failed", args);
+        };
+        run(&["add", "code.txt"]);
+        run(&["commit", "-m", "base content"]);
+        capture(&dir, "refs/synara/checkpoints/t/turn/0").unwrap();
+        // The turn edits the top of the file.
+        std::fs::write(
+            dir.join("code.txt"),
+            base.replace("l2\n", "turn edit\n"),
+        )
+        .unwrap();
+        capture(&dir, "refs/synara/checkpoints/t/turn/1").unwrap();
+        // The user then edits the bottom of the same file, far enough away
+        // that the 3-way fallback can merge: strict reverse apply cannot
+        // apply cleanly across the drifted hunks, but the fallback must undo
+        // only the turn's edit. (Adjacent-line drift genuinely conflicts in
+        // git and fails with the upstream invariant error instead.)
+        std::fs::write(
+            dir.join("code.txt"),
+            base.replace("l2\n", "turn edit\n").replace("l9\n", "user edit\n"),
+        )
+        .unwrap();
+        let reversed = reverse_checkpoint_diff(
+            &dir,
+            "refs/synara/checkpoints/t/turn/0",
+            "refs/synara/checkpoints/t/turn/1",
+        )
+        .unwrap();
+        assert!(reversed, "3way undo should apply");
+        let content = std::fs::read_to_string(dir.join("code.txt")).unwrap();
+        assert!(
+            !content.contains("turn edit"),
+            "turn edit should be reversed: {content}"
+        );
+        assert!(
+            content.contains("user edit"),
+            "user edit must survive: {content}"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
