@@ -176,7 +176,11 @@ fn default_branch_ref(cwd: &str) -> Option<String> {
             "git",
         ) {
             let t = t.trim();
-            if !t.is_empty() {
+            // symbolic-ref reads the symref even when its target is gone —
+            // pruning the branch a remote HEAD points at leaves it dangling,
+            // and returning it poisons merge-base with a missing ref so the
+            // usable local default never gets a chance.
+            if !t.is_empty() && ok(cwd, &["rev-parse", "--verify", "-q", t]) {
                 return Some(t.to_string());
             }
         }
