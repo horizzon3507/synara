@@ -630,6 +630,17 @@ fn window_label_by_mins(mins: i64, fallback: &str) -> String {
     }
 }
 
+/// Upstream `asFiniteNumber`: several provider APIs send numeric quotas as
+/// strings, so accept both representations.
+fn as_finite_number(value: Option<&Value>) -> Option<f64> {
+    match value {
+        Some(v) => v
+            .as_f64()
+            .or_else(|| v.as_str().and_then(|s| s.trim().parse::<f64>().ok())),
+        None => None,
+    }
+}
+
 /// Port of the upstream post-#2500 parser: the app-server payload uses
 /// camelCase windows under `rateLimitsByLimitId.codex` (or `rateLimits`),
 /// each with usedPercent/resetsAt/windowDurationMins, plus credits and
@@ -650,15 +661,12 @@ fn parse_appserver_usage(json: &Value, now: i64) -> (Vec<Value>, Vec<Value>, Opt
         if !window.is_object() {
             return;
         }
-        let used = clamp_percent(window.get("usedPercent").and_then(Value::as_f64));
-        let resets = window
-            .get("resetsAt")
-            .and_then(Value::as_i64)
-            .filter(|secs| *secs > 0)
-            .map(|secs| crate::todo::iso_from_ms(secs * 1000));
-        let window_mins = window
-            .get("windowDurationMins")
-            .and_then(Value::as_i64)
+        let used = clamp_percent(as_finite_number(window.get("usedPercent")));
+        let resets = as_finite_number(window.get("resetsAt"))
+            .filter(|secs| *secs > 0.0)
+            .map(|secs| crate::todo::iso_from_ms(secs as i64 * 1000));
+        let window_mins = as_finite_number(window.get("windowDurationMins"))
+            .map(|m| m as i64)
             .unwrap_or(fallback_mins);
         if used.is_none() && resets.is_none() {
             return;
@@ -681,9 +689,7 @@ fn parse_appserver_usage(json: &Value, now: i64) -> (Vec<Value>, Vec<Value>, Opt
     push_window("Weekly", rate_limit.get("secondary"), 10_080);
 
     let credits = rate_limit.get("credits");
-    let balance = credits
-        .and_then(|c| c.get("balance"))
-        .and_then(Value::as_f64);
+    let balance = as_finite_number(credits.and_then(|c| c.get("balance")));
     let unlimited = credits
         .and_then(|c| c.get("unlimited"))
         .and_then(Value::as_bool)
