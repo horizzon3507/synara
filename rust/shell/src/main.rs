@@ -226,6 +226,8 @@ mod state {
         pub expanded_tool: Option<String>,
         pub thread_menu: Option<(String, f32, f32)>,
         pub thread_menu_delete_confirm: Option<String>,
+        pub revert_confirm: Option<String>,
+        pub turn_checkpoint_counts: std::collections::HashMap<String, i64>,
         pub rename_thread: Option<String>,
         pub rename_input: TextEdit,
         pub tools_overflow_open: bool,
@@ -371,6 +373,8 @@ mod state {
         pub body: String,
         pub created_at: String,
         pub attachments: Vec<Value>,
+        pub id: String,
+        pub turn_id: Option<String>,
     }
 
     #[derive(Clone)]
@@ -556,6 +560,8 @@ mod state {
             expanded_tool: None,
             thread_menu: None,
             thread_menu_delete_confirm: None,
+            revert_confirm: None,
+            turn_checkpoint_counts: std::collections::HashMap::new(),
             rename_thread: None,
             rename_input: TextEdit::default(),
             tools_overflow_open: false,
@@ -594,6 +600,19 @@ mod state {
     }
 
     pub fn apply_thread_detail(s: &mut ShellState, detail: &Value) {
+        if let Some(turns) = detail
+            .get("thread")
+            .and_then(|t| t.get("turns"))
+            .and_then(Value::as_array)
+        {
+            for turn in turns {
+                let turn_id = turn.get("turnId").and_then(Value::as_str);
+                let count = turn.get("checkpointTurnCount").and_then(Value::as_i64);
+                if let (Some(turn_id), Some(count)) = (turn_id, count) {
+                    s.turn_checkpoint_counts.insert(turn_id.to_string(), count);
+                }
+            }
+        }
         let Some(messages) = detail
             .get("thread")
             .and_then(|t| t.get("messages"))
@@ -626,6 +645,15 @@ mod state {
                         body: body.to_string(),
                         created_at: created,
                         attachments,
+                        id: m
+                            .get("id")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string(),
+                        turn_id: m
+                            .get("turnId")
+                            .and_then(Value::as_str)
+                            .map(str::to_string),
                     },
                 ))
             })
@@ -2716,14 +2744,47 @@ fn transcript(s: &ShellState, k: &Kit, _win_h: f32) -> El {
                         .center()
                         .child(rune::icon(&crate::central_icons::CI_PENCIL, 11.0).color(k.c.text_faint)),
                 )
-                .child(
+                .child({
+                    // Upstream revert-to-message targets the checkpoint BEFORE
+                    // the turn this user message started (checkpointTurnCount - 1).
+                    let msg_id = m.id.clone();
+                    let msg_turn = m.turn_id.clone();
+                    let reverting = !m.id.is_empty()
+                        && s.revert_confirm.as_deref() == Some(m.id.as_str());
                     el().key(format!("urevert-{i}"))
                         .role("button")
-                        .label("Revert to message")
+                        .label(if reverting { "Confirm revert" } else { "Revert to message" })
                         .size(16.0, 16.0)
                         .center()
-                        .child(rune::icon(&crate::central_icons::CI_UNDO, 11.0).color(k.c.text_faint)),
-                );
+                        .child(rune::icon(&crate::central_icons::CI_UNDO, 11.0).color(if reverting { k.c.text_strong } else { k.c.text_faint }))
+                        .on_press(move |s: &mut ShellState| {
+                            if msg_id.is_empty() {
+                                return;
+                            }
+                            if s.revert_confirm.as_deref() != Some(msg_id.as_str()) {
+                                s.revert_confirm = Some(msg_id.clone());
+                                return;
+                            }
+                            s.revert_confirm = None;
+                            let count = msg_turn
+                                .as_deref()
+                                .and_then(|t| s.turn_checkpoint_counts.get(t).copied());
+                            match (s.selected_thread.clone(), count) {
+                                (Some(tid), Some(count)) => {
+                                    crate::commands::send(
+                                        crate::commands::ShellCommand::RevertThread(
+                                            tid,
+                                            (count - 1).max(0),
+                                        ),
+                                    );
+                                    s.status = "Reverting checkpoint…".into();
+                                }
+                                _ => {
+                                    s.status = "No checkpoint available for this message".into();
+                                }
+                            }
+                        })
+                });
             let ukey = m.created_at.clone();
             let ukey2 = ukey.clone();
             let ufoot = if s.hover_user_msg.as_deref() == Some(ukey.as_str()) {
@@ -11369,8 +11430,10 @@ fn main() {
                         "name": "paste-proof.png",
                         "mimeType": "image/png"
                     })],
+                    id: "m1".into(),
+                    turn_id: None,
                 },
-                state::MessageRow { role: "assistant".into(), body: "Wired upstream motion tokens (`220ms ease-out`, stepped spinner, matched tab indicator, popover & dialog pops) and upgraded the composer to multiline auto-grow.".into(), created_at: "2026-12-07T21:56:00Z".into(), attachments: Vec::new() },
+                state::MessageRow { role: "assistant".into(), body: "Wired upstream motion tokens (`220ms ease-out`, stepped spinner, matched tab indicator, popover & dialog pops) and upgraded the composer to multiline auto-grow.".into(), created_at: "2026-12-07T21:56:00Z".into(), attachments: Vec::new(), id: String::new(), turn_id: None },
             ];
             s_thread.working = true;
             s_thread.attachments = vec!["/tmp/paste-proof.png".into()];
@@ -11386,16 +11449,16 @@ fn main() {
             let mut s_row = base(dark);
             s_row.selected_thread = Some("t1".into());
             s_row.messages = vec![
-                state::MessageRow { role: "user".into(), body: "Ship the front parity pass.".into(), created_at: "2026-12-07T21:55:00Z".into(), attachments: Vec::new() },
-                state::MessageRow { role: "assistant".into(), body: "Done.".into(), created_at: "2026-12-07T21:56:00Z".into(), attachments: Vec::new() },
+                state::MessageRow { role: "user".into(), body: "Ship the front parity pass.".into(), created_at: "2026-12-07T21:55:00Z".into(), attachments: Vec::new(), id: String::new(), turn_id: None },
+                state::MessageRow { role: "assistant".into(), body: "Done.".into(), created_at: "2026-12-07T21:56:00Z".into(), attachments: Vec::new(), id: String::new(), turn_id: None },
             ];
             save(if dark { "thread-row-dark" } else { "thread-row-light" }, s_row);
 
             let mut s_narrow = base(dark);
             s_narrow.selected_thread = Some("t1".into());
             s_narrow.messages = vec![
-                state::MessageRow { role: "user".into(), body: "Ship the front parity pass.".into(), created_at: "2026-12-07T21:55:00Z".into(), attachments: Vec::new() },
-                state::MessageRow { role: "assistant".into(), body: "Done.".into(), created_at: "2026-12-07T21:56:00Z".into(), attachments: Vec::new() },
+                state::MessageRow { role: "user".into(), body: "Ship the front parity pass.".into(), created_at: "2026-12-07T21:55:00Z".into(), attachments: Vec::new(), id: String::new(), turn_id: None },
+                state::MessageRow { role: "assistant".into(), body: "Done.".into(), created_at: "2026-12-07T21:56:00Z".into(), attachments: Vec::new(), id: String::new(), turn_id: None },
             ];
             s_narrow.dock_panes = vec!["browser".into()];
             s_narrow.dock_active = "browser".into();
@@ -11456,8 +11519,8 @@ fn main() {
         s.surface = "chat".into();
         s.selected_thread = Some("t1".into());
         s.messages = vec![
-            state::MessageRow { role: "user".into(), body: "this is a fairly long user message that should definitely wrap inside the bubble instead of overflowing past the right edge of the window like before".into(), created_at: "2026-12-07T00:00:00Z".into(), attachments: Vec::new() },
-            state::MessageRow { role: "assistant".into(), body: "answer text".into(), created_at: "2026-12-07T00:01:00Z".into(), attachments: Vec::new() },
+            state::MessageRow { role: "user".into(), body: "this is a fairly long user message that should definitely wrap inside the bubble instead of overflowing past the right edge of the window like before".into(), created_at: "2026-12-07T00:00:00Z".into(), attachments: Vec::new(), id: String::new(), turn_id: None },
+            state::MessageRow { role: "assistant".into(), body: "answer text".into(), created_at: "2026-12-07T00:01:00Z".into(), attachments: Vec::new(), id: String::new(), turn_id: None },
         ];
         s.working = true;
         let mut rt = rune::Runtime::new(s, view, (1200.0, 800.0), rune::Env::new(true, 1.0));
@@ -11544,12 +11607,16 @@ fn main() {
                     body: "so this will be part of the synara mcp right? so a model can understand when to activate on its own right?".into(),
                     created_at: "2026-12-08T01:40:00Z".into(),
                     attachments: Vec::new(),
+                    id: String::new(),
+                    turn_id: None,
                 },
                 state::MessageRow {
                     role: "assistant".into(),
                     body: "The scope extension is queued on the Codex thread (it'll pick it up when the current turn finishes, so it can fold it in rather than redo work). Summary of what changed:\n\n• New requirement 8: a synara_set_thread_goal MCP tool in the agent gateway, modeled on the existing thread-scoped tools (synara_set_thread_title pattern), defaulting to the caller's own thread, with clear-via-null and the char-limit validation. Goal readability rides on the existing thread-read surface rather than a new get tool.\n• Same write path as the slash command (thread.meta.update) — one code path, no parallel logic.\n• The guardrail you and Codex both care about: the tool description explicitly forbids inferring goals — a model may only set one when the user explicitly expresses an objective (\"keep working until X\") or when a thread was created specifically to pursue one. That's lifted directly from Codex's own create_goal guardrail.\n\nSo the end state answers your question: yes, it'll be part of the Synara MCP, and a model can activate it from natural language — but \"on its own\" is bounded to recognizing an explicitly stated goal, never inventing one. If you later want fully self-directed goal setting, that's a single-sentence change to the tool description.".into(),
                     created_at: "2026-12-08T01:41:00Z".into(),
                     attachments: Vec::new(),
+                    id: String::new(),
+                    turn_id: None,
                 },
             ];
             s.prompt = rune::TextEdit::new("/");

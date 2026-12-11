@@ -843,6 +843,8 @@ fn deleting_selected_thread_closes_transcript_immediately() {
         body: "stale".into(),
         created_at: "now".into(),
         attachments: vec![],
+        id: String::new(),
+        turn_id: None,
     }];
     s.transcript_visible_limit = 500;
 
@@ -928,6 +930,8 @@ fn transcript_tail_window_bounds_2000_messages() {
             body: format!("Message #{i}: Reviewing Rust diff.\nfn step_{i}(x: usize) -> usize {{ x + {i} }}"),
             created_at: "2026-12-08T00:00:00Z".into(),
             attachments: Vec::new(),
+            id: String::new(),
+            turn_id: None,
         });
     }
     let mut rt = rune::Runtime::new(s, crate::view, (1200.0, 800.0), rune::Env::new(true, 1.0));

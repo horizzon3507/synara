@@ -39,6 +39,7 @@ pub enum ShellCommand {
     CreateTodo(String),
     ToggleTodo(String, bool),
     StopTurn,
+    RevertThread(String, i64),
     ArchiveThread(String),
     PinThread(String, bool),
     DeleteThread(String),
@@ -836,6 +837,27 @@ pub fn start_executor(handle: AppHandle<ShellState>) {
                     });
                 }
                 ShellCommand::StopTurn => stop_turn(&client, &handle),
+                ShellCommand::RevertThread(thread_id, turn_count) => {
+                    let cmd = json!({
+                        "type": "thread.checkpoint.revert",
+                        "commandId": uuid(),
+                        "threadId": thread_id,
+                        "turnCount": turn_count,
+                        "scope": "thread",
+                        "createdAt": now_iso(),
+                    });
+                    let result = client.call_result("orchestration.dispatchCommand", cmd);
+                    let errmsg = match &result {
+                        Ok(Some(_)) => None,
+                        Ok(None) => Some("revert failed: empty reply".to_string()),
+                        Err(e) => Some(format!("revert failed: {e}")),
+                    };
+                    if let Some(errmsg) = errmsg {
+                        handle.update(move |s, _tx| {
+                            s.status = errmsg;
+                        });
+                    }
+                }
                 ShellCommand::RenameThread(tid, title) => {
                     let cmd = json!({
                         "type": "thread.meta.update",
@@ -1570,6 +1592,8 @@ fn send_message(
             body: optimistic,
             created_at: now_iso(),
             attachments: optimistic_attachments,
+            id: String::new(),
+            turn_id: None,
         });
     });
     let result = client.call_result("orchestration.dispatchCommand", cmd);
