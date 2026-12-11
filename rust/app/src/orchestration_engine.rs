@@ -13502,7 +13502,11 @@ fn replay_projection_event(
                 .unwrap_or(0);
             apply_checkpoint_revert_projection(conn, stream_id, turn_count, occurred_at)?;
         }
-        "thread.conversation-rolled-back" => {
+        "thread.conversation-rolled-back" | "thread.message-edit-resend-requested" => {
+            // Edit-and-resend execution prunes the conversation back to the
+            // target message before launching the replacement turn; replay
+            // must apply the same pruning or a repair would resurrect the
+            // rolled-back messages alongside their replacement.
             let removed_turn_ids: Vec<String> = payload
                 .get("removedTurnIds")
                 .and_then(Value::as_array)
