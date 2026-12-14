@@ -639,8 +639,10 @@ mod state {
                                 .collect()
                         })
                         .unwrap_or_default();
-                    let ready = turn.get("status").and_then(Value::as_str) == Some("ready");
-                    if ready && !files.is_empty() {
+                    // Live rows (status provider-diff) already carry the
+                    // in-progress file list — upstream shows the count while
+                    // the turn runs. Undo stays gated on the terminal diff.
+                    if !files.is_empty() {
                         s.turn_change_files.insert(turn_id.to_string(), (files, count));
                     } else {
                         s.turn_change_files.remove(turn_id);
@@ -2954,7 +2956,8 @@ fn transcript(s: &ShellState, k: &Kit, _win_h: f32) -> El {
             let last_of_turn = m.turn_id.as_ref().is_some_and(|tid| {
                 !s.messages[i + 1..].iter().any(|n| n.turn_id.as_ref() == Some(tid) && n.role == "assistant")
             });
-            if last_of_turn && !(s.working && i + 1 == s.messages.len()) {
+            let live_turn = s.working && i + 1 == s.messages.len();
+            if last_of_turn {
                 if let Some(turn_id) = m.turn_id.clone() {
                     if let Some((files, count)) = s.turn_change_files.get(&turn_id).cloned() {
                         let file_count = files.len();
@@ -3014,7 +3017,11 @@ fn transcript(s: &ShellState, k: &Kit, _win_h: f32) -> El {
                                     .child(rune::icon(&rune_theme_opencode::icons::FILE_DOCUMENT, 11.0).color(k.c.text_muted))
                                     .child(count_el)
                                     .child(text("·").font(type_::LABEL).color(k.c.text_faint))
-                                    .child(undo_el),
+                                    .child(if live_turn {
+                                        el().key(format!("msg-{i}-undo-hidden"))
+                                    } else {
+                                        undo_el
+                                    }),
                             );
                         if expanded {
                             for (fi, (path, adds, dels)) in files.iter().enumerate().take(12) {
