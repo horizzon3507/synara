@@ -230,7 +230,8 @@ mod state {
         pub edit_target: Option<(String, String)>,
         pub edit_stashed_draft: Option<String>,
         pub turn_checkpoint_counts: std::collections::HashMap<String, i64>,
-        pub turn_change_files: std::collections::HashMap<String, (usize, i64)>,
+        pub turn_change_files: std::collections::HashMap<String, (Vec<(String, i64, i64)>, i64)>,
+        pub expanded_change_cards: std::collections::HashSet<String>,
         pub undo_files_confirm: Option<String>,
         pub rename_thread: Option<String>,
         pub rename_input: TextEdit,
@@ -569,6 +570,7 @@ mod state {
             edit_stashed_draft: None,
             turn_checkpoint_counts: std::collections::HashMap::new(),
             turn_change_files: std::collections::HashMap::new(),
+            expanded_change_cards: std::collections::HashSet::new(),
             undo_files_confirm: None,
             rename_thread: None,
             rename_input: TextEdit::default(),
@@ -620,13 +622,24 @@ mod state {
                     s.turn_checkpoint_counts.insert(turn_id.to_string(), count);
                     // change cards: upstream shows per-turn file change rows
                     // once the checkpoint is ready and carries authored files.
-                    let file_count = turn
+                    let files: Vec<(String, i64, i64)> = turn
                         .get("files")
                         .and_then(Value::as_array)
-                        .map_or(0, |files| files.len());
+                        .map(|files| {
+                            files.iter()
+                                .filter_map(|f| {
+                                    Some((
+                                        f.get("path").and_then(Value::as_str)?.to_string(),
+                                        f.get("additions").and_then(Value::as_i64).unwrap_or(0),
+                                        f.get("deletions").and_then(Value::as_i64).unwrap_or(0),
+                                    ))
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
                     let ready = turn.get("status").and_then(Value::as_str) == Some("ready");
-                    if ready && file_count > 0 {
-                        s.turn_change_files.insert(turn_id.to_string(), (file_count, count));
+                    if ready && !files.is_empty() {
+                        s.turn_change_files.insert(turn_id.to_string(), (files, count));
                     } else {
                         s.turn_change_files.remove(turn_id);
                     }
@@ -2921,7 +2934,8 @@ fn transcript(s: &ShellState, k: &Kit, _win_h: f32) -> El {
             });
             if last_of_turn && !(s.working && i + 1 == s.messages.len()) {
                 if let Some(turn_id) = m.turn_id.clone() {
-                    if let Some((file_count, count)) = s.turn_change_files.get(&turn_id).copied() {
+                    if let Some((files, count)) = s.turn_change_files.get(&turn_id).cloned() {
+                        let file_count = files.len();
                         let armed = s.undo_files_confirm.as_deref() == Some(turn_id.as_str());
                         let label = if armed {
                             "Confirm undo".to_string()
@@ -2952,18 +2966,64 @@ fn transcript(s: &ShellState, k: &Kit, _win_h: f32) -> El {
                             .child(
                                 text(label).font(type_::LABEL).color(if armed { k.c.text_strong } else { k.c.text_muted }),
                             );
-                        list = list.child(
-                            row().key(format!("msg-{i}-change-card"))
-                                .h(20.0)
-                                .items_center()
-                                .gap(6.0)
-                                .child(rune::icon(&rune_theme_opencode::icons::FILE_DOCUMENT, 11.0).color(k.c.text_muted))
-                                .child(
-                                    text(format!("{file_count} {noun} changed")).font(type_::LABEL).color(k.c.text_muted),
-                                )
-                                .child(text("·").font(type_::LABEL).color(k.c.text_faint))
-                                .child(undo_el),
-                        );
+                        let expanded = s.expanded_change_cards.contains(&turn_id);
+                        let expand_key = turn_id.clone();
+                        let chev = if expanded { "⌄" } else { "›" };
+                        let count_el = el().key(format!("msg-{i}-change-count"))
+                            .role("button")
+                            .label(format!("{file_count} {noun} changed"))
+                            .on_press(move |s: &mut crate::state::ShellState| {
+                                if s.expanded_change_cards.contains(&expand_key) {
+                                    s.expanded_change_cards.remove(&expand_key);
+                                } else {
+                                    s.expanded_change_cards.insert(expand_key.clone());
+                                }
+                            })
+                            .child(
+                                text(format!("{file_count} {noun} changed {chev}")).font(type_::LABEL).color(k.c.text_muted),
+                            );
+                        let mut card = col().key(format!("msg-{i}-change-card"))
+                            .gap(0.0)
+                            .child(
+                                row().key(format!("msg-{i}-change-head"))
+                                    .h(20.0)
+                                    .items_center()
+                                    .gap(6.0)
+                                    .child(rune::icon(&rune_theme_opencode::icons::FILE_DOCUMENT, 11.0).color(k.c.text_muted))
+                                    .child(count_el)
+                                    .child(text("·").font(type_::LABEL).color(k.c.text_faint))
+                                    .child(undo_el),
+                            );
+                        if expanded {
+                            for (fi, (path, adds, dels)) in files.iter().enumerate().take(12) {
+                                let mut line = row().key(format!("msg-{i}-file-{fi}"))
+                                    .h(16.0)
+                                    .items_center()
+                                    .gap(6.0)
+                                    .pl(17.0)
+                                    .child(
+                                        text(path.clone()).font(type_::LABEL).color(k.c.text_base).truncate(),
+                                    );
+                                if *adds > 0 {
+                                    line = line.child(text(format!("+{adds}")).font(type_::LABEL).color(k.c.text_muted));
+                                }
+                                if *dels > 0 {
+                                    line = line.child(text(format!("-{dels}")).font(type_::LABEL).color(k.c.text_faint));
+                                }
+                                card = card.child(line);
+                            }
+                            if files.len() > 12 {
+                                card = card.child(
+                                    row().key(format!("msg-{i}-file-more"))
+                                        .h(16.0)
+                                        .pl(17.0)
+                                        .child(
+                                            text(format!("… {} more", files.len() - 12)).font(type_::LABEL).color(k.c.text_faint),
+                                        ),
+                                );
+                            }
+                        }
+                        list = list.child(card);
                     }
                 }
             }
