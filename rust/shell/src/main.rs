@@ -235,6 +235,7 @@ mod state {
         pub undo_files_confirm: Option<String>,
         pub change_diff: Option<(String, String)>,
         pub pending_approvals: Vec<(String, String, bool)>,
+        pub pending_inputs: Vec<(String, String, String, Vec<String>)>,
         pub rename_thread: Option<String>,
         pub rename_input: TextEdit,
         pub tools_overflow_open: bool,
@@ -576,6 +577,7 @@ mod state {
             undo_files_confirm: None,
             change_diff: None,
             pending_approvals: Vec::new(),
+            pending_inputs: Vec::new(),
             rename_thread: None,
             rename_input: TextEdit::default(),
             tools_overflow_open: false,
@@ -860,6 +862,60 @@ mod state {
             }
         }
         s.pending_approvals = pending_approvals;
+        // user-input cards: same matching against pendingInteractions, but
+        // the payload carries structured questions. The shell renders the
+        // common single-question single-select case as option buttons.
+        let pending_input_ids: std::collections::HashSet<String> = detail
+            .get("thread")
+            .and_then(|t| t.get("pendingInteractions"))
+            .and_then(Value::as_array)
+            .map(|rows| {
+                rows.iter()
+                    .filter(|r| r.get("kind").and_then(Value::as_str) == Some("userInput"))
+                    .filter_map(|r| r.get("requestId").and_then(Value::as_str).map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut pending_inputs: Vec<(String, String, String, Vec<String>)> = Vec::new();
+        if let Some(acts) = detail
+            .get("thread")
+            .and_then(|t| t.get("activities"))
+            .and_then(Value::as_array)
+        {
+            for a in acts {
+                if a.get("kind").and_then(Value::as_str) != Some("user-input.requested") {
+                    continue;
+                }
+                let pl = a.get("payload").cloned().unwrap_or(serde_json::json!({}));
+                let rid = pl.get("requestId").and_then(Value::as_str).unwrap_or("").to_string();
+                if rid.is_empty() || !pending_input_ids.contains(&rid) {
+                    continue;
+                }
+                let questions = pl.get("questions").and_then(Value::as_array).cloned().unwrap_or_default();
+                if questions.len() != 1 {
+                    continue;
+                }
+                let q = &questions[0];
+                if q.get("multiSelect").and_then(Value::as_bool).unwrap_or(false) {
+                    continue;
+                }
+                let qid = q.get("id").and_then(Value::as_str).unwrap_or("q").to_string();
+                let qtext = q.get("question").and_then(Value::as_str).unwrap_or("Input requested").to_string();
+                let options: Vec<String> = q
+                    .get("options")
+                    .and_then(Value::as_array)
+                    .map(|os| {
+                        os.iter()
+                            .filter_map(|o| o.get("label").and_then(Value::as_str).map(str::to_string))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if !options.is_empty() {
+                    pending_inputs.push((rid, qid, qtext, options));
+                }
+            }
+        }
+        s.pending_inputs = pending_inputs;
         // visual.shown activities: keep any spec already fetched, merge by id.
         if let Some(acts) = detail
             .get("thread")
@@ -3235,6 +3291,51 @@ fn transcript(s: &ShellState, k: &Kit, _win_h: f32) -> El {
                 .fill(k.c.layer_01)
                 .child(
                     text(format!("Approval: {label}")).font(type_::LABEL).color(k.c.text_base).wrap(),
+                )
+                .child(buttons),
+        );
+    }
+    for (ii, (rid, qid, qtext, options)) in s.pending_inputs.clone().iter().enumerate() {
+        let mut buttons = row().key(format!("input-{ii}-buttons"))
+            .gap(8.0)
+            .items_center();
+        for (oi, label) in options.iter().enumerate() {
+            let rid_o = rid.clone();
+            let qid_o = qid.clone();
+            let label_o = label.clone();
+            let thread_id_o = s.selected_thread.clone().unwrap_or_default();
+            buttons = buttons.child(
+                el().key(format!("input-{ii}-opt-{oi}"))
+                    .role("button")
+                    .label(label.clone())
+                    .on_press(move |s: &mut crate::state::ShellState| {
+                        if !thread_id_o.is_empty() {
+                            crate::commands::send(crate::commands::ShellCommand::RespondUserInput(
+                                thread_id_o.clone(),
+                                rid_o.clone(),
+                                serde_json::json!({ qid_o.clone(): label_o.clone() }),
+                            ));
+                            s.status = "Responding…".into();
+                        }
+                    })
+                    .child(
+                        el().px(8.0).py(2.0).radius(6.0).border(1.0, k.c.border_base)
+                            .child(text(label.clone()).font(type_::LABEL).color(k.c.text_base)),
+                    ),
+            );
+        }
+        list = list.child(
+            col().key(format!("input-{ii}"))
+                .w_full()
+                .max_w(588.0)
+                .gap(6.0)
+                .px(12.0)
+                .py(8.0)
+                .radius(12.0)
+                .border(1.0, k.c.border_base)
+                .fill(k.c.layer_01)
+                .child(
+                    text(qtext.clone()).font(type_::LABEL).color(k.c.text_base).wrap(),
                 )
                 .child(buttons),
         );
