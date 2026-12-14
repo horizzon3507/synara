@@ -235,7 +235,8 @@ mod state {
         pub undo_files_confirm: Option<String>,
         pub change_diff: Option<(String, String)>,
         pub pending_approvals: Vec<(String, String, bool)>,
-        pub pending_inputs: Vec<(String, String, String, Vec<String>)>,
+        pub pending_inputs: Vec<(String, Vec<(String, String, Vec<String>)>)>,
+        pub input_answers: std::collections::HashMap<(String, String), String>,
         pub rename_thread: Option<String>,
         pub rename_input: TextEdit,
         pub tools_overflow_open: bool,
@@ -578,6 +579,7 @@ mod state {
             change_diff: None,
             pending_approvals: Vec::new(),
             pending_inputs: Vec::new(),
+            input_answers: std::collections::HashMap::new(),
             rename_thread: None,
             rename_input: TextEdit::default(),
             tools_overflow_open: false,
@@ -876,7 +878,7 @@ mod state {
                     .collect()
             })
             .unwrap_or_default();
-        let mut pending_inputs: Vec<(String, String, String, Vec<String>)> = Vec::new();
+        let mut pending_inputs: Vec<(String, Vec<(String, String, Vec<String>)>)> = Vec::new();
         if let Some(acts) = detail
             .get("thread")
             .and_then(|t| t.get("activities"))
@@ -892,26 +894,35 @@ mod state {
                     continue;
                 }
                 let questions = pl.get("questions").and_then(Value::as_array).cloned().unwrap_or_default();
-                if questions.len() != 1 {
-                    continue;
+                // Render any request whose questions are all single-select:
+                // each question's options answer independently and the card
+                // submits once every question has a pick.
+                let mut parsed: Vec<(String, String, Vec<String>)> = Vec::new();
+                let mut supported = !questions.is_empty();
+                for q in &questions {
+                    if q.get("multiSelect").and_then(Value::as_bool).unwrap_or(false) {
+                        supported = false;
+                        break;
+                    }
+                    let qid = q.get("id").and_then(Value::as_str).unwrap_or("q").to_string();
+                    let qtext = q.get("question").and_then(Value::as_str).unwrap_or("Input requested").to_string();
+                    let options: Vec<String> = q
+                        .get("options")
+                        .and_then(Value::as_array)
+                        .map(|os| {
+                            os.iter()
+                                .filter_map(|o| o.get("label").and_then(Value::as_str).map(str::to_string))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    if options.is_empty() {
+                        supported = false;
+                        break;
+                    }
+                    parsed.push((qid, qtext, options));
                 }
-                let q = &questions[0];
-                if q.get("multiSelect").and_then(Value::as_bool).unwrap_or(false) {
-                    continue;
-                }
-                let qid = q.get("id").and_then(Value::as_str).unwrap_or("q").to_string();
-                let qtext = q.get("question").and_then(Value::as_str).unwrap_or("Input requested").to_string();
-                let options: Vec<String> = q
-                    .get("options")
-                    .and_then(Value::as_array)
-                    .map(|os| {
-                        os.iter()
-                            .filter_map(|o| o.get("label").and_then(Value::as_str).map(str::to_string))
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                if !options.is_empty() {
-                    pending_inputs.push((rid, qid, qtext, options));
+                if supported {
+                    pending_inputs.push((rid, parsed));
                 }
             }
         }
@@ -3295,50 +3306,84 @@ fn transcript(s: &ShellState, k: &Kit, _win_h: f32) -> El {
                 .child(buttons),
         );
     }
-    for (ii, (rid, qid, qtext, options)) in s.pending_inputs.clone().iter().enumerate() {
-        let mut buttons = row().key(format!("input-{ii}-buttons"))
-            .gap(8.0)
-            .items_center();
-        for (oi, label) in options.iter().enumerate() {
-            let rid_o = rid.clone();
-            let qid_o = qid.clone();
-            let label_o = label.clone();
-            let thread_id_o = s.selected_thread.clone().unwrap_or_default();
-            buttons = buttons.child(
-                el().key(format!("input-{ii}-opt-{oi}"))
-                    .role("button")
-                    .label(label.clone())
-                    .on_press(move |s: &mut crate::state::ShellState| {
-                        if !thread_id_o.is_empty() {
-                            crate::commands::send(crate::commands::ShellCommand::RespondUserInput(
-                                thread_id_o.clone(),
-                                rid_o.clone(),
-                                serde_json::json!({ qid_o.clone(): label_o.clone() }),
-                            ));
-                            s.status = "Responding…".into();
-                        }
-                    })
+    for (ii, (rid, questions)) in s.pending_inputs.clone().iter().enumerate() {
+        let mut card = col().key(format!("input-{ii}"))
+            .w_full()
+            .max_w(588.0)
+            .gap(6.0)
+            .px(12.0)
+            .py(8.0)
+            .radius(12.0)
+            .border(1.0, k.c.border_base)
+            .fill(k.c.layer_01);
+        let mut answered = 0usize;
+        for (qi, (qid, qtext, options)) in questions.iter().enumerate() {
+            let pick = s.input_answers.get(&(rid.clone(), qid.clone())).cloned();
+            if pick.is_some() {
+                answered += 1;
+            }
+            let mut opts = row().key(format!("input-{ii}-q{qi}-opts"))
+                .gap(8.0)
+                .items_center();
+            for (oi, label) in options.iter().enumerate() {
+                let rid_o = rid.clone();
+                let qid_o = qid.clone();
+                let label_o = label.clone();
+                let thread_id_o = s.selected_thread.clone().unwrap_or_default();
+                let total = questions.len();
+                let selected = pick.as_deref() == Some(label.as_str());
+                opts = opts.child(
+                    el().key(format!("input-{ii}-q{qi}-opt-{oi}"))
+                        .role("button")
+                        .label(label.clone())
+                        .on_press(move |s: &mut crate::state::ShellState| {
+                            s.input_answers.insert((rid_o.clone(), qid_o.clone()), label_o.clone());
+                            // auto-submit when the final open question gets its pick
+                            let done = s.pending_inputs.iter()
+                                .find(|(r2, _)| r2 == &rid_o)
+                                .map(|(_, qs)| {
+                                    qs.iter().all(|(q2, _, _)| {
+                                        s.input_answers.contains_key(&(rid_o.clone(), q2.clone()))
+                                    })
+                                })
+                                .unwrap_or(false);
+                            let _ = total;
+                            if done && !thread_id_o.is_empty() {
+                                let answers: serde_json::Map<String, serde_json::Value> = s.input_answers.iter()
+                                    .filter(|((r2, _), _)| r2 == &rid_o)
+                                    .map(|((_, q2), a)| (q2.clone(), serde_json::Value::String(a.clone())))
+                                    .collect();
+                                crate::commands::send(crate::commands::ShellCommand::RespondUserInput(
+                                    thread_id_o.clone(),
+                                    rid_o.clone(),
+                                    serde_json::Value::Object(answers),
+                                ));
+                                s.input_answers.retain(|(r2, _), _| r2 != &rid_o);
+                                s.status = "Responding…".into();
+                            }
+                        })
+                        .child(
+                            el().px(8.0).py(2.0).radius(6.0).border(1.0, k.c.border_base)
+                                .fill(if selected { k.c.layer_02 } else { k.c.layer_01 })
+                                .child(text(label.clone()).font(type_::LABEL).color(if selected { k.c.text_strong } else { k.c.text_base })),
+                        ),
+                );
+            }
+            card = card.child(
+                col().key(format!("input-{ii}-q{qi}"))
+                    .gap(4.0)
                     .child(
-                        el().px(8.0).py(2.0).radius(6.0).border(1.0, k.c.border_base)
-                            .child(text(label.clone()).font(type_::LABEL).color(k.c.text_base)),
-                    ),
+                        text(qtext.clone()).font(type_::LABEL).color(k.c.text_base).wrap(),
+                    )
+                    .child(opts),
             );
         }
-        list = list.child(
-            col().key(format!("input-{ii}"))
-                .w_full()
-                .max_w(588.0)
-                .gap(6.0)
-                .px(12.0)
-                .py(8.0)
-                .radius(12.0)
-                .border(1.0, k.c.border_base)
-                .fill(k.c.layer_01)
-                .child(
-                    text(qtext.clone()).font(type_::LABEL).color(k.c.text_base).wrap(),
-                )
-                .child(buttons),
-        );
+        if questions.len() > 1 && answered < questions.len() {
+            card = card.child(
+                text(format!("{answered}/{} answered", questions.len())).font(type_::LABEL).color(k.c.text_faint),
+            );
+        }
+        list = list.child(card);
     }
     if s.working {
         // upstream: plain shimmering text, text-ui-lg font-medium muted — no icon prefix
