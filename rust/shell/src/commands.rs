@@ -39,7 +39,7 @@ pub enum ShellCommand {
     CreateTodo(String),
     ToggleTodo(String, bool),
     StopTurn,
-    RevertThread(String, i64),
+    RevertThread(String, i64, &'static str),
     ArchiveThread(String),
     PinThread(String, bool),
     DeleteThread(String),
@@ -837,13 +837,13 @@ pub fn start_executor(handle: AppHandle<ShellState>) {
                     });
                 }
                 ShellCommand::StopTurn => stop_turn(&client, &handle),
-                ShellCommand::RevertThread(thread_id, turn_count) => {
+                ShellCommand::RevertThread(thread_id, turn_count, scope) => {
                     let cmd = json!({
                         "type": "thread.checkpoint.revert",
                         "commandId": uuid(),
                         "threadId": thread_id,
                         "turnCount": turn_count,
-                        "scope": "thread",
+                        "scope": scope,
                         "createdAt": now_iso(),
                     });
                     let result = client.call_result("orchestration.dispatchCommand", cmd);

@@ -230,6 +230,8 @@ mod state {
         pub edit_target: Option<(String, String)>,
         pub edit_stashed_draft: Option<String>,
         pub turn_checkpoint_counts: std::collections::HashMap<String, i64>,
+        pub turn_change_files: std::collections::HashMap<String, (usize, i64)>,
+        pub undo_files_confirm: Option<String>,
         pub rename_thread: Option<String>,
         pub rename_input: TextEdit,
         pub tools_overflow_open: bool,
@@ -566,6 +568,8 @@ mod state {
             edit_target: None,
             edit_stashed_draft: None,
             turn_checkpoint_counts: std::collections::HashMap::new(),
+            turn_change_files: std::collections::HashMap::new(),
+            undo_files_confirm: None,
             rename_thread: None,
             rename_input: TextEdit::default(),
             tools_overflow_open: false,
@@ -614,6 +618,18 @@ mod state {
                 let count = turn.get("checkpointTurnCount").and_then(Value::as_i64);
                 if let (Some(turn_id), Some(count)) = (turn_id, count) {
                     s.turn_checkpoint_counts.insert(turn_id.to_string(), count);
+                    // change cards: upstream shows per-turn file change rows
+                    // once the checkpoint is ready and carries authored files.
+                    let file_count = turn
+                        .get("files")
+                        .and_then(Value::as_array)
+                        .map_or(0, |files| files.len());
+                    let ready = turn.get("status").and_then(Value::as_str) == Some("ready");
+                    if ready && file_count > 0 {
+                        s.turn_change_files.insert(turn_id.to_string(), (file_count, count));
+                    } else {
+                        s.turn_change_files.remove(turn_id);
+                    }
                 }
             }
         }
@@ -2802,6 +2818,7 @@ fn transcript(s: &ShellState, k: &Kit, _win_h: f32) -> El {
                                         crate::commands::ShellCommand::RevertThread(
                                             tid,
                                             (count - 1).max(0),
+                                            "thread",
                                         ),
                                     );
                                     s.status = "Reverting checkpoint…".into();
@@ -2896,6 +2913,60 @@ fn transcript(s: &ShellState, k: &Kit, _win_h: f32) -> El {
                     .child(crate::visuals::render_assistant_content(&m.body, &s.visuals, &format!("msg-{i}"), s, k))
                     .child(actions),
             );
+            // change card: after the LAST assistant message of a settled
+            // turn with authored checkpoint files, show the upstream-style
+            // "N files changed" row with a files-scoped undo action.
+            let last_of_turn = m.turn_id.as_ref().is_some_and(|tid| {
+                !s.messages[i + 1..].iter().any(|n| n.turn_id.as_ref() == Some(tid) && n.role == "assistant")
+            });
+            if last_of_turn && !(s.working && i + 1 == s.messages.len()) {
+                if let Some(turn_id) = m.turn_id.clone() {
+                    if let Some((file_count, count)) = s.turn_change_files.get(&turn_id).copied() {
+                        let armed = s.undo_files_confirm.as_deref() == Some(turn_id.as_str());
+                        let label = if armed {
+                            "Confirm undo".to_string()
+                        } else {
+                            "Undo".to_string()
+                        };
+                        let noun = if file_count == 1 { "file" } else { "files" };
+                        let tid2 = turn_id.clone();
+                        let thread_id2 = s.selected_thread.clone().unwrap_or_default();
+                        let undo_el = el().key(format!("msg-{i}-undo-files"))
+                            .role("button")
+                            .label(if armed { format!("Confirm undo of {file_count} {noun}") } else { format!("Undo changes to {file_count} {noun}") })
+                            .on_press(move |s: &mut crate::state::ShellState| {
+                                if s.undo_files_confirm.as_deref() == Some(tid2.as_str()) {
+                                    s.undo_files_confirm = None;
+                                    if !thread_id2.is_empty() {
+                                        crate::commands::send(crate::commands::ShellCommand::RevertThread(
+                                            thread_id2.clone(),
+                                            count,
+                                            "files",
+                                        ));
+                                        s.status = "Undoing file changes…".into();
+                                    }
+                                } else {
+                                    s.undo_files_confirm = Some(tid2.clone());
+                                }
+                            })
+                            .child(
+                                text(label).font(type_::LABEL).color(if armed { k.c.text_strong } else { k.c.text_muted }),
+                            );
+                        list = list.child(
+                            row().key(format!("msg-{i}-change-card"))
+                                .h(20.0)
+                                .items_center()
+                                .gap(6.0)
+                                .child(rune::icon(&rune_theme_opencode::icons::FILE_DOCUMENT, 11.0).color(k.c.text_muted))
+                                .child(
+                                    text(format!("{file_count} {noun} changed")).font(type_::LABEL).color(k.c.text_muted),
+                                )
+                                .child(text("·").font(type_::LABEL).color(k.c.text_faint))
+                                .child(undo_el),
+                        );
+                    }
+                }
+            }
         }
     }
     if tool_idx < s.tools.len() {
