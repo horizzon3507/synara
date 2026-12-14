@@ -234,6 +234,7 @@ mod state {
         pub expanded_change_cards: std::collections::HashSet<String>,
         pub undo_files_confirm: Option<String>,
         pub change_diff: Option<(String, String)>,
+        pub pending_approvals: Vec<(String, String, bool)>,
         pub rename_thread: Option<String>,
         pub rename_input: TextEdit,
         pub tools_overflow_open: bool,
@@ -574,6 +575,7 @@ mod state {
             expanded_change_cards: std::collections::HashSet::new(),
             undo_files_confirm: None,
             change_diff: None,
+            pending_approvals: Vec::new(),
             rename_thread: None,
             rename_input: TextEdit::default(),
             tools_overflow_open: false,
@@ -818,6 +820,46 @@ mod state {
         }
         tools.sort_by(|a, b| a.created_at.cmp(&b.created_at));
         s.tools = tools;
+        // approval cards: upstream renders pending approval requests as
+        // inline actionable cards. Match approval.requested activities to the
+        // interactions still pending in the snapshot.
+        let pending_ids: std::collections::HashSet<String> = detail
+            .get("thread")
+            .and_then(|t| t.get("pendingInteractions"))
+            .and_then(Value::as_array)
+            .map(|rows| {
+                rows.iter()
+                    .filter(|r| r.get("kind").and_then(Value::as_str) == Some("approval"))
+                    .filter_map(|r| r.get("requestId").and_then(Value::as_str).map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut pending_approvals: Vec<(String, String, bool)> = Vec::new();
+        if let Some(acts) = detail
+            .get("thread")
+            .and_then(|t| t.get("activities"))
+            .and_then(Value::as_array)
+        {
+            for a in acts {
+                if a.get("kind").and_then(Value::as_str) != Some("approval.requested") {
+                    continue;
+                }
+                let pl = a.get("payload").cloned().unwrap_or(serde_json::json!({}));
+                let rid = pl.get("requestId").and_then(Value::as_str).unwrap_or("").to_string();
+                if rid.is_empty() || !pending_ids.contains(&rid) {
+                    continue;
+                }
+                let label = pl
+                    .get("detail")
+                    .and_then(Value::as_str)
+                    .or_else(|| pl.get("toolName").and_then(Value::as_str))
+                    .unwrap_or("Approval requested")
+                    .to_string();
+                let session = pl.get("sessionApprovalAvailable").and_then(Value::as_bool).unwrap_or(false);
+                pending_approvals.push((rid, label, session));
+            }
+        }
+        s.pending_approvals = pending_approvals;
         // visual.shown activities: keep any spec already fetched, merge by id.
         if let Some(acts) = detail
             .get("thread")
@@ -3107,6 +3149,95 @@ fn transcript(s: &ShellState, k: &Kit, _win_h: f32) -> El {
     if tool_idx < s.tools.len() {
         let batch: Vec<usize> = (tool_idx..s.tools.len()).collect();
         list = emit_tool_batch(list, s, k, &batch);
+    }
+    for (ai, (rid, label, session_ok)) in s.pending_approvals.clone().iter().enumerate() {
+        let thread_id_a = s.selected_thread.clone().unwrap_or_default();
+        let rid_allow = rid.clone();
+        let rid_always = rid.clone();
+        let rid_deny = rid.clone();
+        let respond = move |s: &mut crate::state::ShellState, rid: String, decision: &str| {
+            if !thread_id_a.is_empty() {
+                crate::commands::send(crate::commands::ShellCommand::RespondApproval(
+                    thread_id_a.clone(),
+                    rid,
+                    decision.to_string(),
+                ));
+                s.status = "Responding…".into();
+            }
+        };
+        let mut respond = respond;
+        let r1 = rid_allow.clone();
+        let allow = el().key(format!("approval-{ai}-allow"))
+            .role("button")
+            .label("Allow")
+            .on_press(move |s: &mut crate::state::ShellState| respond(s, r1.clone(), "accept"))
+            .child(
+                el().px(8.0).py(2.0).radius(6.0).border(1.0, k.c.border_base)
+                    .child(text("Allow").font(type_::LABEL).color(k.c.text_base)),
+            );
+        let r2 = rid_deny.clone();
+        let mut respond2 = move |s: &mut crate::state::ShellState, rid: String, decision: &str| {
+            let thread_id_a = s.selected_thread.clone().unwrap_or_default();
+            if !thread_id_a.is_empty() {
+                crate::commands::send(crate::commands::ShellCommand::RespondApproval(
+                    thread_id_a,
+                    rid,
+                    decision.to_string(),
+                ));
+                s.status = "Responding…".into();
+            }
+        };
+        let deny = el().key(format!("approval-{ai}-deny"))
+            .role("button")
+            .label("Deny")
+            .on_press(move |s: &mut crate::state::ShellState| respond2(s, r2.clone(), "decline"))
+            .child(
+                el().px(8.0).py(2.0).radius(6.0)
+                    .child(text("Deny").font(type_::LABEL).color(k.c.text_muted)),
+            );
+        let mut buttons = row().key(format!("approval-{ai}-buttons"))
+            .gap(8.0)
+            .items_center()
+            .child(allow);
+        if *session_ok {
+            let r3 = rid_always.clone();
+            let thread_id_a3 = s.selected_thread.clone().unwrap_or_default();
+            buttons = buttons.child(
+                el().key(format!("approval-{ai}-always"))
+                    .role("button")
+                    .label("Always allow")
+                    .on_press(move |s: &mut crate::state::ShellState| {
+                        if !thread_id_a3.is_empty() {
+                            crate::commands::send(crate::commands::ShellCommand::RespondApproval(
+                                thread_id_a3.clone(),
+                                r3.clone(),
+                                "acceptForSession".to_string(),
+                            ));
+                            s.status = "Responding…".into();
+                        }
+                    })
+                    .child(
+                        el().px(8.0).py(2.0).radius(6.0).border(1.0, k.c.border_base)
+                            .child(text("Always").font(type_::LABEL).color(k.c.text_base)),
+                    ),
+            );
+        }
+        buttons = buttons.child(deny);
+        list = list.child(
+            col().key(format!("approval-{ai}"))
+                .w_full()
+                .max_w(588.0)
+                .gap(6.0)
+                .px(12.0)
+                .py(8.0)
+                .radius(12.0)
+                .border(1.0, k.c.border_base)
+                .fill(k.c.layer_01)
+                .child(
+                    text(format!("Approval: {label}")).font(type_::LABEL).color(k.c.text_base).wrap(),
+                )
+                .child(buttons),
+        );
     }
     if s.working {
         // upstream: plain shimmering text, text-ui-lg font-medium muted — no icon prefix

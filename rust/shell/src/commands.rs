@@ -41,6 +41,7 @@ pub enum ShellCommand {
     StopTurn,
     RevertThread(String, i64, &'static str),
     LoadTurnDiff(String, i64, i64, String),
+    RespondApproval(String, String, String),
     ArchiveThread(String),
     PinThread(String, bool),
     DeleteThread(String),
@@ -879,6 +880,22 @@ pub fn start_executor(handle: AppHandle<ShellState>) {
                             s.change_diff = Some((key, diff));
                         }
                     });
+                }
+                ShellCommand::RespondApproval(thread_id, request_id, decision) => {
+                    let cmd = json!({
+                        "type": "thread.approval.respond",
+                        "commandId": uuid(),
+                        "threadId": thread_id,
+                        "requestId": request_id,
+                        "decision": decision,
+                        "createdAt": now_iso(),
+                    });
+                    if let Err(e) = client.call_result("orchestration.dispatchCommand", cmd) {
+                        let msg = format!("approval response failed: {e}");
+                        handle.update(move |s, _tx| {
+                            s.status = msg;
+                        });
+                    }
                 }
                 ShellCommand::RenameThread(tid, title) => {
                     let cmd = json!({

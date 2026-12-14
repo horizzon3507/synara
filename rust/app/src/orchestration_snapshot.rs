@@ -403,6 +403,33 @@ fn load_threads(conn: &Connection) -> Vec<Value> {
         };
         tobj.insert("session".into(), session);
 
+        // Pending approval/user-input interactions: the shell renders inline
+        // action cards for these, matched to approval.requested activities
+        // by requestId. Resolved rows (confirmed/deleted) drop out here so a
+        // card stops being actionable immediately after a decision.
+        let pending_interactions: Vec<Value> = {
+            let mut st = conn
+                .prepare(
+                    "SELECT request_id, interaction_kind FROM projection_pending_interactions \
+                     WHERE thread_id = ?1 AND status = 'pending' ORDER BY created_at",
+                )
+                .ok()
+                .and_then(|mut st| {
+                    let rows = st
+                        .query_map(rusqlite::params![tid], |r| {
+                            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                        })
+                        .ok()?;
+                    Some(rows.flatten().collect::<Vec<_>>())
+                })
+                .unwrap_or_default();
+            let _ = &mut st;
+            st.into_iter()
+                .map(|(request_id, kind)| json!({"requestId": request_id, "kind": kind}))
+                .collect()
+        };
+        tobj.insert("pendingInteractions".into(), json!(pending_interactions));
+
         let turns = load_turn_objects(conn, &tid);
         tobj.insert("checkpoints".into(), json!(load_checkpoints(&turns)));
         let latest = latest_turn_id
