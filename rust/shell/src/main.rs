@@ -233,6 +233,7 @@ mod state {
         pub turn_change_files: std::collections::HashMap<String, (Vec<(String, i64, i64)>, i64)>,
         pub expanded_change_cards: std::collections::HashSet<String>,
         pub undo_files_confirm: Option<String>,
+        pub change_diff: Option<(String, String)>,
         pub rename_thread: Option<String>,
         pub rename_input: TextEdit,
         pub tools_overflow_open: bool,
@@ -572,6 +573,7 @@ mod state {
             turn_change_files: std::collections::HashMap::new(),
             expanded_change_cards: std::collections::HashSet::new(),
             undo_files_confirm: None,
+            change_diff: None,
             rename_thread: None,
             rename_input: TextEdit::default(),
             tools_overflow_open: false,
@@ -2373,6 +2375,26 @@ fn tool_group_verb(kind: &str, n: usize) -> String {
     }
 }
 
+/// Pull one path's section out of a multi-file unified diff.
+fn file_diff_section(diff: &str, path: &str) -> String {
+    let mut out = String::new();
+    let mut in_section = false;
+    for line in diff.lines() {
+        if line.starts_with("diff --git ") {
+            if in_section {
+                break;
+            }
+            in_section = line.contains(&format!(" b/{path}"));
+            continue;
+        }
+        if in_section {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    out.trim_end().to_string()
+}
+
 fn emit_tool_batch(mut list: El, s: &crate::state::ShellState, k: &Kit, batch: &[usize]) -> El {
     // upstream groups consecutive same-kind tools into one collapsible row
     // ("Ran 3 commands >"); singletons render as individual rows.
@@ -2996,21 +3018,67 @@ fn transcript(s: &ShellState, k: &Kit, _win_h: f32) -> El {
                             );
                         if expanded {
                             for (fi, (path, adds, dels)) in files.iter().enumerate().take(12) {
-                                let mut line = row().key(format!("msg-{i}-file-{fi}"))
-                                    .h(16.0)
-                                    .items_center()
-                                    .gap(6.0)
-                                    .pl(17.0)
-                                    .child(
-                                        text(path.clone()).font(type_::LABEL).color(k.c.text_base).truncate(),
-                                    );
+                                let diff_key = format!("{turn_id}:{path}");
+                                let diff_open = s.change_diff.as_ref().is_some_and(|(k2, _)| k2 == &diff_key);
+                                let dk = diff_key.clone();
+                                let thread_id3 = s.selected_thread.clone().unwrap_or_default();
+                                let from_turn = count - 1;
+                                let mut stats = col().key(format!("msg-{i}-file-{fi}-stats"))
+                                    .gap(0.0);
                                 if *adds > 0 {
-                                    line = line.child(text(format!("+{adds}")).font(type_::LABEL).color(k.c.text_muted));
+                                    stats = stats.child(text(format!("+{adds}")).font(type_::LABEL).color(k.c.text_muted));
                                 }
                                 if *dels > 0 {
-                                    line = line.child(text(format!("-{dels}")).font(type_::LABEL).color(k.c.text_faint));
+                                    stats = stats.child(text(format!("-{dels}")).font(type_::LABEL).color(k.c.text_faint));
                                 }
-                                card = card.child(line);
+                                let mut file_block = col().key(format!("msg-{i}-file-{fi}"))
+                                    .gap(0.0)
+                                    .child(
+                                        el().key(format!("msg-{i}-file-{fi}-btn"))
+                                            .role("button")
+                                            .label(format!("Show diff for {path}"))
+                                            .on_press(move |s: &mut crate::state::ShellState| {
+                                                if s.change_diff.as_ref().is_some_and(|(k2, _)| k2 == &dk) {
+                                                    s.change_diff = None;
+                                                } else if !thread_id3.is_empty() {
+                                                    crate::commands::send(crate::commands::ShellCommand::LoadTurnDiff(
+                                                        thread_id3.clone(),
+                                                        from_turn,
+                                                        count,
+                                                        dk.clone(),
+                                                    ));
+                                                }
+                                            })
+                                            .child(
+                                                row().key(format!("msg-{i}-file-{fi}-row"))
+                                                    .h(16.0)
+                                                    .items_center()
+                                                    .gap(6.0)
+                                                    .pl(17.0)
+                                                    .child(
+                                                        text(path.clone()).font(type_::LABEL).color(if diff_open { k.c.text_strong } else { k.c.text_base }).truncate(),
+                                                    )
+                                                    .child(stats),
+                                            ),
+                                    );
+                                if diff_open {
+                                    if let Some((_, diff)) = s.change_diff.clone() {
+                                        let section = file_diff_section(&diff, path);
+                                        if !section.is_empty() {
+                                            let truncated = section.lines().count() > 60;
+                                            let body: String = section.lines().take(60).collect::<Vec<_>>().join("\n");
+                                            let body = if truncated { format!("{body}\n…") } else { body };
+                                            file_block = file_block.child(
+                                                el().key(format!("msg-{i}-file-{fi}-diff"))
+                                                    .pl(17.0)
+                                                    .child(
+                                                        text(body).font(type_::MONO_CAPTION).color(k.c.text_muted).wrap(),
+                                                    ),
+                                            );
+                                        }
+                                    }
+                                }
+                                card = card.child(file_block);
                             }
                             if files.len() > 12 {
                                 card = card.child(

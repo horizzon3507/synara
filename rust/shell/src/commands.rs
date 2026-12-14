@@ -40,6 +40,7 @@ pub enum ShellCommand {
     ToggleTodo(String, bool),
     StopTurn,
     RevertThread(String, i64, &'static str),
+    LoadTurnDiff(String, i64, i64, String),
     ArchiveThread(String),
     PinThread(String, bool),
     DeleteThread(String),
@@ -857,6 +858,27 @@ pub fn start_executor(handle: AppHandle<ShellState>) {
                             s.status = errmsg;
                         });
                     }
+                }
+                ShellCommand::LoadTurnDiff(thread_id, from_turn, to_turn, key) => {
+                    let result = client.call_result(
+                        "orchestration.getTurnDiff",
+                        json!({
+                            "threadId": thread_id,
+                            "fromTurnCount": from_turn,
+                            "toTurnCount": to_turn,
+                        }),
+                    );
+                    let diff = match result {
+                        Ok(Some(v)) => v.get("diff").and_then(Value::as_str).unwrap_or("").to_string(),
+                        _ => String::new(),
+                    };
+                    handle.update(move |s, _tx| {
+                        if diff.is_empty() {
+                            s.status = "No diff available for this turn".into();
+                        } else {
+                            s.change_diff = Some((key, diff));
+                        }
+                    });
                 }
                 ShellCommand::RenameThread(tid, title) => {
                     let cmd = json!({
