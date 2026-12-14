@@ -9590,11 +9590,32 @@ fn revert_complete(command: &Map<String, Value>) -> Result<Value, WsErr> {
     conn.execute_batch("PRAGMA busy_timeout = 5000;")
         .map_err(|e| err(e.to_string()))?;
     require_thread(&conn, &thread_id)?;
+    // Upstream #2690 selectRevertedTurnIds: capture the rolled-back turn
+    // identities before the pruning projection deletes them, including
+    // message-only turns whose rows never reached projection_turns.
+    let removed_turn_ids: Vec<String> = {
+        let mut st = conn
+            .prepare(
+                "SELECT turn_id FROM projection_turns \
+                 WHERE thread_id = ?1 AND turn_id IS NOT NULL \
+                 UNION \
+                 SELECT turn_id FROM projection_thread_messages \
+                 WHERE thread_id = ?1 AND turn_id IS NOT NULL \
+                 EXCEPT \
+                 SELECT turn_id FROM projection_turns \
+                 WHERE thread_id = ?1 AND checkpoint_turn_count <= ?2",
+            )
+            .map_err(|e| err(e.to_string()))?;
+        st.query_map(params![thread_id, turn_count], |r| r.get::<_, String>(0))
+            .map_err(|e| err(e.to_string()))?
+            .collect::<Result<_, _>>()
+            .map_err(|e| err(e.to_string()))?
+    };
     let reverted = out_event(
         "thread.reverted",
         &thread_id,
         &created_at,
-        json!({"threadId": thread_id, "turnCount": turn_count}),
+        json!({"threadId": thread_id, "turnCount": turn_count, "removedTurnIds": removed_turn_ids}),
     );
     let succ = revert_succeeded_activity(
         &command_id,
@@ -11151,6 +11172,30 @@ fn messages_import(command: &Map<String, Value>) -> Result<Value, WsErr> {
     Ok(json!({ "sequence": seq }))
 }
 
+/// Upstream #2690 `selectTurnRemoval`: was this turn rolled back by a
+/// revert, conversation rollback or edit-and-resend? The journal is the
+/// source of truth because the rollback can commit between a provider
+/// reading its position and dispatching the write — the projection row is
+/// already gone by then. Writes for removed turns must become no-ops or
+/// rolled-back replies return from the dead.
+fn turn_was_removed(conn: &Connection, thread_id: &str, turn_id: &str) -> bool {
+    conn.query_row(
+        "SELECT 1 FROM orchestration_events \
+         WHERE aggregate_kind = 'thread' AND stream_id = ?1 \
+           AND event_type IN ('thread.reverted','thread.conversation-rolled-back','thread.message-edit-resend-requested') \
+           AND (event_type = 'thread.reverted' OR event_type = 'thread.message-edit-resend-requested' \
+                OR json_extract(payload_json, '$.numTurns') > 0) \
+           AND EXISTS ( \
+             SELECT 1 FROM json_each(json_extract(payload_json, '$.removedTurnIds')) WHERE value = ?2 \
+           ) \
+         LIMIT 1",
+        params![thread_id, turn_id],
+        |r| r.get::<_, i64>(0),
+    )
+    .ok()
+    .is_some()
+}
+
 fn assistant_message_event(command: &Map<String, Value>, delta: bool) -> Result<Value, WsErr> {
     let command_id = s(command, "commandId").ok_or_else(|| err("missing commandId"))?;
     let thread_id = s(command, "threadId").ok_or_else(|| err("missing threadId"))?;
@@ -11183,6 +11228,13 @@ fn assistant_message_event(command: &Map<String, Value>, delta: bool) -> Result<
     let turn_id = existing_turn
         .or_else(|| s(command, "turnId"))
         .map_or(Value::Null, |v| json!(v));
+    // Upstream #2690: drop writes whose turn was rolled back instead of
+    // resurrecting the reply.
+    if let Some(turn_id_str) = turn_id.as_str() {
+        if turn_was_removed(&conn, &thread_id, turn_id_str) {
+            return Ok(json!({ "sequence": Value::Null, "dropped": true }));
+        }
+    }
     let mut payload = Map::new();
     payload.insert("threadId".into(), json!(thread_id));
     payload.insert("messageId".into(), json!(message_id));
