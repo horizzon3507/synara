@@ -1777,13 +1777,23 @@ fn send_message(
             }
         },
     };
-    let attachments = match upload_composer_attachments(client, &tid, &attachment_names) {
+    let mut attachments = match upload_composer_attachments(client, &tid, &attachment_names) {
         Ok(attachments) => attachments,
         Err(error) => {
             restore_composer_draft(handle, &text, &attachment_names, error);
             return;
         }
     };
+    // Attachments carried over from an edited queued follow-up: already
+    // uploaded server-side, so they join the new message without re-upload.
+    let carried: Vec<Value> = {
+        let (tx, rx) = channel();
+        handle.update(move |s, _tx| {
+            let _ = tx.send(std::mem::take(&mut s.carried_attachments));
+        });
+        rx.recv().unwrap_or_default()
+    };
+    attachments.extend(carried);
     let optimistic_attachments = attachments.clone();
     let plan_source: Option<(String, String)> = {
         let (tx, rx) = channel();

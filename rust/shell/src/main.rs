@@ -239,7 +239,8 @@ mod state {
         pub input_answers: std::collections::HashMap<(String, String), String>,
         pub input_multi: std::collections::HashMap<(String, String), Vec<String>>,
         pub pending_plans: Vec<(String, String)>,
-        pub queued_messages: Vec<(String, String)>,
+        pub queued_messages: Vec<(String, String, Vec<Value>)>,
+        pub carried_attachments: Vec<Value>,
         pub queue_paused_reason: Option<String>,
         pub plan_source: Option<(String, String)>,
         pub expanded_plans: std::collections::HashSet<String>,
@@ -589,6 +590,7 @@ mod state {
             input_multi: std::collections::HashMap::new(),
             pending_plans: Vec::new(),
             queued_messages: Vec::new(),
+            carried_attachments: Vec::new(),
             queue_paused_reason: None,
             plan_source: None,
             expanded_plans: std::collections::HashSet::new(),
@@ -963,7 +965,8 @@ mod state {
                     .filter_map(|r| {
                         let id = r.get("messageId").and_then(Value::as_str)?.to_string();
                         let text = r.get("text").and_then(Value::as_str).unwrap_or("").to_string();
-                        Some((id, text))
+                        let attachments = r.get("attachments").and_then(Value::as_array).cloned().unwrap_or_default();
+                        Some((id, text, attachments))
                     })
                     .collect()
             })

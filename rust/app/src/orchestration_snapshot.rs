@@ -522,7 +522,7 @@ fn load_threads(conn: &Connection) -> Vec<Value> {
         let queued_messages: Vec<Value> = {
             let mut st = conn
                 .prepare(
-                    "SELECT message_id, text, dispatch_mode, created_at FROM projection_thread_messages \
+                    "SELECT message_id, text, dispatch_mode, created_at, COALESCE(attachments_json, '[]') FROM projection_thread_messages \
                      WHERE thread_id = ?1 AND role = 'user' AND dispatch_mode IN ('queue', 'steer') \
                        AND starts_new_turn = 1 \
                        AND message_id NOT IN ( \
@@ -539,6 +539,7 @@ fn load_threads(conn: &Connection) -> Vec<Value> {
                                 r.get::<_, String>(1)?,
                                 r.get::<_, String>(2)?,
                                 r.get::<_, String>(3)?,
+                                r.get::<_, String>(4)?,
                             ))
                         })
                         .ok()?;
@@ -547,12 +548,13 @@ fn load_threads(conn: &Connection) -> Vec<Value> {
                 .unwrap_or_default();
             let _ = &mut st;
             st.into_iter()
-                .map(|(message_id, text, dispatch_mode, created_at)| {
+                .map(|(message_id, text, dispatch_mode, created_at, attachments_json)| {
                     json!({
                         "messageId": message_id,
                         "text": text,
                         "dispatchMode": dispatch_mode,
                         "createdAt": created_at,
+                        "attachments": serde_json::from_str::<Value>(&attachments_json).unwrap_or(Value::Array(vec![])),
                     })
                 })
                 .collect()

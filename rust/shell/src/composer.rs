@@ -846,13 +846,15 @@ pub fn composer_wrap(s: &ShellState, t: &Synara, pane_width: f32) -> El {
                     ),
             );
         }
-        for (qi, (mid, qtext)) in s.queued_messages.iter().enumerate() {
+        for (qi, (mid, qtext, qatts)) in s.queued_messages.iter().enumerate() {
             let preview: String = qtext.chars().take(120).collect();
             let mid_edit = mid.clone();
             let mid_cancel = mid.clone();
             let mid_steer = mid.clone();
             let text_edit = qtext.clone();
             let text_steer = qtext.clone();
+            let atts_edit = qatts.clone();
+            let atts_steer = qatts.clone();
             panel = panel.child(
                 row().key(format!("queued-{qi}"))
                     .w_full()
@@ -869,6 +871,7 @@ pub fn composer_wrap(s: &ShellState, t: &Synara, pane_width: f32) -> El {
                             .label("Steer the running turn with this follow-up")
                             .on_press(move |s: &mut ShellState| {
                                 if let Some(tid) = s.selected_thread.clone() {
+                                    s.carried_attachments = atts_steer.clone();
                                     crate::commands::send(crate::commands::ShellCommand::SteerQueuedTurn(
                                         tid, mid_steer.clone(), text_steer.clone(),
                                     ));
@@ -885,6 +888,11 @@ pub fn composer_wrap(s: &ShellState, t: &Synara, pane_width: f32) -> El {
                             .label("Edit queued follow-up")
                             .on_press(move |s: &mut ShellState| {
                                 if let Some(tid) = s.selected_thread.clone() {
+                                    // The queued copy's uploads ride along
+                                    // server-side: send_message appends them
+                                    // to the re-sent message instead of
+                                    // dropping them with the cancelled row.
+                                    s.carried_attachments = atts_edit.clone();
                                     crate::commands::send(crate::commands::ShellCommand::CancelQueuedTurn(
                                         tid, mid_edit.clone(), true, text_edit.clone(),
                                     ));
