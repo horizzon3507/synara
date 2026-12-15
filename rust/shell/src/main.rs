@@ -235,7 +235,7 @@ mod state {
         pub undo_files_confirm: Option<String>,
         pub change_diff: Option<(String, String)>,
         pub pending_approvals: Vec<(String, String, bool)>,
-        pub pending_inputs: Vec<(String, Vec<(String, String, Vec<String>, bool)>)>,
+        pub pending_inputs: Vec<(String, Vec<(String, String, Vec<String>, bool, bool)>)>,
         pub input_answers: std::collections::HashMap<(String, String), String>,
         pub input_multi: std::collections::HashMap<(String, String), Vec<String>>,
         pub pending_plans: Vec<(String, String)>,
@@ -890,7 +890,7 @@ mod state {
                     .collect()
             })
             .unwrap_or_default();
-        let mut pending_inputs: Vec<(String, Vec<(String, String, Vec<String>, bool)>)> = Vec::new();
+        let mut pending_inputs: Vec<(String, Vec<(String, String, Vec<String>, bool, bool)>)> = Vec::new();
         if let Some(acts) = detail
             .get("thread")
             .and_then(|t| t.get("activities"))
@@ -906,7 +906,7 @@ mod state {
                     continue;
                 }
                 let questions = pl.get("questions").and_then(Value::as_array).cloned().unwrap_or_default();
-                let mut parsed: Vec<(String, String, Vec<String>, bool)> = Vec::new();
+                let mut parsed: Vec<(String, String, Vec<String>, bool, bool)> = Vec::new();
                 let mut supported = !questions.is_empty();
                 for q in &questions {
                     let multi = q.get("multiSelect").and_then(Value::as_bool).unwrap_or(false);
@@ -925,7 +925,11 @@ mod state {
                         supported = false;
                         break;
                     }
-                    parsed.push((qid, qtext, options, multi));
+                    // Providers that do not emit the flag treat every
+                    // question as required; OpenCode marks optional fields
+                    // explicitly and accepts them unanswered.
+                    let required = q.get("required").and_then(Value::as_bool).unwrap_or(true);
+                    parsed.push((qid, qtext, options, multi, required));
                 }
                 if supported {
                     pending_inputs.push((rid, parsed));
@@ -3429,7 +3433,7 @@ fn transcript(s: &ShellState, k: &Kit, _win_h: f32) -> El {
         list = list.child(card);
     }
     for (ii, (rid, questions)) in s.pending_inputs.clone().iter().enumerate() {
-        let has_multi = questions.iter().any(|(_, _, _, m)| *m);
+        let has_multi = questions.iter().any(|(_, _, _, m, _)| *m);
         let mut card = col().key(format!("input-{ii}"))
             .w_full()
             .max_w(588.0)
@@ -3440,8 +3444,8 @@ fn transcript(s: &ShellState, k: &Kit, _win_h: f32) -> El {
             .border(1.0, k.c.border_base)
             .fill(k.c.layer_01);
         let mut single_answered = 0usize;
-        let single_total = questions.iter().filter(|(_, _, _, m)| !*m).count();
-        for (qi, (qid, qtext, options, multi)) in questions.iter().enumerate() {
+        let single_total = questions.iter().filter(|(_, _, _, m, _)| !*m).count();
+        for (qi, (qid, qtext, options, multi, _req)) in questions.iter().enumerate() {
             let single_pick = s.input_answers.get(&(rid.clone(), qid.clone())).cloned();
             if single_pick.is_some() {
                 single_answered += 1;
@@ -3483,7 +3487,7 @@ fn transcript(s: &ShellState, k: &Kit, _win_h: f32) -> El {
                             let all_single = s.pending_inputs.iter()
                                 .find(|(r2, _)| r2 == &rid_o)
                                 .map(|(_, qs)| {
-                                    qs.iter().all(|(q2, _, _, m2)| {
+                                    qs.iter().all(|(q2, _, _, m2, _rq)| {
                                         !*m2 && s.input_answers.contains_key(&(rid_o.clone(), q2.clone()))
                                     })
                                 })
@@ -3524,10 +3528,12 @@ fn transcript(s: &ShellState, k: &Kit, _win_h: f32) -> El {
             // Multi questions count as unanswered with zero picks: the
             // backend settles the request before validating, so submitting an
             // empty array would end the turn with no way to correct it.
+            // Only required questions gate submission: optional fields
+            // (OpenCode emits the flag explicitly) validly submit unanswered.
             let multi_answered = questions
                 .iter()
-                .filter(|(_, _, _, m)| *m)
-                .filter(|(qid, _, _, _)| {
+                .filter(|(_, _, _, m, rq)| *m && *rq)
+                .filter(|(qid, _, _, _, _)| {
                     !s.input_multi
                         .get(&(rid.clone(), qid.clone()))
                         .cloned()
@@ -3535,8 +3541,14 @@ fn transcript(s: &ShellState, k: &Kit, _win_h: f32) -> El {
                         .is_empty()
                 })
                 .count();
-            let multi_total = questions.iter().filter(|(_, _, _, m)| *m).count();
-            let ready = single_answered >= single_total && multi_answered >= multi_total;
+            let multi_required_total = questions.iter().filter(|(_, _, _, m, rq)| *m && *rq).count();
+            let single_answered_required = questions
+                .iter()
+                .filter(|(_, _, _, m, rq)| !*m && *rq)
+                .filter(|(qid, _, _, _, _)| s.input_answers.contains_key(&(rid.clone(), qid.clone())))
+                .count();
+            let single_required_total = questions.iter().filter(|(_, _, _, m, rq)| !*m && *rq).count();
+            let ready = single_answered_required >= single_required_total && multi_answered >= multi_required_total;
             let rid_s = rid.clone();
             let thread_id_s = s.selected_thread.clone().unwrap_or_default();
             card = card.child(
@@ -3549,7 +3561,7 @@ fn transcript(s: &ShellState, k: &Kit, _win_h: f32) -> El {
                         }
                         let mut answers = serde_json::Map::new();
                         if let Some((_, qs)) = s.pending_inputs.iter().find(|(r2, _)| r2 == &rid_s) {
-                            for (q2, _, _, m2) in qs {
+                            for (q2, _, _, m2, _r2) in qs {
                                 if *m2 {
                                     let picks = s.input_multi.get(&(rid_s.clone(), q2.clone())).cloned().unwrap_or_default();
                                     answers.insert(q2.clone(), serde_json::json!(picks));

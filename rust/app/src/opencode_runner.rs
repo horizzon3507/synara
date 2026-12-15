@@ -654,6 +654,7 @@ fn normalized_questions(form: &Value) -> Vec<Value> {
                     .or(field.get("title").and_then(Value::as_str))
                     .unwrap_or(key),
                 "options": options,
+                "required": field.get("required").and_then(Value::as_bool).unwrap_or(false),
             });
             if kind == "multiselect" {
                 q["multiSelect"] = json!(true);
