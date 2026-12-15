@@ -405,7 +405,14 @@ fn input_editor(s: &ShellState, t: &Synara, placeholder: &str, min_lines: usize,
                 let attachments = s.attachments.clone();
                 s.prompt = rune::TextEdit::new("");
                 s.attachments.clear();
-                crate::commands::send(crate::commands::ShellCommand::SendMessage(text, attachments));
+                // upstream follow-up behavior preference: with a live turn,
+                // Steer mode injects instead of queueing.
+                let cmd = if s.followup_steer && s.working {
+                    crate::commands::ShellCommand::SendMessageSteer(text, attachments)
+                } else {
+                    crate::commands::ShellCommand::SendMessage(text, attachments)
+                };
+                crate::commands::send(cmd);
             }
         });
     rune::auto_grow(field, min_lines, max_lines).grow(1.0)

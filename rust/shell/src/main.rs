@@ -259,6 +259,7 @@ mod state {
         pub starred: Vec<String>,
         pub picker_tab: String,
         pub working: bool,
+        pub followup_steer: bool,
         pub env_panel_open: bool,
         pub toasts: Vec<ToastRow>,
         pub seen_provider_toast_keys: std::collections::HashSet<String>,
@@ -609,6 +610,7 @@ mod state {
                 model_slug: String::new(),
                 picker_tab: "starred".to_string(),
                 working: false,
+                followup_steer: false,
                 env_panel_open: std::env::var("SYNARA_ENV_OPEN").is_ok(),
                 toasts: Vec::new(),
                 seen_provider_toast_keys: std::collections::HashSet::new(),
@@ -7284,7 +7286,7 @@ fn settings_surface(s: &ShellState, k: &Kit) -> El {
                                 .child(if s.settings_section == "alto" {
                                     settings_alto_body(s, k)
                                 } else {
-                                    settings_body(&s.settings_section, k, &s.providers_failed, &s.models, &s.settings_toggles, s.appearance_density, s.appearance_chat_width, s.dark_theme, &s.theme_mode, &s.provider_rows, &s.browser_engine, s.installed_plugins.len())
+                                    settings_body(&s.settings_section, k, &s.providers_failed, &s.models, &s.settings_toggles, s.appearance_density, s.appearance_chat_width, s.dark_theme, &s.theme_mode, &s.provider_rows, &s.browser_engine, s.installed_plugins.len(), s.followup_steer)
                                 }),
                         ),
                 ),
@@ -7429,6 +7431,48 @@ fn set_row_control(label: &str, caption: &str, control: &str, k: &Kit) -> El {
         .into()
 }
 
+fn followup_behavior_row(steer: bool, k: &Kit) -> El {
+    // Upstream follow-up behavior picker, wired: Queue (default) parks
+    // mid-turn sends in the server-side queue, Steer injects them into the
+    // live turn. Ctrl/Cmd+Enter fires the opposite behavior for one message.
+    let active = if steer { 1 } else { 0 };
+    let mut seg = row().key("srs-fu-c");
+    for (i, opt) in ["Queue", "Steer"].iter().enumerate() {
+        let on = i == active;
+        seg = seg.child(
+            el().key(format!("srs-fu-{opt}"))
+                .role("button")
+                .label(format!("Follow-up behavior: {opt}"))
+                .px(9.0)
+                .py(4.0)
+                .border(1.0, k.c.border_base)
+                .fill(if on { k.c.layer_03 } else { k.c.layer_01 })
+                .child(
+                    text(opt.to_string())
+                        .font(type_::LABEL)
+                        .color(if on { k.c.text_base } else { k.c.text_muted }),
+                )
+                .on_press(move |s: &mut ShellState| {
+                    s.followup_steer = i == 1;
+                }),
+        );
+    }
+    row().key("srs-fu")
+        .w_full()
+        .py(8.0)
+        .gap(12.0)
+        .items_center()
+        .child(
+            col().key("srs-fu-l")
+                .grow(1.0)
+                .gap(2.0)
+                .child(text("Follow-up behavior".to_string()).font(type_::LABEL).color(k.c.text_base))
+                .child(text("Choose whether messages sent during an active turn wait in the queue or steer the current run. Ctrl/Cmd+Enter uses the opposite behavior for one message.".to_string()).w(420.0).wrap().font(type_::MONO_CAPTION).color(k.c.text_muted)),
+        )
+        .child(seg)
+        .into()
+}
+
 fn set_row_segmented(label: &str, caption: &str, options: &[&str], active: usize, k: &Kit) -> El {
     // upstream segmented-control row: label+caption left, joined segments right.
     let mut seg = row().key(format!("srs-{label}-c"));
@@ -7560,7 +7604,7 @@ fn connectors_grid(k: &Kit) -> El {
 
 
 
-fn settings_body(section: &str, k: &Kit, s_providers_failed: &[String], s_models: &[crate::state::ModelOption], toggles: &std::collections::HashMap<String, bool>, s_appearance_density: usize, s_appearance_chat_width: usize, s_dark_theme: bool, s_theme_mode: &str, s_provider_rows: &[crate::state::ProviderRow], s_browser_engine: &str, s_installed_plugins_len: usize) -> El {
+fn settings_body(section: &str, k: &Kit, s_providers_failed: &[String], s_models: &[crate::state::ModelOption], toggles: &std::collections::HashMap<String, bool>, s_appearance_density: usize, s_appearance_chat_width: usize, s_dark_theme: bool, s_theme_mode: &str, s_provider_rows: &[crate::state::ProviderRow], s_browser_engine: &str, s_installed_plugins_len: usize, s_followup_steer: bool) -> El {
     // per-section content: rows rendered in upstream's label-left/control-right shape.
     match section {
         "appearance" => {
@@ -7989,7 +8033,7 @@ fn settings_body(section: &str, k: &Kit, s_providers_failed: &[String], s_models
             .gap(4.0)
             .child(set_subhead("Conversation", k))
             .child(set_card("sb-chats-conv", k, vec![
-                set_row_segmented("Follow-up behavior", "Choose whether messages sent during an active turn wait in the queue or steer the current run. Ctrl/Cmd+Enter uses the opposite behavior for one message.", &["Queue", "Steer"], 0, k),
+                followup_behavior_row(s_followup_steer, k),
                 set_row_segmented("Side chat expiry", "Expire a side chat after it sits idle, unviewed and not running, for this long. Expired side chats are read-only and unload their provider session.", &["1 hour", "24 hours", "Never"], 2, k),
                 set_row_control("Max title words", "Auto-generated thread titles use at most this many words. Titles you set yourself are not changed.", "6 words", k),
                 set_row_segmented("Enter while dictating", "Choose what Enter does while a voice note is recording: stop and transcribe into the composer, or stop and send the message once it is transcribed.", &["Stop", "Stop and send"], 0, k),
@@ -12401,7 +12445,14 @@ fn main() {
                 let attachments = s.attachments.clone();
                 s.prompt = rune::TextEdit::new("");
                 s.attachments.clear();
-                crate::commands::send(crate::commands::ShellCommand::SendMessageSteer(text, attachments));
+                // upstream: the chord fires the opposite of the configured
+                // follow-up behavior for this one message.
+                let cmd = if s.followup_steer {
+                    crate::commands::ShellCommand::SendMessage(text, attachments)
+                } else {
+                    crate::commands::ShellCommand::SendMessageSteer(text, attachments)
+                };
+                crate::commands::send(cmd);
                 return true;
             }
         }
