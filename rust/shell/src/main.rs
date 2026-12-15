@@ -12438,7 +12438,15 @@ fn main() {
         // the composed message into the live turn instead of queueing it.
         let steer_key = ev.key == rune::Key::Enter
             && (ev.mods.ctrl || (cfg!(target_os = "macos") && ev.mods.cmd));
-        if steer_key {
+        // The chord belongs to the chat composer: with a modal dialog open
+        // (create-project, rename, automation) focus sits in the dialog's own
+        // field, and firing here would send and clear the chat draft behind
+        // the user's back.
+        let modal_open = s.create_project_open
+            || s.rename_thread.is_some()
+            || s.automation_dialog_open
+            || s.picker_open;
+        if steer_key && !modal_open {
             let text = s.prompt.text.clone();
             let has_attachments = !s.attachments.is_empty();
             if (!text.trim().is_empty() || has_attachments) && s.working {
