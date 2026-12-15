@@ -2901,6 +2901,141 @@ fn run_turn(thread_id: &str, message_id: &str, text: &str, cwd: &str) -> Result<
                                     .insert(child_sid.to_string(), title.trim().to_string());
                             }
                         }
+                        // Root-session tool calls become command_execution
+                        // activities so the transcript shows what the agent
+                        // runs, like the Claude/Codex runners already do.
+                        // OpenCode never emitted them before, so tool work
+                        // was invisible outside approvals.
+                        let is_root = part_session.is_empty() || part_session == session_id.as_str();
+                        if is_root {
+                            let state = part.get("state").cloned().unwrap_or(Value::Null);
+                            let state_status = state
+                                .get("status")
+                                .and_then(Value::as_str)
+                                .unwrap_or("");
+                            let status = match state_status {
+                                "completed" => "completed",
+                                "error" => "failed",
+                                _ => "inProgress",
+                            };
+                            let tool_call_id = part
+                                .get("callID")
+                                .and_then(Value::as_str)
+                                .or_else(|| part.get("id").and_then(Value::as_str))
+                                .unwrap_or("");
+                            if !tool_call_id.is_empty() {
+                                let tool_name = part
+                                    .get("tool")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("tool");
+                                let input = state
+                                    .get("input")
+                                    .cloned()
+                                    .unwrap_or(Value::Null);
+                                let output = state
+                                    .get("output")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("")
+                                    .chars()
+                                    .take(4000)
+                                    .collect::<String>();
+                                // Upstream #2563: a bash/shell result that hands
+                                // the command to OpenCode's background shell is
+                                // "completed" in the protocol but the process
+                                // still runs. Keep the row live and settle it
+                                // when the reported pid exits.
+                                let meta2 = state.get("metadata").cloned().unwrap_or(Value::Null);
+                                let backgrounded = status == "completed"
+                                    && matches!(tool_name, "bash" | "shell")
+                                    && output.trim_start().starts_with("Command moved to the background");
+                                let pid = meta2
+                                    .get("pid")
+                                    .and_then(Value::as_i64)
+                                    .or_else(|| meta2.get("pid").and_then(Value::as_str).and_then(|p| p.parse().ok()));
+                                let status = if backgrounded && pid.is_some() { "inProgress" } else { status };
+                                let payload = json!({
+                                    "toolCallId": tool_call_id,
+                                    "toolName": tool_name,
+                                    "status": status,
+                                    "input": input,
+                                    "detail": output,
+                                });
+                                if backgrounded {
+                                    if let Some(pid) = pid {
+                                        let activity_id2 = format!("opencode-tool-{tool_call_id}");
+                                        let thread_id2 = thread_id.to_string();
+                                        let turn_id2 = turn_id.clone();
+                                        let input2 = input.clone();
+                                        let output2 = output.clone();
+                                        let tool_name2 = tool_name.to_string();
+                                        std::thread::spawn(move || {
+                                            // kill -0 probe; the process is
+                                            // gone when the probe fails.
+                                            loop {
+                                                let alive = Command::new("kill")
+                                                    .args(["-0", &pid.to_string()])
+                                                    .stdout(Stdio::null())
+                                                    .stderr(Stdio::null())
+                                                    .status()
+                                                    .map(|st| st.success())
+                                                    .unwrap_or(false);
+                                                if !alive {
+                                                    break;
+                                                }
+                                                std::thread::sleep(std::time::Duration::from_secs(2));
+                                            }
+                                            if let Ok(c) = open_state_rw() {
+                                                let _ = c.execute_batch("PRAGMA busy_timeout = 5000;");
+                                                let payload = json!({
+                                                    "toolCallId": activity_id2.strip_prefix("opencode-tool-").unwrap_or(""),
+                                                    "toolName": tool_name2,
+                                                    "status": "completed",
+                                                    "input": input2,
+                                                    "detail": output2,
+                                                });
+                                                let _ = crate::acp_runner::upsert_activity(
+                                                    &c,
+                                                    &activity_id2,
+                                                    &thread_id2,
+                                                    &turn_id2,
+                                                    "info",
+                                                    "command_execution",
+                                                    "Background command finished",
+                                                    &payload,
+                                                );
+                                            }
+                                        });
+                                    }
+                                }
+                                if let Ok(c) = open_state_rw() {
+                                    let _ = c.execute_batch("PRAGMA busy_timeout = 5000;");
+                                    let activity_id = format!("opencode-tool-{tool_call_id}");
+                                    let title = if tool_name == "bash" || tool_name == "shell" {
+                                        input
+                                            .get("command")
+                                            .and_then(Value::as_str)
+                                            .unwrap_or("Shell command")
+                                            .chars()
+                                            .take(80)
+                                            .collect::<String>()
+                                    } else {
+                                        tool_name.to_string()
+                                    };
+                                    if let Err(e) = crate::acp_runner::upsert_activity(
+                                        &c,
+                                        &activity_id,
+                                        thread_id,
+                                        &turn_id,
+                                        "info",
+                                        "command_execution",
+                                        &title,
+                                        &payload,
+                                    ) {
+                                        eprintln!("opencode_runner: tool activity: {}", e.0);
+                                    }
+                                }
+                            }
+                        }
                     } else if part_type == "text"
                         && !part_session.is_empty()
                         && part_session != session_id.as_str()
