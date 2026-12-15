@@ -3384,6 +3384,13 @@ fn transcript(s: &ShellState, k: &Kit, _win_h: f32) -> El {
                         return;
                     }
                     s.plan_source = Some((tid, pid_impl.clone()));
+                    // Implementing is an execution request: drop any edit in
+                    // progress (it would otherwise swallow this send into an
+                    // edit-and-resend rollback) and leave plan mode, or the
+                    // provider keeps planning instead of making changes.
+                    s.edit_target = None;
+                    s.edit_stashed_draft = None;
+                    s.interaction_mode = "default".into();
                     if s.prompt.text.trim().is_empty() {
                         s.prompt = rune::TextEdit::new("Implement this plan.".to_string());
                     }
