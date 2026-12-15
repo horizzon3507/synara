@@ -3559,9 +3559,13 @@ fn thread_turn_start(command: &Map<String, Value>) -> Result<Value, WsErr> {
                 "Proposed plan '{plan_id}' does not exist on thread '{src_thread}'."
             )));
         }
+        // Validate against the canonical plans projection every provider
+        // writes: activity kinds differ per provider (ACP journals
+        // `turn.proposed.completed`, Claude `proposed-plan.completed`), so an
+        // activity-kind lookup rejects plans Claude proposed.
         let plan_exists: bool = conn_v
             .query_row(
-                "SELECT COUNT(*) FROM projection_thread_activities                  WHERE thread_id = ?1 AND kind = 'turn.proposed.completed'                  AND json_extract(payload_json, '$.planId') = ?2",
+                "SELECT COUNT(*) FROM projection_thread_proposed_plans                  WHERE thread_id = ?1 AND plan_id = ?2",
                 params![src_thread, plan_id],
                 |r| r.get::<_, i64>(0),
             )
