@@ -44,6 +44,7 @@ pub enum ShellCommand {
     RespondApproval(String, String, String),
     RespondUserInput(String, String, Value),
     CancelQueuedTurn(String, String, bool, String),
+    SteerQueuedTurn(String, String, String),
     ArchiveThread(String),
     PinThread(String, bool),
     DeleteThread(String),
@@ -822,7 +823,7 @@ pub fn start_executor(handle: AppHandle<ShellState>) {
             s.transcript_visible_limit = 80;
                     });
                 }
-                ShellCommand::SendMessage(text, attachments) => send_message(&client, &handle, text, attachments),
+                ShellCommand::SendMessage(text, attachments) => send_message(&client, &handle, text, attachments, None),
                 ShellCommand::PrewarmDraft { thread_id, project_id, runtime_mode, model_selection } => {
                     let body = json!({
                         "threadId": thread_id,
@@ -897,6 +898,26 @@ pub fn start_executor(handle: AppHandle<ShellState>) {
                         handle.update(move |s, _tx| {
                             s.status = msg;
                         });
+                    }
+                }
+                ShellCommand::SteerQueuedTurn(thread_id, message_id, text) => {
+                    // upstream steer-on-queued-row: pull the message out of the
+                    // queue and re-dispatch it into the live turn as a steer.
+                    let cancel = json!({
+                        "type": "thread.queued-turn.cancel",
+                        "commandId": uuid(),
+                        "threadId": thread_id,
+                        "messageId": message_id,
+                        "createdAt": now_iso(),
+                    });
+                    match client.call_result("orchestration.dispatchCommand", cancel) {
+                        Ok(_) => send_message(&client, &handle, text, Vec::new(), Some("steer")),
+                        Err(e) => {
+                            let msg = format!("steer queued message failed: {e}");
+                            handle.update(move |s, _tx| {
+                                s.status = msg;
+                            });
+                        }
                     }
                 }
                 ShellCommand::CancelQueuedTurn(thread_id, message_id, edit, text) => {
@@ -1645,6 +1666,7 @@ fn send_message(
     handle: &AppHandle<ShellState>,
     text: String,
     attachment_names: Vec<String>,
+    dispatch_mode: Option<&str>,
 ) {
     if let Some(action) = parse_goal_slash_command(&text) {
         handle_goal_slash_message(client, handle, &text, &attachment_names, action);
@@ -1754,6 +1776,9 @@ fn send_message(
         "modelSelection": model_selection(handle),
         "createdAt": now_iso(),
     });
+    if let Some(mode) = dispatch_mode {
+        cmd["dispatchMode"] = json!(mode);
+    }
     if let Some((plan_tid, plan_id)) = plan_source {
         if plan_tid == tid {
             cmd["sourceProposedPlan"] = json!({"threadId": plan_tid, "planId": plan_id});

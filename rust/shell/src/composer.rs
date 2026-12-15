@@ -816,7 +816,9 @@ pub fn composer_wrap(s: &ShellState, t: &Synara, pane_width: f32) -> El {
             let preview: String = qtext.chars().take(120).collect();
             let mid_edit = mid.clone();
             let mid_cancel = mid.clone();
+            let mid_steer = mid.clone();
             let text_edit = qtext.clone();
+            let text_steer = qtext.clone();
             panel = panel.child(
                 row().key(format!("queued-{qi}"))
                     .w_full()
@@ -826,6 +828,22 @@ pub fn composer_wrap(s: &ShellState, t: &Synara, pane_width: f32) -> El {
                     .py(6.0)
                     .child(
                         text(preview).font(type_::LABEL).color(t.muted_foreground).wrap().grow(1.0),
+                    )
+                    .child(
+                        el().key(format!("queued-{qi}-steer"))
+                            .role("button")
+                            .label("Steer the running turn with this follow-up")
+                            .on_press(move |s: &mut ShellState| {
+                                if let Some(tid) = s.selected_thread.clone() {
+                                    crate::commands::send(crate::commands::ShellCommand::SteerQueuedTurn(
+                                        tid, mid_steer.clone(), text_steer.clone(),
+                                    ));
+                                }
+                            })
+                            .child(
+                                el().px(6.0).py(1.0).radius(5.0).border(1.0, t.border)
+                                    .child(text("Steer").font(type_::LABEL).color(t.foreground)),
+                            ),
                     )
                     .child(
                         el().key(format!("queued-{qi}-edit"))
