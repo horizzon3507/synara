@@ -12337,7 +12337,11 @@ fn main() {
                 // target would dispatch the next freshly typed message as an
                 // edit-and-resend, overwriting the original prompt and reply.
                 s.edit_target = None;
-                s.edit_stashed_draft = None;
+                // Abandoning the edit must not eat the draft the user had
+                // before entering it: restore the stash into the composer.
+                if let Some(stashed) = s.edit_stashed_draft.take() {
+                    s.prompt = rune::TextEdit::new(stashed);
+                }
                 return true;
             }
         }
