@@ -1160,7 +1160,6 @@ fn open_thread(client: &Arc<Client>, handle: &AppHandle<ShellState>, tid: String
     });
     let payload = json!({"threadId": tid});
     if let Some(detail) = client.call("orchestration.getThreadDetailSnapshot", payload.clone()) {
-        dump_detail_once(&detail);
         let tid2 = tid.clone();
         handle.update(move |s, _tx| {
             if s.selected_thread.as_deref() == Some(tid2.as_str()) {
@@ -1197,8 +1196,7 @@ fn open_thread(client: &Arc<Client>, handle: &AppHandle<ShellState>, tid: String
                 if let Some(detail) =
                     client.call("orchestration.getThreadDetailSnapshot", payload.clone())
                 {
-                    dump_detail_once(&detail);
-                    let tid4 = tid.to_string();
+                                let tid4 = tid.to_string();
                     handle.update(move |s, _tx| {
                         if s.selected_thread.as_deref() == Some(tid4.as_str()) {
                             crate::state::apply_thread_detail(s, &detail);
@@ -1778,12 +1776,6 @@ fn handle_thread_target(handle: &AppHandle<ShellState>) -> Option<String> {
         let _ = tx.send(s.selected_thread.clone());
     });
     rx.recv().ok().flatten()
-}
-
-fn dump_detail_once(detail: &Value) {
-    if let Ok(pretty) = serde_json::to_string_pretty(detail) {
-        let _ = std::fs::write("/tmp/thread-detail.json", pretty);
-    }
 }
 
 /// Upstream behavior: sending with no open thread auto-creates a thread in the
