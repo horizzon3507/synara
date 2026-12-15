@@ -954,10 +954,18 @@ pub fn start_executor(handle: AppHandle<ShellState>) {
                     match client.call_result("orchestration.dispatchCommand", cmd) {
                         Ok(_) if edit => {
                             // upstream edit-on-queued-row: drop the queued item
-                            // and hand its text back to the composer.
+                            // and hand its text back to the composer. An
+                            // unsent draft already there must survive — append
+                            // instead of replacing it.
                             let text = text.clone();
                             handle.update(move |s, _tx| {
-                                s.prompt = rune::TextEdit::new(text.clone());
+                                let existing = s.prompt.text.clone();
+                                let merged = if existing.trim().is_empty() {
+                                    text.clone()
+                                } else {
+                                    format!("{existing}\n\n{}", text.clone())
+                                };
+                                s.prompt = rune::TextEdit::new(merged);
                                 s.status = "queued message pulled back for editing".into();
                             });
                         }
