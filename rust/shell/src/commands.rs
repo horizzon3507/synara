@@ -43,6 +43,7 @@ pub enum ShellCommand {
     LoadTurnDiff(String, i64, i64, String),
     RespondApproval(String, String, String),
     RespondUserInput(String, String, Value),
+    CancelQueuedTurn(String, String, bool, String),
     ArchiveThread(String),
     PinThread(String, bool),
     DeleteThread(String),
@@ -896,6 +897,37 @@ pub fn start_executor(handle: AppHandle<ShellState>) {
                         handle.update(move |s, _tx| {
                             s.status = msg;
                         });
+                    }
+                }
+                ShellCommand::CancelQueuedTurn(thread_id, message_id, edit, text) => {
+                    let cmd = json!({
+                        "type": "thread.queued-turn.cancel",
+                        "commandId": uuid(),
+                        "threadId": thread_id,
+                        "messageId": message_id,
+                        "createdAt": now_iso(),
+                    });
+                    match client.call_result("orchestration.dispatchCommand", cmd) {
+                        Ok(_) if edit => {
+                            // upstream edit-on-queued-row: drop the queued item
+                            // and hand its text back to the composer.
+                            let text = text.clone();
+                            handle.update(move |s, _tx| {
+                                s.prompt = rune::TextEdit::new(text.clone());
+                                s.status = "queued message pulled back for editing".into();
+                            });
+                        }
+                        Ok(_) => {
+                            handle.update(move |s, _tx| {
+                                s.status = "queued message cancelled".into();
+                            });
+                        }
+                        Err(e) => {
+                            let msg = format!("cancel queued message failed: {e}");
+                            handle.update(move |s, _tx| {
+                                s.status = msg;
+                            });
+                        }
                     }
                 }
                 ShellCommand::RespondUserInput(thread_id, request_id, answers) => {

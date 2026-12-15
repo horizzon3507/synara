@@ -239,6 +239,7 @@ mod state {
         pub input_answers: std::collections::HashMap<(String, String), String>,
         pub input_multi: std::collections::HashMap<(String, String), Vec<String>>,
         pub pending_plans: Vec<(String, String)>,
+        pub queued_messages: Vec<(String, String)>,
         pub plan_source: Option<(String, String)>,
         pub expanded_plans: std::collections::HashSet<String>,
         pub rename_thread: Option<String>,
@@ -586,6 +587,7 @@ mod state {
             input_answers: std::collections::HashMap::new(),
             input_multi: std::collections::HashMap::new(),
             pending_plans: Vec::new(),
+            queued_messages: Vec::new(),
             plan_source: None,
             expanded_plans: std::collections::HashSet::new(),
             rename_thread: None,
@@ -941,6 +943,21 @@ mod state {
                         let id = r.get("id").and_then(Value::as_str)?.to_string();
                         let md = r.get("planMarkdown").and_then(Value::as_str).unwrap_or("").to_string();
                         if md.trim().is_empty() { None } else { Some((id, md)) }
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        // queued follow-ups waiting for the running turn to finish.
+        s.queued_messages = detail
+            .get("thread")
+            .and_then(|t| t.get("queuedMessages"))
+            .and_then(Value::as_array)
+            .map(|rows| {
+                rows.iter()
+                    .filter_map(|r| {
+                        let id = r.get("messageId").and_then(Value::as_str)?.to_string();
+                        let text = r.get("text").and_then(Value::as_str).unwrap_or("").to_string();
+                        Some((id, text))
                     })
                     .collect()
             })

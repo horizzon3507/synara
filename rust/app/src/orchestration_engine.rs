@@ -1497,6 +1497,7 @@ pub fn handle(tag: &str, payload: &Value) -> Result<Value, WsErr> {
         "thread.claude-cache.compacted" => claude_cache_followup(command, true),
         "thread.claude-cache.respond" => claude_cache_followup(command, false),
         "thread.turn.dispatch-queued" => dispatch_queued(command),
+        "thread.queued-turn.cancel" => cancel_queued_turn(command),
         "thread.proposed-plan.upsert" => proposed_plan_upsert(command),
         "thread.turn.diff.complete" => turn_diff_complete(command),
         "thread.revert.complete" => revert_complete(command),
@@ -9217,6 +9218,88 @@ fn claude_cache_followup(command: &Map<String, Value>, compacted: bool) -> Resul
     Ok(json!({ "sequence": seq }))
 }
 
+/// Delete a queued user message's projection rows. Shared by the cancel
+/// command's transactional hook and the repair replay of its event, so both
+/// paths leave the transcript identical.
+fn delete_queued_message_projection(
+    conn: &Connection,
+    thread_id: &str,
+    message_id: &str,
+    occurred_at: &str,
+) -> Result<(), WsErr> {
+    conn.execute(
+        "DELETE FROM projection_thread_messages WHERE thread_id = ?1 AND message_id = ?2",
+        params![thread_id, message_id],
+    )
+    .map_err(|e| err(format!("delete queued message: {e}")))?;
+    // Defensive: a pending turn row should never exist for a message the
+    // queue derivation still reports, but drop it if one does so the queue
+    // cannot dispatch a cancelled message.
+    conn.execute(
+        "DELETE FROM projection_turns          WHERE thread_id = ?1 AND pending_message_id = ?2 AND turn_id IS NULL AND state = 'pending'",
+        params![thread_id, message_id],
+    )
+    .map_err(|e| err(format!("delete queued pending turn: {e}")))?;
+    conn.execute(
+        "DELETE FROM message_text_chunks          WHERE thread_id = ?1 AND message_id NOT IN (SELECT message_id FROM projection_thread_messages WHERE thread_id = ?1)",
+        params![thread_id],
+    )
+    .ok();
+    conn.execute(
+        "DELETE FROM message_text_segments          WHERE thread_id = ?1 AND message_id NOT IN (SELECT message_id FROM projection_thread_messages WHERE thread_id = ?1)",
+        params![thread_id],
+    )
+    .ok();
+    rebuild_thread_shell_summary_after_history_edit(conn, thread_id, occurred_at)
+}
+
+/// `thread.queued-turn.cancel`: drop a follow-up that is still waiting in the
+/// thread's queue. Upstream keeps the queue client-side so cancel is a local
+/// draft drop; the Rust port queues server-side, so the equivalent semantic
+/// is removing the never-executed message entirely.
+fn cancel_queued_turn(command: &Map<String, Value>) -> Result<Value, WsErr> {
+    let command_id = s(command, "commandId").ok_or_else(|| err("missing commandId"))?;
+    let thread_id = s(command, "threadId").ok_or_else(|| err("missing threadId"))?;
+    let message_id = s(command, "messageId").ok_or_else(|| err("missing messageId"))?;
+    let created_at = s(command, "createdAt").ok_or_else(|| err("missing createdAt"))?;
+    let conn = open_state_rw()?;
+    conn.execute_batch("PRAGMA busy_timeout = 5000;")
+        .map_err(|e| err(e.to_string()))?;
+    require_thread(&conn, &thread_id)?;
+    // Same derivation continue_queued_turn promotes from: user-authored,
+    // queue/steer-dispatched, turn-opening messages no turn row has consumed.
+    let queued: bool = conn
+        .query_row(
+            "SELECT COUNT(*) FROM projection_thread_messages              WHERE thread_id = ?1 AND message_id = ?2 AND role = 'user'                AND dispatch_mode IN ('queue', 'steer') AND starts_new_turn = 1                AND message_id NOT IN (                  SELECT COALESCE(pending_message_id, '') FROM projection_turns WHERE thread_id = ?1                )",
+            params![thread_id, message_id],
+            |r| r.get::<_, i64>(0),
+        )
+        .map(|n| n > 0)
+        .unwrap_or(false);
+    if !queued {
+        return Err(err(format!(
+            "Message '{message_id}' is not waiting in the queue."
+        )));
+    }
+    let ev = out_event(
+        "thread.queued-turn-cancelled",
+        &thread_id,
+        &created_at,
+        json!({
+            "threadId": thread_id,
+            "messageId": message_id,
+            "createdAt": created_at,
+        }),
+    );
+    let mid = message_id.clone();
+    let tid = thread_id.clone();
+    let at = created_at.clone();
+    let seq = commit_events_with_projection(&conn, &[ev], &command_id, move |c, _| {
+        delete_queued_message_projection(c, &tid, &mid, &at)
+    })?;
+    Ok(json!({ "sequence": seq }))
+}
+
 fn dispatch_queued(command: &Map<String, Value>) -> Result<Value, WsErr> {
     let command_id = s(command, "commandId").ok_or_else(|| err("missing commandId"))?;
     let thread_id = s(command, "threadId").ok_or_else(|| err("missing threadId"))?;
@@ -13559,6 +13642,11 @@ fn replay_projection_event(
                 .map_err(|e| err(format!("replay shell summary timestamps: {e}")))?;
             }
         }
+        "thread.queued-turn-cancelled" => {
+            if !ps("messageId").is_empty() {
+                delete_queued_message_projection(conn, stream_id, ps("messageId"), occurred_at)?;
+            }
+        }
         "thread.activity-appended" => {
             let activity = pg("activity");
             if !activity.is_null() {
@@ -13983,9 +14071,9 @@ mod runtime_mode_tests {
 #[cfg(test)]
 mod workspace_resolution_tests {
     use super::{
-        fail_queued_turn_start_before_dispatch, insert_pending_turn_start_if_missing,
-        mark_started_without_git_workspace, resolve_thread_provider_cwd,
-        resolve_thread_workspace_cwd_values, uuid_v4,
+        delete_queued_message_projection, fail_queued_turn_start_before_dispatch,
+        insert_pending_turn_start_if_missing, mark_started_without_git_workspace,
+        resolve_thread_provider_cwd, resolve_thread_workspace_cwd_values, uuid_v4,
     };
 
     #[test]
@@ -14003,6 +14091,73 @@ mod workspace_resolution_tests {
     }
 
 
+
+    #[test]
+    fn queued_turn_cancel_drops_message_and_pending_rows() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE projection_thread_messages (
+              thread_id TEXT, message_id TEXT, role TEXT, text TEXT, created_at TEXT, updated_at TEXT,
+              dispatch_mode TEXT, dispatch_origin TEXT, starts_new_turn INTEGER NOT NULL DEFAULT 1
+            );
+            CREATE TABLE projection_turns (
+              thread_id TEXT, turn_id TEXT, pending_message_id TEXT, state TEXT
+            );
+            CREATE TABLE message_text_chunks (thread_id TEXT, message_id TEXT);
+            CREATE TABLE message_text_segments (thread_id TEXT, message_id TEXT);
+            CREATE TABLE projection_pending_interactions (
+              thread_id TEXT, interaction_kind TEXT, status TEXT, request_id TEXT
+            );
+            CREATE TABLE projection_thread_activities (
+              thread_id TEXT, kind TEXT, payload_json TEXT
+            );
+            CREATE TABLE projection_thread_proposed_plans (
+              thread_id TEXT, implemented_at TEXT, plan_id TEXT
+            );
+            CREATE TABLE projection_threads (
+              thread_id TEXT, latest_user_message_at TEXT, latest_human_message_at TEXT,
+              pending_approval_count INTEGER, pending_user_input_count INTEGER,
+              has_actionable_proposed_plan INTEGER, updated_at TEXT, latest_turn_id TEXT
+            );",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO projection_thread_messages              (thread_id, message_id, role, text, created_at, dispatch_mode, starts_new_turn)              VALUES ('t', 'm-queued', 'user', 'follow up', '2026-01-01T00:00:01.000Z', 'queue', 1),                     ('t', 'm-done', 'user', 'first', '2026-01-01T00:00:00.000Z', 'queue', 1)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO projection_turns (thread_id, turn_id, pending_message_id, state)              VALUES ('t', 'turn-1', 'm-done', 'running')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO projection_threads (thread_id) VALUES ('t')",
+            [],
+        )
+        .unwrap();
+        delete_queued_message_projection(&conn, "t", "m-queued", "2026-01-01T00:00:02.000Z").unwrap();
+        let remaining: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM projection_thread_messages WHERE thread_id = 't'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(remaining, 1, "only the consumed message survives");
+        let gone: bool = conn
+            .query_row(
+                "SELECT COUNT(*) FROM projection_thread_messages                  WHERE thread_id = 't' AND message_id = 'm-queued'",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .map(|n| n == 0)
+            .unwrap();
+        assert!(gone);
+        // Cancelling the consumed message's id is a no-op guard concern of the
+        // command layer; the helper itself is idempotent.
+        delete_queued_message_projection(&conn, "t", "m-queued", "2026-01-01T00:00:03.000Z").unwrap();
+    }
 
     #[test]
     fn queued_turn_start_projects_a_pending_row_for_classification() {

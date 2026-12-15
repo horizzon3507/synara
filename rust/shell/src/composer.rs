@@ -798,12 +798,79 @@ fn composer(s: &ShellState, t: &Synara, pane_width: f32) -> El {
 /// Centered wrapper: the composer column fills the available chat pane up to
 /// `CHAT_COLUMN_MAX` so split-view docks never clip the composer or right pane.
 pub fn composer_wrap(s: &ShellState, t: &Synara, pane_width: f32) -> El {
+    let composer_col = if s.queued_messages.is_empty() || s.selected_thread.is_none() {
+        col().key("composer-stack")
+            .child(composer(s, t, pane_width).grow(1.0).max_w(CHAT_COLUMN_MAX).min_w(0.0))
+    } else {
+        // upstream ComposerQueuedHeader: follow-ups waiting for the running
+        // turn stack as a panel merging into the top of the composer, each
+        // row with edit (pull back into the composer) and cancel actions.
+        let mut panel = col().key("queued-panel")
+            .w_full()
+            .max_w(CHAT_COLUMN_MAX)
+            .radius(12.0)
+            .border(1.0, t.border)
+            .fill(t.card)
+            .mb(6.0);
+        for (qi, (mid, qtext)) in s.queued_messages.iter().enumerate() {
+            let preview: String = qtext.chars().take(120).collect();
+            let mid_edit = mid.clone();
+            let mid_cancel = mid.clone();
+            let text_edit = qtext.clone();
+            panel = panel.child(
+                row().key(format!("queued-{qi}"))
+                    .w_full()
+                    .items_center()
+                    .gap(8.0)
+                    .px(12.0)
+                    .py(6.0)
+                    .child(
+                        text(preview).font(type_::LABEL).color(t.muted_foreground).wrap().grow(1.0),
+                    )
+                    .child(
+                        el().key(format!("queued-{qi}-edit"))
+                            .role("button")
+                            .label("Edit queued follow-up")
+                            .on_press(move |s: &mut ShellState| {
+                                if let Some(tid) = s.selected_thread.clone() {
+                                    crate::commands::send(crate::commands::ShellCommand::CancelQueuedTurn(
+                                        tid, mid_edit.clone(), true, text_edit.clone(),
+                                    ));
+                                }
+                            })
+                            .child(
+                                el().px(6.0).py(1.0).radius(5.0).border(1.0, t.border)
+                                    .child(text("Edit").font(type_::LABEL).color(t.foreground)),
+                            ),
+                    )
+                    .child(
+                        el().key(format!("queued-{qi}-cancel"))
+                            .role("button")
+                            .label("Cancel queued follow-up")
+                            .on_press(move |s: &mut ShellState| {
+                                if let Some(tid) = s.selected_thread.clone() {
+                                    crate::commands::send(crate::commands::ShellCommand::CancelQueuedTurn(
+                                        tid, mid_cancel.clone(), false, String::new(),
+                                    ));
+                                }
+                            })
+                            .child(
+                                el().px(6.0).py(1.0).radius(5.0).border(1.0, t.border)
+                                    .child(text("Cancel").font(type_::LABEL).color(t.foreground)),
+                            ),
+                    ),
+            );
+        }
+        col().key("composer-stack")
+            .child(panel)
+            .child(composer(s, t, pane_width).grow(1.0).max_w(CHAT_COLUMN_MAX).min_w(0.0))
+    };
     row().key("composer-wrap")
         .w_full()
         .px(20.0)
         .py(12.0)
         .center()
-        .child(composer(s, t, pane_width).grow(1.0).max_w(CHAT_COLUMN_MAX).min_w(0.0))
+        .child(composer_col.grow(1.0).max_w(CHAT_COLUMN_MAX).min_w(0.0))
 }
 
 /// Frosted-glass `/` slash-command popover anchored above the composer surface,

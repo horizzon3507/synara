@@ -514,6 +514,50 @@ fn load_threads(conn: &Connection) -> Vec<Value> {
             }
         }
         tobj.insert("messages".into(), json!(messages));
+
+        // Follow-ups still waiting in the server-side queue: user messages
+        // accepted while a turn owned the pending slot that no turn row has
+        // consumed yet (same derivation continue_queued_turn promotes from).
+        // The shell renders these above the composer with cancel/edit rows.
+        let queued_messages: Vec<Value> = {
+            let mut st = conn
+                .prepare(
+                    "SELECT message_id, text, dispatch_mode, created_at FROM projection_thread_messages \
+                     WHERE thread_id = ?1 AND role = 'user' AND dispatch_mode IN ('queue', 'steer') \
+                       AND starts_new_turn = 1 \
+                       AND message_id NOT IN ( \
+                         SELECT COALESCE(pending_message_id, '') FROM projection_turns WHERE thread_id = ?1 \
+                       ) \
+                     ORDER BY created_at ASC",
+                )
+                .ok()
+                .and_then(|mut st| {
+                    let rows = st
+                        .query_map(rusqlite::params![tid], |r| {
+                            Ok((
+                                r.get::<_, String>(0)?,
+                                r.get::<_, String>(1)?,
+                                r.get::<_, String>(2)?,
+                                r.get::<_, String>(3)?,
+                            ))
+                        })
+                        .ok()?;
+                    Some(rows.flatten().collect::<Vec<_>>())
+                })
+                .unwrap_or_default();
+            let _ = &mut st;
+            st.into_iter()
+                .map(|(message_id, text, dispatch_mode, created_at)| {
+                    json!({
+                        "messageId": message_id,
+                        "text": text,
+                        "dispatchMode": dispatch_mode,
+                        "createdAt": created_at,
+                    })
+                })
+                .collect()
+        };
+        tobj.insert("queuedMessages".into(), json!(queued_messages));
         tobj.insert(
             "pendingInteractions".into(),
             json!(query_objects(
