@@ -12390,6 +12390,21 @@ fn main() {
         let _ = tx;
         // upstream app-level equivalents: Esc dismisses popovers/dialogs,
         // picker Tab/Ctrl+1-9 shortcuts, new thread, close tab, settings toggle.
+        // upstream composer keybinding: Ctrl+Enter (Cmd+Enter on macOS) steers
+        // the composed message into the live turn instead of queueing it.
+        let steer_key = ev.key == rune::Key::Enter
+            && (ev.mods.ctrl || (cfg!(target_os = "macos") && ev.mods.cmd));
+        if steer_key {
+            let text = s.prompt.text.clone();
+            let has_attachments = !s.attachments.is_empty();
+            if (!text.trim().is_empty() || has_attachments) && s.working {
+                let attachments = s.attachments.clone();
+                s.prompt = rune::TextEdit::new("");
+                s.attachments.clear();
+                crate::commands::send(crate::commands::ShellCommand::SendMessageSteer(text, attachments));
+                return true;
+            }
+        }
         if ev.key == rune::Key::Escape {
             let mut closed = false;
             if s.picker_open { s.picker_open = false; closed = true; }

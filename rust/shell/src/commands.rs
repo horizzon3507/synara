@@ -13,6 +13,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 pub enum ShellCommand {
     OpenThread(String),
     SendMessage(String, Vec<String>),
+    SendMessageSteer(String, Vec<String>),
     NewThread,
     TerminalOpen,
     CaptureWindow,
@@ -825,6 +826,7 @@ pub fn start_executor(handle: AppHandle<ShellState>) {
                     });
                 }
                 ShellCommand::SendMessage(text, attachments) => send_message(&client, &handle, text, attachments, None),
+                ShellCommand::SendMessageSteer(text, attachments) => send_message(&client, &handle, text, attachments, Some("steer")),
                 ShellCommand::PrewarmDraft { thread_id, project_id, runtime_mode, model_selection } => {
                     let body = json!({
                         "threadId": thread_id,
