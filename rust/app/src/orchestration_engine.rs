@@ -6178,6 +6178,21 @@ pub(crate) fn continue_queued_turn(thread_id: &str) {
         );
         return;
     };
+    // thread.queued-turn.cancel can win the race between the queue read above
+    // and dispatch: re-validate the message row before spending the claim and
+    // again before spawning the provider, or a cancelled follow-up would run
+    // without its message in the transcript.
+    let message_exists = |conn: &Connection| -> bool {
+        conn.query_row(
+            "SELECT 1 FROM projection_thread_messages              WHERE thread_id = ?1 AND message_id = ?2 LIMIT 1",
+            params![thread_id, message_id],
+            |_| Ok(()),
+        )
+        .is_ok()
+    };
+    if !message_exists(&conn) {
+        return;
+    }
     if queued_dispatch_mode != "steer" {
         // Queued user messages are accepted while another turn owns the pending
         // slot, so their turn-start row only exists when the queue drains.
@@ -6233,6 +6248,13 @@ pub(crate) fn continue_queued_turn(thread_id: &str) {
             &message_id,
             &provider,
             detail,
+        );
+        return;
+    }
+    if !message_exists(&conn) {
+        let _ = conn.execute(
+            "DELETE FROM projection_turns              WHERE thread_id = ?1 AND pending_message_id = ?2 AND turn_id IS NULL AND state = 'pending'",
+            params![thread_id, message_id],
         );
         return;
     }
