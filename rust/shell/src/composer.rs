@@ -855,33 +855,39 @@ pub fn composer_wrap(s: &ShellState, t: &Synara, pane_width: f32) -> El {
             let text_steer = qtext.clone();
             let atts_edit = qatts.clone();
             let atts_steer = qatts.clone();
+            // Steer only exists while a turn is live: with no running turn the
+            // "steered" message would start as a fresh turn ahead of older
+            // queued follow-ups, jumping a queue the user may have paused.
+            let mut queued_row = row().key(format!("queued-{qi}"))
+                .w_full()
+                .items_center()
+                .gap(8.0)
+                .px(12.0)
+                .py(6.0)
+                .child(
+                    text(preview).font(type_::LABEL).color(t.muted_foreground).wrap().grow(1.0),
+                );
+            if s.working {
+                queued_row = queued_row.child(
+                    el().key(format!("queued-{qi}-steer"))
+                        .role("button")
+                        .label("Steer the running turn with this follow-up")
+                        .on_press(move |s: &mut ShellState| {
+                            if let Some(tid) = s.selected_thread.clone() {
+                                s.carried_attachments = atts_steer.clone();
+                                crate::commands::send(crate::commands::ShellCommand::SteerQueuedTurn(
+                                    tid, mid_steer.clone(), text_steer.clone(),
+                                ));
+                            }
+                        })
+                        .child(
+                            el().px(6.0).py(1.0).radius(5.0).border(1.0, t.border)
+                                .child(text("Steer").font(type_::LABEL).color(t.foreground)),
+                        ),
+                );
+            }
             panel = panel.child(
-                row().key(format!("queued-{qi}"))
-                    .w_full()
-                    .items_center()
-                    .gap(8.0)
-                    .px(12.0)
-                    .py(6.0)
-                    .child(
-                        text(preview).font(type_::LABEL).color(t.muted_foreground).wrap().grow(1.0),
-                    )
-                    .child(
-                        el().key(format!("queued-{qi}-steer"))
-                            .role("button")
-                            .label("Steer the running turn with this follow-up")
-                            .on_press(move |s: &mut ShellState| {
-                                if let Some(tid) = s.selected_thread.clone() {
-                                    s.carried_attachments = atts_steer.clone();
-                                    crate::commands::send(crate::commands::ShellCommand::SteerQueuedTurn(
-                                        tid, mid_steer.clone(), text_steer.clone(),
-                                    ));
-                                }
-                            })
-                            .child(
-                                el().px(6.0).py(1.0).radius(5.0).border(1.0, t.border)
-                                    .child(text("Steer").font(type_::LABEL).color(t.foreground)),
-                            ),
-                    )
+                queued_row
                     .child(
                         el().key(format!("queued-{qi}-edit"))
                             .role("button")
