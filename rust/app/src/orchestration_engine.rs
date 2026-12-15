@@ -4072,6 +4072,14 @@ fn thread_turn_start(command: &Map<String, Value>) -> Result<Value, WsErr> {
 
     // Drive a real provider turn unless the message queued or rode the live turn.
     if !should_queue && !native_steer {
+        // A fresh user turn starting is proof the user re-engaged after any
+        // stop/error pause: the notice upstream is scoped to the interrupted
+        // line of work, so clear it or every later steer fallback strands
+        // behind a pause the user already moved past.
+        let _ = conn.execute(
+            "UPDATE projection_threads SET queue_paused_reason = NULL WHERE thread_id = ?1",
+            params![thread_id],
+        );
         conn.execute(
             "DELETE FROM projection_turns \
              WHERE thread_id = ?1 AND turn_id IS NULL AND state = 'pending' \
