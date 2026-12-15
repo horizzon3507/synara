@@ -9299,11 +9299,47 @@ fn delete_queued_message_projection(
     message_id: &str,
     occurred_at: &str,
 ) -> Result<(), WsErr> {
+    // Release the cancelled message's uploads before dropping its row: a
+    // claimed blob no live message references anymore would otherwise stay
+    // on disk for as long as the thread is retained (the cleanup sweep only
+    // retires staged or already-deleting rows).
+    let attachment_refs: Vec<String> = conn
+        .query_row(
+            "SELECT COALESCE(attachments_json, '[]') FROM projection_thread_messages              WHERE thread_id = ?1 AND message_id = ?2",
+            params![thread_id, message_id],
+            |r| r.get::<_, String>(0),
+        )
+        .ok()
+        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+        .and_then(|v| v.as_array().cloned())
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|a| a.get("id").and_then(Value::as_str).map(str::to_string))
+        .filter(|id| id.starts_with("att_v2_"))
+        .collect();
     conn.execute(
         "DELETE FROM projection_thread_messages WHERE thread_id = ?1 AND message_id = ?2",
         params![thread_id, message_id],
     )
     .map_err(|e| err(format!("delete queued message: {e}")))?;
+    for attachment_id in attachment_refs {
+        let still_referenced: bool = conn
+            .query_row(
+                "SELECT COUNT(*) FROM projection_thread_messages m                  JOIN json_each(COALESCE(m.attachments_json, '[]')) a                  WHERE json_extract(a.value, '$.id') = ?1",
+                params![attachment_id],
+                |r| r.get::<_, i64>(0),
+            )
+            .map(|n| n > 0)
+            .unwrap_or(true);
+        if !still_referenced {
+            crate::attachments_http::mark_attachment_for_cleanup(
+                conn,
+                &attachment_id,
+                "queued-message-cancelled",
+                &iso_now_ms(),
+            );
+        }
+    }
     // Defensive: a pending turn row should never exist for a message the
     // queue derivation still reports, but drop it if one does so the queue
     // cannot dispatch a cancelled message.

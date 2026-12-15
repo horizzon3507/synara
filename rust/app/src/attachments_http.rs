@@ -234,7 +234,7 @@ fn thread_managed_attachment_references(
     rows.collect::<Result<std::collections::HashSet<_>, _>>().ok()
 }
 
-fn mark_attachment_for_cleanup(
+pub(crate) fn mark_attachment_for_cleanup(
     conn: &rusqlite::Connection,
     attachment_id: &str,
     reason: &str,
