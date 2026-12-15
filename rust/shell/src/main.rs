@@ -839,7 +839,7 @@ mod state {
             .and_then(Value::as_array)
             .map(|rows| {
                 rows.iter()
-                    .filter(|r| r.get("kind").and_then(Value::as_str) == Some("approval"))
+                    .filter(|r| r.get("interactionKind").and_then(Value::as_str) == Some("approval"))
                     .filter_map(|r| r.get("requestId").and_then(Value::as_str).map(str::to_string))
                     .collect()
             })
@@ -879,7 +879,7 @@ mod state {
             .and_then(Value::as_array)
             .map(|rows| {
                 rows.iter()
-                    .filter(|r| r.get("kind").and_then(Value::as_str) == Some("userInput"))
+                    .filter(|r| r.get("interactionKind").and_then(Value::as_str) == Some("userInput"))
                     .filter_map(|r| r.get("requestId").and_then(Value::as_str).map(str::to_string))
                     .collect()
             })
