@@ -3497,7 +3497,22 @@ fn transcript(s: &ShellState, k: &Kit, _win_h: f32) -> El {
         if has_multi {
             // mixed forms submit explicitly: single picks become strings,
             // multi picks arrays, matching the upstream answer contract.
-            let ready = single_answered >= single_total;
+            // Multi questions count as unanswered with zero picks: the
+            // backend settles the request before validating, so submitting an
+            // empty array would end the turn with no way to correct it.
+            let multi_answered = questions
+                .iter()
+                .filter(|(_, _, _, m)| *m)
+                .filter(|(qid, _, _, _)| {
+                    !s.input_multi
+                        .get(&(rid.clone(), qid.clone()))
+                        .cloned()
+                        .unwrap_or_default()
+                        .is_empty()
+                })
+                .count();
+            let multi_total = questions.iter().filter(|(_, _, _, m)| *m).count();
+            let ready = single_answered >= single_total && multi_answered >= multi_total;
             let rid_s = rid.clone();
             let thread_id_s = s.selected_thread.clone().unwrap_or_default();
             card = card.child(
