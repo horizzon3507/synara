@@ -12454,8 +12454,10 @@ fn main() {
                 s.prompt = rune::TextEdit::new("");
                 s.attachments.clear();
                 // upstream: the chord fires the opposite of the configured
-                // follow-up behavior for this one message.
-                let cmd = if s.followup_steer {
+                // follow-up behavior for this one message. An armed edit still
+                // wins over the chord: edit-and-resend cannot steer.
+                let editing = s.edit_target.is_some();
+                let cmd = if (s.followup_steer && !editing) || editing {
                     crate::commands::ShellCommand::SendMessage(text, attachments)
                 } else {
                     crate::commands::ShellCommand::SendMessageSteer(text, attachments)

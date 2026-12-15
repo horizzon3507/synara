@@ -406,8 +406,10 @@ fn input_editor(s: &ShellState, t: &Synara, placeholder: &str, min_lines: usize,
                 s.prompt = rune::TextEdit::new("");
                 s.attachments.clear();
                 // upstream follow-up behavior preference: with a live turn,
-                // Steer mode injects instead of queueing.
-                let cmd = if s.followup_steer && s.working {
+                // Steer mode injects instead of queueing. An armed edit always
+                // wins: steering cannot carry an edit-and-resend, and routing
+                // one as a plain follow-up would strand the edit target.
+                let cmd = if s.followup_steer && s.working && s.edit_target.is_none() {
                     crate::commands::ShellCommand::SendMessageSteer(text, attachments)
                 } else {
                     crate::commands::ShellCommand::SendMessage(text, attachments)
