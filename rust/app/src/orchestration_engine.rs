@@ -4046,12 +4046,21 @@ fn thread_turn_start(command: &Map<String, Value>) -> Result<Value, WsErr> {
         cancel_any_provider_turn(&thread_id);
     }
     if native_steer {
+        // Mirror the turn-start attachment surface: the steered input must
+        // carry the same file-reference block the runner would have built,
+        // or files ride the transcript but never reach the provider.
+        let steer_text = match crate::provider_attachments::message_attachments(&thread_id, &message_id) {
+            Ok(atts) if !atts.is_empty() => {
+                crate::provider_attachments::append_file_attachments_prompt_block(&provider_text, &atts, false)
+            }
+            _ => provider_text.clone(),
+        };
         let delivered = match active_provider.as_deref() {
-            Some("codex") => crate::codex_runner::steer_turn(&thread_id, &provider_text),
-            Some("pi") => crate::pi_runner::steer_turn(&thread_id, &provider_text),
-            Some("claudeAgent") => crate::claude_runner::steer_turn(&thread_id, &provider_text),
-            Some("opencode") => crate::opencode_runner::steer_turn(&thread_id, &provider_text),
-            Some("devin") | Some("devinCloud") => crate::acp_runner::steer_turn(&thread_id, &provider_text),
+            Some("codex") => crate::codex_runner::steer_turn(&thread_id, &steer_text),
+            Some("pi") => crate::pi_runner::steer_turn(&thread_id, &steer_text),
+            Some("claudeAgent") => crate::claude_runner::steer_turn(&thread_id, &steer_text),
+            Some("opencode") => crate::opencode_runner::steer_turn(&thread_id, &steer_text),
+            Some("devin") | Some("devinCloud") => crate::acp_runner::steer_turn(&thread_id, &steer_text),
             _ => false,
         };
         if !delivered {
@@ -6063,6 +6072,16 @@ fn fire_goal_continuation(thread_id: &str, trigger: &str, source_turn_id: Option
 /// runner repeats the check when it completes, draining the queue one
 /// turn at a time.
 pub(crate) fn continue_queued_turn(thread_id: &str) {
+    continue_queued_turn_inner(thread_id, false);
+}
+
+/// Explicit-resume variant: the user just cleared the pause, so the drain
+/// must not re-derive it from the same terminal turn it already read.
+pub(crate) fn continue_queued_turn_resumed(thread_id: &str) {
+    continue_queued_turn_inner(thread_id, true);
+}
+
+fn continue_queued_turn_inner(thread_id: &str, resumed: bool) {
     let Ok(conn) = open_state_rw() else {
         return;
     };
@@ -6092,22 +6111,35 @@ pub(crate) fn continue_queued_turn(thread_id: &str) {
         )
         .ok()
         .flatten();
+    // A steer message still waiting means the interruption came from the
+    // steer fallback (unsupported providers interrupt the live turn to run
+    // the injection next), not from a user stop — pausing here would strand
+    // the very message the interrupt was for.
+    let steer_waiting: bool = conn
+        .query_row(
+            "SELECT COUNT(1) FROM projection_thread_messages              WHERE thread_id = ?1 AND role = 'user' AND dispatch_mode = 'steer' AND starts_new_turn = 1              AND message_id NOT IN (                SELECT COALESCE(pending_message_id, '') FROM projection_turns WHERE thread_id = ?1              )",
+            params![thread_id],
+            |r| r.get::<_, i64>(0),
+        )
+        .map(|n| n > 0)
+        .unwrap_or(false);
+    let pause_gate_active = !resumed && !steer_waiting;
     match latest_state.as_deref() {
-        Some("interrupted") | Some("cancelled") if paused_reason.is_none() => {
+        Some("interrupted") | Some("cancelled") if paused_reason.is_none() && pause_gate_active => {
             let _ = conn.execute(
                 "UPDATE projection_threads SET queue_paused_reason = 'stopped' WHERE thread_id = ?1",
                 params![thread_id],
             );
             return;
         }
-        Some("error") if paused_reason.is_none() => {
+        Some("error") if paused_reason.is_none() && pause_gate_active => {
             let _ = conn.execute(
                 "UPDATE projection_threads SET queue_paused_reason = 'error' WHERE thread_id = ?1",
                 params![thread_id],
             );
             return;
         }
-        _ if paused_reason.is_some() => {
+        _ if paused_reason.is_some() && !resumed => {
             if latest_state.as_deref() == Some("completed") {
                 let _ = conn.execute(
                     "UPDATE projection_threads SET queue_paused_reason = NULL WHERE thread_id = ?1",
@@ -6121,7 +6153,7 @@ pub(crate) fn continue_queued_turn(thread_id: &str) {
     }
     let next: Option<(String, String, String)> = conn
         .query_row(
-            "SELECT message_id, text, dispatch_mode FROM projection_thread_messages              WHERE thread_id = ?1 AND role = 'user' AND dispatch_mode IN ('queue', 'steer') AND starts_new_turn = 1              AND message_id NOT IN (                SELECT COALESCE(pending_message_id, '') FROM projection_turns WHERE thread_id = ?1              )              ORDER BY created_at ASC LIMIT 1",
+            "SELECT message_id, text, dispatch_mode FROM projection_thread_messages              WHERE thread_id = ?1 AND role = 'user' AND dispatch_mode IN ('queue', 'steer') AND starts_new_turn = 1              AND message_id NOT IN (                SELECT COALESCE(pending_message_id, '') FROM projection_turns WHERE thread_id = ?1              )              ORDER BY CASE WHEN dispatch_mode = 'steer' THEN 0 ELSE 1 END, created_at ASC LIMIT 1",
             params![thread_id],
             |r| {
                 Ok((
@@ -9376,7 +9408,7 @@ fn queue_resume(command: &Map<String, Value>) -> Result<Value, WsErr> {
     )
     .map_err(|e| err(format!("clear queue pause: {e}")))?;
     drop(conn);
-    continue_queued_turn(&thread_id);
+    continue_queued_turn_resumed(&thread_id);
     Ok(json!({ "resumed": true }))
 }
 
