@@ -2960,53 +2960,6 @@ fn run_turn(thread_id: &str, message_id: &str, text: &str, cwd: &str) -> Result<
                                     "input": input,
                                     "detail": output,
                                 });
-                                if backgrounded {
-                                    if let Some(pid) = pid {
-                                        let activity_id2 = format!("opencode-tool-{tool_call_id}");
-                                        let thread_id2 = thread_id.to_string();
-                                        let turn_id2 = turn_id.clone();
-                                        let input2 = input.clone();
-                                        let output2 = output.clone();
-                                        let tool_name2 = tool_name.to_string();
-                                        std::thread::spawn(move || {
-                                            // kill -0 probe; the process is
-                                            // gone when the probe fails.
-                                            loop {
-                                                let alive = Command::new("kill")
-                                                    .args(["-0", &pid.to_string()])
-                                                    .stdout(Stdio::null())
-                                                    .stderr(Stdio::null())
-                                                    .status()
-                                                    .map(|st| st.success())
-                                                    .unwrap_or(false);
-                                                if !alive {
-                                                    break;
-                                                }
-                                                std::thread::sleep(std::time::Duration::from_secs(2));
-                                            }
-                                            if let Ok(c) = open_state_rw() {
-                                                let _ = c.execute_batch("PRAGMA busy_timeout = 5000;");
-                                                let payload = json!({
-                                                    "toolCallId": activity_id2.strip_prefix("opencode-tool-").unwrap_or(""),
-                                                    "toolName": tool_name2,
-                                                    "status": "completed",
-                                                    "input": input2,
-                                                    "detail": output2,
-                                                });
-                                                let _ = crate::acp_runner::upsert_activity(
-                                                    &c,
-                                                    &activity_id2,
-                                                    &thread_id2,
-                                                    &turn_id2,
-                                                    "info",
-                                                    "command_execution",
-                                                    "Background command finished",
-                                                    &payload,
-                                                );
-                                            }
-                                        });
-                                    }
-                                }
                                 if let Ok(c) = open_state_rw() {
                                     let _ = c.execute_batch("PRAGMA busy_timeout = 5000;");
                                     let activity_id = format!("opencode-tool-{tool_call_id}");
@@ -3033,6 +2986,71 @@ fn run_turn(thread_id: &str, message_id: &str, text: &str, cwd: &str) -> Result<
                                     ) {
                                         eprintln!("opencode_runner: tool activity: {}", e.0);
                                     }
+                                }
+                                // The watcher spawns only after the inProgress
+                                // upsert above: a process that exits before the
+                                // first probe must not have its completion
+                                // overwritten back to running by this write.
+                                if backgrounded && let Some(pid) = pid {
+                                    let activity_id2 = format!("opencode-tool-{tool_call_id}");
+                                    let thread_id2 = thread_id.to_string();
+                                    let turn_id2 = turn_id.clone();
+                                    let input2 = input.clone();
+                                    let output2 = output.clone();
+                                    let tool_name2 = tool_name.to_string();
+                                    std::thread::spawn(move || {
+                                        // kill -0 probe; the process is
+                                        // gone when the probe fails.
+                                        loop {
+                                            let alive = Command::new("kill")
+                                                .args(["-0", &pid.to_string()])
+                                                .stdout(Stdio::null())
+                                                .stderr(Stdio::null())
+                                                .status()
+                                                .map(|st| st.success())
+                                                .unwrap_or(false);
+                                            if !alive {
+                                                break;
+                                            }
+                                            std::thread::sleep(std::time::Duration::from_secs(2));
+                                        }
+                                        if let Ok(c) = open_state_rw() {
+                                            let _ = c.execute_batch("PRAGMA busy_timeout = 5000;");
+                                            // A reverted turn drops its transcript
+                                            // rows; writing completion here must
+                                            // not resurrect the deleted activity.
+                                            let turn_alive = if turn_id2.is_empty() {
+                                                true
+                                            } else {
+                                                c.query_row(
+                                                    "SELECT 1 FROM projection_turns WHERE thread_id = ?1 AND turn_id = ?2 LIMIT 1",
+                                                    rusqlite::params![thread_id2, turn_id2],
+                                                    |_| Ok(()),
+                                                )
+                                                .is_ok()
+                                            };
+                                            if !turn_alive {
+                                                return;
+                                            }
+                                            let payload = json!({
+                                                "toolCallId": activity_id2.strip_prefix("opencode-tool-").unwrap_or(""),
+                                                "toolName": tool_name2,
+                                                "status": "completed",
+                                                "input": input2,
+                                                "detail": output2,
+                                            });
+                                            let _ = crate::acp_runner::upsert_activity(
+                                                &c,
+                                                &activity_id2,
+                                                &thread_id2,
+                                                &turn_id2,
+                                                "info",
+                                                "command_execution",
+                                                "Background command finished",
+                                                &payload,
+                                            );
+                                        }
+                                    });
                                 }
                             }
                         }
