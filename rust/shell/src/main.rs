@@ -237,6 +237,9 @@ mod state {
         pub pending_approvals: Vec<(String, String, bool)>,
         pub pending_inputs: Vec<(String, Vec<(String, String, Vec<String>)>)>,
         pub input_answers: std::collections::HashMap<(String, String), String>,
+        pub pending_plans: Vec<(String, String)>,
+        pub plan_source: Option<(String, String)>,
+        pub expanded_plans: std::collections::HashSet<String>,
         pub rename_thread: Option<String>,
         pub rename_input: TextEdit,
         pub tools_overflow_open: bool,
@@ -580,6 +583,9 @@ mod state {
             pending_approvals: Vec::new(),
             pending_inputs: Vec::new(),
             input_answers: std::collections::HashMap::new(),
+            pending_plans: Vec::new(),
+            plan_source: None,
+            expanded_plans: std::collections::HashSet::new(),
             rename_thread: None,
             rename_input: TextEdit::default(),
             tools_overflow_open: false,
@@ -927,6 +933,22 @@ mod state {
             }
         }
         s.pending_inputs = pending_inputs;
+        // proposed plans: rows not yet implemented render as actionable cards.
+        s.pending_plans = detail
+            .get("thread")
+            .and_then(|t| t.get("proposedPlans"))
+            .and_then(Value::as_array)
+            .map(|rows| {
+                rows.iter()
+                    .filter(|r| r.get("implementedAt").is_none_or(Value::is_null))
+                    .filter_map(|r| {
+                        let id = r.get("id").and_then(Value::as_str)?.to_string();
+                        let md = r.get("planMarkdown").and_then(Value::as_str).unwrap_or("").to_string();
+                        if md.trim().is_empty() { None } else { Some((id, md)) }
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
         // visual.shown activities: keep any spec already fetched, merge by id.
         if let Some(acts) = detail
             .get("thread")
@@ -3305,6 +3327,79 @@ fn transcript(s: &ShellState, k: &Kit, _win_h: f32) -> El {
                 )
                 .child(buttons),
         );
+    }
+    for (pi, (plan_id, markdown)) in s.pending_plans.clone().iter().enumerate() {
+        let expanded = s.expanded_plans.contains(plan_id);
+        let pid = plan_id.clone();
+        let title = markdown.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("Proposed plan")
+            .trim_start_matches('#').trim().chars().take(80).collect::<String>();
+        let chev = if expanded { "⌄" } else { "›" };
+        let pid_toggle = plan_id.clone();
+        let head = el().key(format!("plan-{pi}-head"))
+            .role("button")
+            .label(format!("Plan: {title}"))
+            .on_press(move |s: &mut crate::state::ShellState| {
+                if s.expanded_plans.contains(&pid_toggle) {
+                    s.expanded_plans.remove(&pid_toggle);
+                } else {
+                    s.expanded_plans.insert(pid_toggle.clone());
+                }
+            })
+            .child(
+                row().key(format!("plan-{pi}-head-row"))
+                    .h(20.0)
+                    .items_center()
+                    .gap(6.0)
+                    .child(rune::icon(&rune_theme_opencode::icons::FILE_DOCUMENT, 11.0).color(k.c.text_muted))
+                    .child(
+                        text(format!("{title} {chev}")).font(type_::LABEL).color(k.c.text_base).truncate(),
+                    ),
+            );
+        let mut card = col().key(format!("plan-{pi}"))
+            .w_full()
+            .max_w(588.0)
+            .gap(6.0)
+            .px(12.0)
+            .py(8.0)
+            .radius(12.0)
+            .border(1.0, k.c.border_base)
+            .fill(k.c.layer_01)
+            .child(head);
+        if expanded {
+            let body: String = markdown.lines().take(60).collect::<Vec<_>>().join("\n");
+            card = card.child(
+                el().key(format!("plan-{pi}-body"))
+                    .child(
+                        text(body).font(type_::MONO_CAPTION).color(k.c.text_muted).wrap(),
+                    ),
+            );
+        }
+        let pid_impl = pid.clone();
+        let md_impl = markdown.clone();
+        card = card.child(
+            el().key(format!("plan-{pi}-implement"))
+                .role("button")
+                .label("Implement plan")
+                .on_press(move |s: &mut crate::state::ShellState| {
+                    // upstream: implementing restores a composer draft with the
+                    // plan attached, so the user can edit before sending.
+                    let tid = s.selected_thread.clone().unwrap_or_default();
+                    if tid.is_empty() {
+                        return;
+                    }
+                    s.plan_source = Some((tid, pid_impl.clone()));
+                    if s.prompt.text.trim().is_empty() {
+                        s.prompt = rune::TextEdit::new("Implement this plan.".to_string());
+                    }
+                    s.status = "Plan attached — send to implement".into();
+                    let _ = &md_impl;
+                })
+                .child(
+                    el().px(8.0).py(2.0).radius(6.0).border(1.0, k.c.border_base).w_fit()
+                        .child(text("Implement").font(type_::LABEL).color(k.c.text_base)),
+                ),
+        );
+        list = list.child(card);
     }
     for (ii, (rid, questions)) in s.pending_inputs.clone().iter().enumerate() {
         let mut card = col().key(format!("input-{ii}"))

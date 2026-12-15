@@ -1702,7 +1702,14 @@ fn send_message(
         }
     };
     let optimistic_attachments = attachments.clone();
-    let cmd = json!({
+    let plan_source: Option<(String, String)> = {
+        let (tx, rx) = channel();
+        handle.update(move |s, _tx| {
+            let _ = tx.send(s.plan_source.clone());
+        });
+        rx.recv().ok().flatten()
+    };
+    let mut cmd = json!({
         "type": "thread.turn.start",
         "commandId": uuid(),
         "threadId": tid,
@@ -1717,6 +1724,14 @@ fn send_message(
         "modelSelection": model_selection(handle),
         "createdAt": now_iso(),
     });
+    if let Some((plan_tid, plan_id)) = plan_source {
+        if plan_tid == tid {
+            cmd["sourceProposedPlan"] = json!({"threadId": plan_tid, "planId": plan_id});
+            handle.update(move |s, _tx| {
+                s.plan_source = None;
+            });
+        }
+    }
     // optimistic: upstream renders the user bubble immediately on send
     let optimistic = text.clone();
     handle.update(move |s, _tx| {
