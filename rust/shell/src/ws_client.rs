@@ -333,6 +333,25 @@ impl Client {
         }
     }
 
+    /// POST a JSON body to a backend HTTP route; fire-and-forget usable.
+    pub fn post_json(&self, path: &str, body: Value) -> Option<Value> {
+        let url = format!("{}{}", self.base, path);
+        let agent = ureq::AgentBuilder::new()
+            .timeout(std::time::Duration::from_secs(5))
+            .build();
+        let mut req = agent.post(&url).set("Origin", &self.base);
+        if let Some(cookie) = &self.cookie {
+            req = req.set("Cookie", cookie);
+        }
+        match req.send_json(body) {
+            Ok(r) => r.into_json::<Value>().ok(),
+            Err(e) => {
+                eprintln!("ws_client: POST {path} failed: {e}");
+                None
+            }
+        }
+    }
+
     pub fn is_alive(&self) -> bool {
         self.alive.load(Ordering::Relaxed)
     }

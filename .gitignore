@@ -57,3 +57,8 @@ __screenshots__/
 # Local Cloudflare deployment bundles and source maps.
 .wrangler/
 rust/browserhost-rs/target/
+rust/shell/target/
+rust/app/target/
+
+# Rust desktop packaging output
+/dist/rust-desktop-linux/

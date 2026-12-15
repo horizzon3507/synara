@@ -529,43 +529,252 @@ fn is_auth_failure(status: u16) -> bool {
 /// Live usage fetch with the full rotation discipline. Returns the shaped
 /// snapshot body or an error string; the caller combines it with passive
 /// evidence exactly like upstream does.
+/// Upstream #2500: usage is read through the official `codex app-server`
+/// (`account/read` + `account/rateLimits/read`) instead of redeeming the
+/// CLI's rotating refresh token against the ChatGPT backend directly. The
+/// CLI owns its credential lifecycle — this probe never writes auth.json,
+/// so an out-of-band rotation can no longer be burned by the usage meter.
+/// Returns (account_read_result, rate_limits_result).
+fn app_server_account_usage() -> Result<(Value, Value), WsErr> {
+    use std::io::{BufRead, BufReader, Write};
+    use std::process::{Command, Stdio};
+
+    let mut child = Command::new(crate::codex_runner::codex_binary())
+        .arg("app-server")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| err(&format!("codex app-server spawn: {e}")))?;
+    let mut stdin = child.stdin.take().ok_or_else(|| err("no stdin"))?;
+    let stdout = child.stdout.take().ok_or_else(|| err("no stdout"))?;
+
+    let (tx, rx) = std::sync::mpsc::channel::<Value>();
+    std::thread::spawn(move || {
+        let mut reader = BufReader::new(stdout);
+        loop {
+            let mut line = String::new();
+            let n = reader.read_line(&mut line).unwrap_or(0);
+            if n == 0 {
+                break;
+            }
+            if let Ok(v) = serde_json::from_str::<Value>(line.trim()) {
+                if tx.send(v).is_err() {
+                    break;
+                }
+            }
+        }
+    });
+
+    let mut write = |v: Value| -> Result<(), WsErr> {
+        let mut text = serde_json::to_string(&v).map_err(|e| err(&e.to_string()))?;
+        text.push('\n');
+        stdin
+            .write_all(text.as_bytes())
+            .and_then(|_| stdin.flush())
+            .map_err(|e| err(&format!("codex app-server write: {e}")))
+    };
+
+    let result = (|| -> Result<(Value, Value), WsErr> {
+        write(json!({
+            "jsonrpc":"2.0", "id":1, "method":"initialize",
+            "params":{
+                "clientInfo":{"name":"synara_desktop","title":"Synara Desktop","version":"0.1.0"},
+                "capabilities":{"experimentalApi":true},
+            },
+        }))?;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        let mut account: Option<Value> = None;
+        let mut rate_limits: Option<Value> = None;
+        let mut sent_reads = false;
+        loop {
+            if account.is_some() && rate_limits.is_some() {
+                break;
+            }
+            let remaining = deadline.checked_duration_since(std::time::Instant::now());
+            let Some(remaining) = remaining else {
+                return Err(err("codex app-server usage read timed out"));
+            };
+            let Ok(v) = rx.recv_timeout(remaining) else {
+                return Err(err("codex app-server usage read timed out"));
+            };
+            let id = v.get("id").and_then(Value::as_i64).unwrap_or(-1);
+            if id == 1 && !sent_reads {
+                write(json!({"jsonrpc":"2.0","method":"initialized"}))?;
+                write(json!({"jsonrpc":"2.0","id":2,"method":"account/read","params":{}}))?;
+                write(json!({"jsonrpc":"2.0","id":3,"method":"account/rateLimits/read","params":{}}))?;
+                sent_reads = true;
+                continue;
+            }
+            if id == 2 || id == 3 {
+                // A rejected request (method unknown to this CLI release,
+                // upstream-params mismatch) must fail the probe: treating it
+                // as an empty success would replace the last known quotas
+                // with a healthy-but-empty snapshot.
+                if let Some(error) = v.get("error") {
+                    let message = error
+                        .get("message")
+                        .and_then(Value::as_str)
+                        .unwrap_or("codex app-server rejected the usage read");
+                    return Err(err(message));
+                }
+                let result = v.get("result").cloned().unwrap_or(Value::Null);
+                if id == 2 {
+                    account = Some(result);
+                } else {
+                    rate_limits = Some(result);
+                }
+            }
+        }
+        let rate_limits = rate_limits.unwrap_or(Value::Null);
+        if rate_limits.is_null() {
+            return Err(err("codex app-server returned no rate limits"));
+        }
+        Ok((account.unwrap_or(Value::Null), rate_limits))
+    })();
+    let _ = child.kill();
+    let _ = child.wait();
+    result
+}
+
+fn window_label_by_mins(mins: i64, fallback: &str) -> String {
+    match mins {
+        300 => "5h".to_string(),
+        10_080 => "Weekly".to_string(),
+        _ => fallback.to_string(),
+    }
+}
+
+/// Upstream `asFiniteNumber`: several provider APIs send numeric quotas as
+/// strings, so accept both representations.
+fn as_finite_number(value: Option<&Value>) -> Option<f64> {
+    match value {
+        Some(v) => v
+            .as_f64()
+            .or_else(|| v.as_str().and_then(|s| s.trim().parse::<f64>().ok())),
+        None => None,
+    }
+}
+
+/// Port of the upstream post-#2500 parser: the app-server payload uses
+/// camelCase windows under `rateLimitsByLimitId.codex` (or `rateLimits`),
+/// each with usedPercent/resetsAt/windowDurationMins, plus credits and
+/// planType at the bucket level.
+fn parse_appserver_usage(json: &Value, now: i64) -> (Vec<Value>, Vec<Value>, Option<String>) {
+    let _ = now;
+    let root = json;
+    let rate_limit = root
+        .get("rateLimitsByLimitId")
+        .and_then(|m| m.get("codex"))
+        .or_else(|| root.get("rateLimits"))
+        .cloned()
+        .unwrap_or(Value::Null);
+    let mut limits: Vec<Value> = Vec::new();
+    let mut usage_lines: Vec<Value> = Vec::new();
+    let mut push_window = |label: &str, window_value: Option<&Value>, fallback_mins: i64| {
+        let Some(window) = window_value else { return };
+        if !window.is_object() {
+            return;
+        }
+        let used = clamp_percent(as_finite_number(window.get("usedPercent")));
+        let resets = as_finite_number(window.get("resetsAt"))
+            .filter(|secs| *secs > 0.0)
+            .map(|secs| crate::todo::iso_from_ms(secs as i64 * 1000));
+        let window_mins = as_finite_number(window.get("windowDurationMins"))
+            .map(|m| m as i64)
+            .unwrap_or(fallback_mins);
+        if used.is_none() && resets.is_none() {
+            return;
+        }
+        // Plans differ: some report only a weekly window in the primary
+        // slot, so the label follows the reported duration.
+        let mut entry = json!({
+            "window": window_label_by_mins(window_mins, label),
+            "windowDurationMins": window_mins,
+        });
+        if let Some(u) = used {
+            entry["usedPercent"] = json!(u);
+        }
+        if let Some(r) = resets {
+            entry["resetsAt"] = json!(r);
+        }
+        limits.push(entry);
+    };
+    push_window("5h", rate_limit.get("primary"), 300);
+    push_window("Weekly", rate_limit.get("secondary"), 10_080);
+
+    let credits = rate_limit.get("credits");
+    let balance = as_finite_number(credits.and_then(|c| c.get("balance")));
+    let unlimited = credits
+        .and_then(|c| c.get("unlimited"))
+        .and_then(Value::as_bool)
+        == Some(true);
+    let has_credits = credits
+        .and_then(|c| c.get("hasCredits"))
+        .and_then(Value::as_bool);
+    if let Some(balance) = balance {
+        if !unlimited && (has_credits != Some(false) || balance > 0.0) {
+            let estimate = balance * CREDIT_LIST_PRICE_USD;
+            usage_lines.push(json!({
+                "label": "Credits",
+                "value": format!("{balance:.2} remaining (≈ ${estimate:.2})"),
+            }));
+        }
+    }
+    let plan = rate_limit
+        .get("planType")
+        .and_then(Value::as_str)
+        .filter(|p| *p != "unknown")
+        .map(|p| {
+            let mut chars = p.chars();
+            match chars.next() {
+                Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+                None => String::new(),
+            }
+        });
+    (limits, usage_lines, plan)
+}
+
 pub fn fetch_live_codex_usage() -> Result<Value, WsErr> {
     let now = now_ms();
-    let mut auth = resolve_codex_auth().ok_or_else(|| err("codex auth required"))?;
-    let mut allow_redeem = true;
-    if needs_refresh(&auth, now) {
-        match refresh_auth(&auth, allow_redeem, now) {
-            RefreshOutcome::Updated(updated, redeemed) => {
-                allow_redeem = allow_redeem && !redeemed;
-                auth = updated;
-            }
-            RefreshOutcome::NeedsAuth => return Err(err("codex auth required")),
-            RefreshOutcome::Unavailable => {}
+    let auth = resolve_codex_auth().ok_or_else(|| err("codex auth required"))?;
+    let _ = &auth;
+    let (account_read, rate_limits) = app_server_account_usage()?;
+    // Signed-out or API-key logins have no usage endpoint (upstream maps
+    // them to needsAuth/unsupported snapshots; this interface reports the
+    // same as a fetch error).
+    let account = account_read.get("account").cloned().unwrap_or(Value::Null);
+    if !account.is_object() {
+        return Err(err("codex auth required"));
+    }
+    if account.get("type").and_then(Value::as_str) != Some("chatgpt") {
+        return Err(err(
+            "Codex API-key auth has no usage endpoint. Sign in with ChatGPT to see usage.",
+        ));
+    }
+    // A login change mid-read must not cache another account's usage under
+    // this account's key.
+    let reported = rate_limits.get("accountId").and_then(Value::as_str);
+    if let (Some(stored), Some(reported)) = (
+        auth_account_id(&auth),
+        reported,
+    ) {
+        if stored != reported {
+            return Err(err(
+                "The Codex account changed during the usage check; retrying shortly.",
+            ));
         }
     }
-    let (mut status, mut body, mut headers) = http_get_json(USAGE_URL, &auth)?;
-    if is_auth_failure(status) {
-        // Stored expiry can lag reality: refresh/re-read and retry once with
-        // a genuinely different token — a second redemption can only burn.
-        if let RefreshOutcome::Updated(updated, _) = refresh_auth(&auth, allow_redeem, now) {
-            if updated.access_token != auth.access_token {
-                auth = updated;
-                let retry = http_get_json(USAGE_URL, &auth)?;
-                status = retry.0;
-                body = retry.1;
-                headers = retry.2;
-            }
-        }
-    }
-    if status != 200 {
-        return Err(err(&format!("codex usage unavailable ({status})")));
-    }
-    let (limits, usage_lines, plan) = parse_codex_usage(&body, &headers, now);
+    let (limits, usage_lines, plan) = parse_appserver_usage(&rate_limits, now);
     Ok(json!({
         "limits": limits,
         "usageLines": usage_lines,
         "planName": plan,
     }))
+}
+
+fn auth_account_id(auth: &CodexOAuth) -> Option<&str> {
+    auth.account_id.as_deref().filter(|s| !s.is_empty())
 }
 
 // TTL cache mirroring upstream: 5 minutes for healthy snapshots, 60 seconds
@@ -664,6 +873,48 @@ mod tests {
             base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(br#"{"exp": 1700000000}"#);
         let token = format!("header.{payload}.sig");
         assert_eq!(decode_jwt_exp_ms(&token), Some(1_700_000_000_000));
+    }
+
+    /// Upstream #2500 shape: camelCase app-server windows under
+    /// rateLimitsByLimitId.codex, credits and planType at the bucket level.
+    #[test]
+    fn appserver_usage_parsing_matches_upstream_shape() {
+        let payload = json!({
+            "rateLimitsByLimitId": {
+                "codex": {
+                    "primary": {"usedPercent": 42.0, "windowDurationMins": 300, "resetsAt": 1_700_000_000},
+                    "secondary": {"usedPercent": 7.5, "windowDurationMins": 10080, "resetsAt": 1_700_100_000},
+                    "credits": {"hasCredits": true, "unlimited": false, "balance": 125.0},
+                    "planType": "plus",
+                }
+            },
+            "accountId": "account-a",
+        });
+        let (limits, lines, plan) = parse_appserver_usage(&payload, 1_000_000);
+        assert_eq!(limits.len(), 2);
+        assert_eq!(limits[0]["window"], "5h");
+        assert_eq!(limits[0]["usedPercent"], 42.0);
+        assert_eq!(limits[0]["windowDurationMins"], 300);
+        assert_eq!(limits[1]["window"], "Weekly");
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0]["value"].as_str().unwrap().contains("125.00"));
+        assert_eq!(plan.as_deref(), Some("Plus"));
+    }
+
+    /// A weekly-only plan reporting its single window in the primary slot
+    /// must label by duration, never as the 5h window.
+    #[test]
+    fn appserver_weekly_only_window_keeps_its_label() {
+        let payload = json!({
+            "rateLimits": {
+                "primary": {"usedPercent": 20.0, "windowDurationMins": 10080, "resetsAt": 1_700_000_000},
+                "planType": "unknown",
+            }
+        });
+        let (limits, _, plan) = parse_appserver_usage(&payload, 0);
+        assert_eq!(limits.len(), 1);
+        assert_eq!(limits[0]["window"], "Weekly");
+        assert!(plan.is_none(), "unknown plan must not surface: {plan:?}");
     }
 
     #[test]

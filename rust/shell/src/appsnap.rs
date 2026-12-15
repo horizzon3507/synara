@@ -579,9 +579,16 @@ mod tests {
             AudioLevelStatus::Active
         );
         let mut seen = Vec::new();
-        for _ in 0..2 {
-            if let Ok(level) = levels.recv_timeout(std::time::Duration::from_secs(2)) {
+        // The helper's exit detection lags its stdout write by a poll
+        // interval, so exactly two timed receives race it: collect until the
+        // terminal zero arrives, bounded by an overall deadline.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+        while std::time::Instant::now() < deadline {
+            if let Ok(level) = levels.recv_timeout(std::time::Duration::from_millis(500)) {
                 seen.push(level);
+                if level == 0.0 {
+                    break;
+                }
             }
         }
         assert!(

@@ -2205,6 +2205,7 @@ async fn serve_native_socket(
     // their normal reply; anything else answers an Exit failure so callers
     // never hang waiting for an upstream that does not exist.
     eprintln!("ws_relay: serving socket natively (upstream unavailable or disabled)");
+    crate::checkpointing::ensure_live_reactor();
     let (mut client_tx, mut client_rx) = client.split();
     let (native_tx, mut native_rx) = unbounded_channel::<ClientMessage>();
     let streams: std::sync::Arc<

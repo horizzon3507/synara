@@ -455,10 +455,11 @@ fn run_turn(thread_id: &str, message_id: &str, text: &str, cwd: &str) -> Result<
         .unwrap_or_else(|_| "full-access".to_string());
     conn.execute(
         "INSERT OR REPLACE INTO projection_thread_sessions \
-         (thread_id, status, provider_name, provider_session_id, provider_thread_id, active_turn_id, last_error, updated_at, runtime_mode) \
-         VALUES (?1, 'running', 'commandcode', NULL, NULL, ?2, NULL, ?3, \
-          COALESCE((SELECT runtime_mode FROM projection_thread_sessions WHERE thread_id = ?1), 'full-access'))",
-        params![thread_id, turn_id, now],
+         (thread_id, status, provider_name, provider_session_id, provider_thread_id, active_turn_id, last_error, updated_at, runtime_mode, provider_instance_id) \
+         VALUES (?1, 'running', 'commandcode', ?4, ?4, ?2, NULL, ?3, \
+          COALESCE((SELECT runtime_mode FROM projection_thread_sessions WHERE thread_id = ?1), 'full-access'), \
+          (SELECT provider_instance_id FROM projection_thread_sessions WHERE thread_id = ?1))",
+        params![thread_id, turn_id, now, stored_session],
     )
     .map_err(|e| err(format!("session start: {e}")))?;
     session_set_event(
@@ -467,11 +468,7 @@ fn run_turn(thread_id: &str, message_id: &str, text: &str, cwd: &str) -> Result<
         &json!({"threadId": thread_id, "status": "running", "providerName": "commandcode", "activeTurnId": turn_id, "runtimeMode": turn_runtime_mode, "lastError": null, "updatedAt": now}),
     )?;
 
-    let cwd = if !cwd.is_empty() && std::path::Path::new(cwd).is_dir() {
-        cwd.to_string()
-    } else {
-        std::env::var("HOME").unwrap_or_else(|_| "/".to_string())
-    };
+    let cwd = cwd.to_string();
     let model_selection = conn
         .query_row(
             "SELECT model_selection_json FROM projection_threads WHERE thread_id = ?1",
@@ -519,7 +516,7 @@ fn run_turn(thread_id: &str, message_id: &str, text: &str, cwd: &str) -> Result<
         prompt_text = crate::provider_attachments::append_file_attachments_prompt_block(
             &prompt_text,
             &attachments,
-            false,
+            true,
         );
         if prompt_text.trim().is_empty() {
             return Err(err("A prompt or file attachment is required."));
@@ -949,6 +946,7 @@ fn run_turn(thread_id: &str, message_id: &str, text: &str, cwd: &str) -> Result<
                 None,
             );
             set_turn_state(&conn, thread_id, &turn_id, state, true)?;
+            crate::orchestration_engine::pause_goal_for_terminal_state(thread_id, state);
             if let Some(session) = provider_session_id(thread_id) {
                 set_session(&conn, thread_id, status, Some(""), None, Some(&session))?;
             } else {
@@ -978,6 +976,7 @@ fn run_turn(thread_id: &str, message_id: &str, text: &str, cwd: &str) -> Result<
                 None,
             );
             set_turn_state(&conn, thread_id, &turn_id, state, true)?;
+            crate::orchestration_engine::pause_goal_for_terminal_state(thread_id, state);
             set_session(&conn, thread_id, status, Some(""), Some(&e.0), None)?;
             session_set_event(
                 &conn,
