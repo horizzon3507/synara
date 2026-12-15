@@ -1708,7 +1708,12 @@ fn send_message(
     // Edit-and-resend: when the composer was prefilled from a user message,
     // the send goes through the rollback-aware upstream command instead of a
     // fresh turn.
-    let edit_target: Option<(String, String)> = {
+    // Steering targets the live turn, never the message being edited: without
+    // this guard a steer sent mid-edit would roll the edited prompt back and
+    // prune its conversation tail instead of injecting into the running turn.
+    let edit_target: Option<(String, String)> = if dispatch_mode == Some("steer") {
+        None
+    } else {
         let (tx, rx) = channel();
         handle.update(move |s, _tx| {
             let _ = tx.send(s.edit_target.clone());
