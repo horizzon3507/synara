@@ -235,8 +235,9 @@ mod state {
         pub undo_files_confirm: Option<String>,
         pub change_diff: Option<(String, String)>,
         pub pending_approvals: Vec<(String, String, bool)>,
-        pub pending_inputs: Vec<(String, Vec<(String, String, Vec<String>)>)>,
+        pub pending_inputs: Vec<(String, Vec<(String, String, Vec<String>, bool)>)>,
         pub input_answers: std::collections::HashMap<(String, String), String>,
+        pub input_multi: std::collections::HashMap<(String, String), Vec<String>>,
         pub pending_plans: Vec<(String, String)>,
         pub plan_source: Option<(String, String)>,
         pub expanded_plans: std::collections::HashSet<String>,
@@ -583,6 +584,7 @@ mod state {
             pending_approvals: Vec::new(),
             pending_inputs: Vec::new(),
             input_answers: std::collections::HashMap::new(),
+            input_multi: std::collections::HashMap::new(),
             pending_plans: Vec::new(),
             plan_source: None,
             expanded_plans: std::collections::HashSet::new(),
@@ -884,7 +886,7 @@ mod state {
                     .collect()
             })
             .unwrap_or_default();
-        let mut pending_inputs: Vec<(String, Vec<(String, String, Vec<String>)>)> = Vec::new();
+        let mut pending_inputs: Vec<(String, Vec<(String, String, Vec<String>, bool)>)> = Vec::new();
         if let Some(acts) = detail
             .get("thread")
             .and_then(|t| t.get("activities"))
@@ -900,16 +902,10 @@ mod state {
                     continue;
                 }
                 let questions = pl.get("questions").and_then(Value::as_array).cloned().unwrap_or_default();
-                // Render any request whose questions are all single-select:
-                // each question's options answer independently and the card
-                // submits once every question has a pick.
-                let mut parsed: Vec<(String, String, Vec<String>)> = Vec::new();
+                let mut parsed: Vec<(String, String, Vec<String>, bool)> = Vec::new();
                 let mut supported = !questions.is_empty();
                 for q in &questions {
-                    if q.get("multiSelect").and_then(Value::as_bool).unwrap_or(false) {
-                        supported = false;
-                        break;
-                    }
+                    let multi = q.get("multiSelect").and_then(Value::as_bool).unwrap_or(false);
                     let qid = q.get("id").and_then(Value::as_str).unwrap_or("q").to_string();
                     let qtext = q.get("question").and_then(Value::as_str).unwrap_or("Input requested").to_string();
                     let options: Vec<String> = q
@@ -925,7 +921,7 @@ mod state {
                         supported = false;
                         break;
                     }
-                    parsed.push((qid, qtext, options));
+                    parsed.push((qid, qtext, options, multi));
                 }
                 if supported {
                     pending_inputs.push((rid, parsed));
@@ -3402,6 +3398,7 @@ fn transcript(s: &ShellState, k: &Kit, _win_h: f32) -> El {
         list = list.child(card);
     }
     for (ii, (rid, questions)) in s.pending_inputs.clone().iter().enumerate() {
+        let has_multi = questions.iter().any(|(_, _, _, m)| *m);
         let mut card = col().key(format!("input-{ii}"))
             .w_full()
             .max_w(588.0)
@@ -3411,12 +3408,14 @@ fn transcript(s: &ShellState, k: &Kit, _win_h: f32) -> El {
             .radius(12.0)
             .border(1.0, k.c.border_base)
             .fill(k.c.layer_01);
-        let mut answered = 0usize;
-        for (qi, (qid, qtext, options)) in questions.iter().enumerate() {
-            let pick = s.input_answers.get(&(rid.clone(), qid.clone())).cloned();
-            if pick.is_some() {
-                answered += 1;
+        let mut single_answered = 0usize;
+        let single_total = questions.iter().filter(|(_, _, _, m)| !*m).count();
+        for (qi, (qid, qtext, options, multi)) in questions.iter().enumerate() {
+            let single_pick = s.input_answers.get(&(rid.clone(), qid.clone())).cloned();
+            if single_pick.is_some() {
+                single_answered += 1;
             }
+            let multi_picks = s.input_multi.get(&(rid.clone(), qid.clone())).cloned().unwrap_or_default();
             let mut opts = row().key(format!("input-{ii}-q{qi}-opts"))
                 .gap(8.0)
                 .items_center();
@@ -3425,25 +3424,40 @@ fn transcript(s: &ShellState, k: &Kit, _win_h: f32) -> El {
                 let qid_o = qid.clone();
                 let label_o = label.clone();
                 let thread_id_o = s.selected_thread.clone().unwrap_or_default();
-                let total = questions.len();
-                let selected = pick.as_deref() == Some(label.as_str());
+                let is_multi = *multi;
+                let selected = if is_multi {
+                    multi_picks.iter().any(|p| p == label)
+                } else {
+                    single_pick.as_deref() == Some(label.as_str())
+                };
                 opts = opts.child(
                     el().key(format!("input-{ii}-q{qi}-opt-{oi}"))
                         .role("button")
                         .label(label.clone())
                         .on_press(move |s: &mut crate::state::ShellState| {
+                            if is_multi {
+                                let key = (rid_o.clone(), qid_o.clone());
+                                let mut picks = s.input_multi.get(&key).cloned().unwrap_or_default();
+                                if picks.iter().any(|p| p == &label_o) {
+                                    picks.retain(|p| p != &label_o);
+                                } else {
+                                    picks.push(label_o.clone());
+                                }
+                                s.input_multi.insert(key, picks);
+                                return;
+                            }
                             s.input_answers.insert((rid_o.clone(), qid_o.clone()), label_o.clone());
-                            // auto-submit when the final open question gets its pick
-                            let done = s.pending_inputs.iter()
+                            // auto-submit when the request is all single-select
+                            // and the final open question just got its pick
+                            let all_single = s.pending_inputs.iter()
                                 .find(|(r2, _)| r2 == &rid_o)
                                 .map(|(_, qs)| {
-                                    qs.iter().all(|(q2, _, _)| {
-                                        s.input_answers.contains_key(&(rid_o.clone(), q2.clone()))
+                                    qs.iter().all(|(q2, _, _, m2)| {
+                                        !*m2 && s.input_answers.contains_key(&(rid_o.clone(), q2.clone()))
                                     })
                                 })
                                 .unwrap_or(false);
-                            let _ = total;
-                            if done && !thread_id_o.is_empty() {
+                            if all_single && !thread_id_o.is_empty() {
                                 let answers: serde_json::Map<String, serde_json::Value> = s.input_answers.iter()
                                     .filter(|((r2, _), _)| r2 == &rid_o)
                                     .map(|((_, q2), a)| (q2.clone(), serde_json::Value::String(a.clone())))
@@ -3473,9 +3487,48 @@ fn transcript(s: &ShellState, k: &Kit, _win_h: f32) -> El {
                     .child(opts),
             );
         }
-        if questions.len() > 1 && answered < questions.len() {
+        if has_multi {
+            // mixed forms submit explicitly: single picks become strings,
+            // multi picks arrays, matching the upstream answer contract.
+            let ready = single_answered >= single_total;
+            let rid_s = rid.clone();
+            let thread_id_s = s.selected_thread.clone().unwrap_or_default();
             card = card.child(
-                text(format!("{answered}/{} answered", questions.len())).font(type_::LABEL).color(k.c.text_faint),
+                el().key(format!("input-{ii}-submit"))
+                    .role("button")
+                    .label("Submit answers")
+                    .on_press(move |s: &mut crate::state::ShellState| {
+                        if !ready || thread_id_s.is_empty() {
+                            return;
+                        }
+                        let mut answers = serde_json::Map::new();
+                        if let Some((_, qs)) = s.pending_inputs.iter().find(|(r2, _)| r2 == &rid_s) {
+                            for (q2, _, _, m2) in qs {
+                                if *m2 {
+                                    let picks = s.input_multi.get(&(rid_s.clone(), q2.clone())).cloned().unwrap_or_default();
+                                    answers.insert(q2.clone(), serde_json::json!(picks));
+                                } else if let Some(a) = s.input_answers.get(&(rid_s.clone(), q2.clone())) {
+                                    answers.insert(q2.clone(), serde_json::Value::String(a.clone()));
+                                }
+                            }
+                        }
+                        crate::commands::send(crate::commands::ShellCommand::RespondUserInput(
+                            thread_id_s.clone(),
+                            rid_s.clone(),
+                            serde_json::Value::Object(answers),
+                        ));
+                        s.input_answers.retain(|(r2, _), _| r2 != &rid_s);
+                        s.input_multi.retain(|(r2, _), _| r2 != &rid_s);
+                        s.status = "Responding…".into();
+                    })
+                    .child(
+                        el().px(8.0).py(2.0).radius(6.0).border(1.0, k.c.border_base).w_fit()
+                            .child(text("Submit").font(type_::LABEL).color(if ready { k.c.text_base } else { k.c.text_faint })),
+                    ),
+            );
+        } else if questions.len() > 1 && single_answered < questions.len() {
+            card = card.child(
+                text(format!("{single_answered}/{} answered", questions.len())).font(type_::LABEL).color(k.c.text_faint),
             );
         }
         list = list.child(card);
