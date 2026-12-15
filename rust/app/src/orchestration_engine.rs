@@ -4064,9 +4064,17 @@ fn thread_turn_start(command: &Map<String, Value>) -> Result<Value, WsErr> {
             _ => false,
         };
         if !delivered {
-            return Err(err(
-                "failed to deliver steering message to the active provider turn",
-            ));
+            // The provider advertised native steer but rejected the write —
+            // the message is already journaled as non-queued input, so an
+            // error here orphans it: invisible to the drain, never consumed.
+            // Fall back to the unsupported-provider path instead: re-arm the
+            // message as a queued turn start and interrupt the live turn so
+            // the drain runs it next.
+            let _ = conn.execute(
+                "UPDATE projection_thread_messages SET starts_new_turn = 1 WHERE thread_id = ?1 AND message_id = ?2",
+                params![thread_id, message_id],
+            );
+            cancel_any_provider_turn(&thread_id);
         }
     }
 
