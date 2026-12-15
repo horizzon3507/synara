@@ -240,6 +240,7 @@ mod state {
         pub input_multi: std::collections::HashMap<(String, String), Vec<String>>,
         pub pending_plans: Vec<(String, String)>,
         pub queued_messages: Vec<(String, String)>,
+        pub queue_paused_reason: Option<String>,
         pub plan_source: Option<(String, String)>,
         pub expanded_plans: std::collections::HashSet<String>,
         pub rename_thread: Option<String>,
@@ -588,6 +589,7 @@ mod state {
             input_multi: std::collections::HashMap::new(),
             pending_plans: Vec::new(),
             queued_messages: Vec::new(),
+            queue_paused_reason: None,
             plan_source: None,
             expanded_plans: std::collections::HashSet::new(),
             rename_thread: None,
@@ -962,6 +964,11 @@ mod state {
                     .collect()
             })
             .unwrap_or_default();
+        s.queue_paused_reason = detail
+            .get("thread")
+            .and_then(|t| t.get("queuePausedReason"))
+            .and_then(Value::as_str)
+            .map(str::to_string);
         // visual.shown activities: keep any spec already fetched, merge by id.
         if let Some(acts) = detail
             .get("thread")

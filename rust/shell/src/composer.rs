@@ -812,6 +812,40 @@ pub fn composer_wrap(s: &ShellState, t: &Synara, pane_width: f32) -> El {
             .border(1.0, t.border)
             .fill(t.card)
             .mb(6.0);
+        if let Some(reason) = s.queue_paused_reason.clone() {
+            // upstream QueuedComposerPausedNotice: user stops stay neutral,
+            // failures warn; resume drains the queue again.
+            let detail = match reason.as_str() {
+                "error" => "Paused after an error",
+                "usage-limit" => "Paused: usage limit",
+                _ => "Paused after you stopped the turn",
+            };
+            panel = panel.child(
+                row().key("queued-paused-notice")
+                    .w_full()
+                    .items_center()
+                    .gap(8.0)
+                    .px(12.0)
+                    .py(6.0)
+                    .child(
+                        text(format!("Queue paused · {detail}")).font(type_::LABEL).color(t.muted_foreground).grow(1.0),
+                    )
+                    .child(
+                        el().key("queued-resume")
+                            .role("button")
+                            .label("Resume queued follow-ups")
+                            .on_press(move |s: &mut ShellState| {
+                                if let Some(tid) = s.selected_thread.clone() {
+                                    crate::commands::send(crate::commands::ShellCommand::ResumeQueue(tid));
+                                }
+                            })
+                            .child(
+                                el().px(6.0).py(1.0).radius(5.0).border(1.0, t.border)
+                                    .child(text("Resume").font(type_::LABEL).color(t.foreground)),
+                            ),
+                    ),
+            );
+        }
         for (qi, (mid, qtext)) in s.queued_messages.iter().enumerate() {
             let preview: String = qtext.chars().take(120).collect();
             let mid_edit = mid.clone();

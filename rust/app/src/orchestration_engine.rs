@@ -1498,6 +1498,7 @@ pub fn handle(tag: &str, payload: &Value) -> Result<Value, WsErr> {
         "thread.claude-cache.respond" => claude_cache_followup(command, false),
         "thread.turn.dispatch-queued" => dispatch_queued(command),
         "thread.queued-turn.cancel" => cancel_queued_turn(command),
+        "thread.queue.resume" => queue_resume(command),
         "thread.proposed-plan.upsert" => proposed_plan_upsert(command),
         "thread.turn.diff.complete" => turn_diff_complete(command),
         "thread.revert.complete" => revert_complete(command),
@@ -6069,6 +6070,55 @@ pub(crate) fn continue_queued_turn(thread_id: &str) {
     if thread_has_in_flight(&conn, thread_id).unwrap_or(true) || provider_turn_live(thread_id) {
         return;
     }
+    // Upstream queue pause semantics: a turn the user stopped (or that ended
+    // in error) must not auto-drain the follow-ups queued behind it — the
+    // user explicitly interrupted that line of work. The pause is set lazily
+    // here, the drain's single consumer, and cleared either by an explicit
+    // resume or by a later turn completing successfully (proof the thread is
+    // healthy again). Deriving it at drain time keeps every runner's terminal
+    // write path untouched.
+    let latest_state: Option<String> = conn
+        .query_row(
+            "SELECT state FROM projection_turns              WHERE thread_id = ?1 AND turn_id IS NOT NULL              ORDER BY rowid DESC LIMIT 1",
+            params![thread_id],
+            |r| r.get(0),
+        )
+        .ok();
+    let paused_reason: Option<String> = conn
+        .query_row(
+            "SELECT queue_paused_reason FROM projection_threads WHERE thread_id = ?1",
+            params![thread_id],
+            |r| r.get::<_, Option<String>>(0),
+        )
+        .ok()
+        .flatten();
+    match latest_state.as_deref() {
+        Some("interrupted") | Some("cancelled") if paused_reason.is_none() => {
+            let _ = conn.execute(
+                "UPDATE projection_threads SET queue_paused_reason = 'stopped' WHERE thread_id = ?1",
+                params![thread_id],
+            );
+            return;
+        }
+        Some("error") if paused_reason.is_none() => {
+            let _ = conn.execute(
+                "UPDATE projection_threads SET queue_paused_reason = 'error' WHERE thread_id = ?1",
+                params![thread_id],
+            );
+            return;
+        }
+        _ if paused_reason.is_some() => {
+            if latest_state.as_deref() == Some("completed") {
+                let _ = conn.execute(
+                    "UPDATE projection_threads SET queue_paused_reason = NULL WHERE thread_id = ?1",
+                    params![thread_id],
+                );
+            } else {
+                return;
+            }
+        }
+        _ => {}
+    }
     let next: Option<(String, String, String)> = conn
         .query_row(
             "SELECT message_id, text, dispatch_mode FROM projection_thread_messages              WHERE thread_id = ?1 AND role = 'user' AND dispatch_mode IN ('queue', 'steer') AND starts_new_turn = 1              AND message_id NOT IN (                SELECT COALESCE(pending_message_id, '') FROM projection_turns WHERE thread_id = ?1              )              ORDER BY created_at ASC LIMIT 1",
@@ -9251,6 +9301,25 @@ fn delete_queued_message_projection(
     )
     .ok();
     rebuild_thread_shell_summary_after_history_edit(conn, thread_id, occurred_at)
+}
+
+/// `thread.queue.resume`: clear the queue pause and kick the drain. The
+/// drain itself re-derives terminal state, so a resume with nothing queued
+/// is a harmless no-op.
+fn queue_resume(command: &Map<String, Value>) -> Result<Value, WsErr> {
+    let thread_id = s(command, "threadId").ok_or_else(|| err("missing threadId"))?;
+    let conn = open_state_rw()?;
+    conn.execute_batch("PRAGMA busy_timeout = 5000;")
+        .map_err(|e| err(e.to_string()))?;
+    require_thread(&conn, &thread_id)?;
+    conn.execute(
+        "UPDATE projection_threads SET queue_paused_reason = NULL WHERE thread_id = ?1",
+        params![thread_id],
+    )
+    .map_err(|e| err(format!("clear queue pause: {e}")))?;
+    drop(conn);
+    continue_queued_turn(&thread_id);
+    Ok(json!({ "resumed": true }))
 }
 
 /// `thread.queued-turn.cancel`: drop a follow-up that is still waiting in the

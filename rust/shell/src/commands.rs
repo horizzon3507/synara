@@ -45,6 +45,7 @@ pub enum ShellCommand {
     RespondUserInput(String, String, Value),
     CancelQueuedTurn(String, String, bool, String),
     SteerQueuedTurn(String, String, String),
+    ResumeQueue(String),
     ArchiveThread(String),
     PinThread(String, bool),
     DeleteThread(String),
@@ -898,6 +899,28 @@ pub fn start_executor(handle: AppHandle<ShellState>) {
                         handle.update(move |s, _tx| {
                             s.status = msg;
                         });
+                    }
+                }
+                ShellCommand::ResumeQueue(thread_id) => {
+                    let cmd = json!({
+                        "type": "thread.queue.resume",
+                        "commandId": uuid(),
+                        "threadId": thread_id,
+                        "createdAt": now_iso(),
+                    });
+                    match client.call_result("orchestration.dispatchCommand", cmd) {
+                        Ok(_) => {
+                            handle.update(move |s, _tx| {
+                                s.queue_paused_reason = None;
+                                s.status = "queue resumed".into();
+                            });
+                        }
+                        Err(e) => {
+                            let msg = format!("queue resume failed: {e}");
+                            handle.update(move |s, _tx| {
+                                s.status = msg;
+                            });
+                        }
                     }
                 }
                 ShellCommand::SteerQueuedTurn(thread_id, message_id, text) => {

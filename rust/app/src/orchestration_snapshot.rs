@@ -558,6 +558,18 @@ fn load_threads(conn: &Connection) -> Vec<Value> {
                 .collect()
         };
         tobj.insert("queuedMessages".into(), json!(queued_messages));
+        let queue_paused_reason: Option<String> = conn
+            .query_row(
+                "SELECT queue_paused_reason FROM projection_threads WHERE thread_id = ?1",
+                rusqlite::params![tid],
+                |r| r.get::<_, Option<String>>(0),
+            )
+            .ok()
+            .flatten();
+        tobj.insert(
+            "queuePausedReason".into(),
+            queue_paused_reason.map(Value::String).unwrap_or(Value::Null),
+        );
         tobj.insert(
             "pendingInteractions".into(),
             json!(query_objects(
