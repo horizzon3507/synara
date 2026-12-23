@@ -4069,12 +4069,38 @@ fn thread_turn_start(command: &Map<String, Value>) -> Result<Value, WsErr> {
             // error here orphans it: invisible to the drain, never consumed.
             // Fall back to the unsupported-provider path instead: re-arm the
             // message as a queued turn start and interrupt the live turn so
-            // the drain runs it next.
-            let _ = conn.execute(
-                "UPDATE projection_thread_messages SET starts_new_turn = 1 WHERE thread_id = ?1 AND message_id = ?2",
-                params![thread_id, message_id],
+            // the drain runs it next. The re-arm is journaled, or a repair
+            // replay would resurrect the original non-queued projection and
+            // strand the message again.
+            let now = iso_now_ms();
+            let ev = out_event(
+                "thread.steer-fallback",
+                &thread_id,
+                &now,
+                json!({
+                    "threadId": thread_id,
+                    "messageId": message_id,
+                    "createdAt": now,
+                }),
             );
+            let fb_mid = message_id.clone();
+            let fb_tid = thread_id.clone();
+            let _ = commit_events_with_projection(&conn, &[ev], &command_id, move |c, _| {
+                c.execute(
+                    "UPDATE projection_thread_messages SET starts_new_turn = 1 WHERE thread_id = ?1 AND message_id = ?2",
+                    params![fb_tid, fb_mid],
+                )
+                .map_err(|e| err(format!("steer fallback re-arm: {e}")))?;
+                Ok(())
+            });
             cancel_any_provider_turn(&thread_id);
+            // When the rejection means the turn already finished, its final
+            // drain ran before the re-arm: nothing would ever pick the message
+            // up. The drain no-ops while a turn is still live, so running it
+            // unconditionally is safe — a live interrupt lands its own drain.
+            drop(conn);
+            continue_queued_turn(&thread_id);
+            return Ok(json!({ "queued": true, "steerFallback": true }));
         }
     }
 
@@ -13815,6 +13841,15 @@ fn replay_projection_event(
                     params![stream_id, created_at, human, occurred_at],
                 )
                 .map_err(|e| err(format!("replay shell summary timestamps: {e}")))?;
+            }
+        }
+        "thread.steer-fallback" => {
+            if !ps("messageId").is_empty() {
+                conn.execute(
+                    "UPDATE projection_thread_messages SET starts_new_turn = 1 WHERE thread_id = ?1 AND message_id = ?2",
+                    params![stream_id, ps("messageId")],
+                )
+                .map_err(|e| err(format!("replay steer-fallback: {e}")))?;
             }
         }
         "thread.queued-turn-cancelled" => {
