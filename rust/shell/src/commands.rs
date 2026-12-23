@@ -1759,9 +1759,13 @@ fn send_message(
                         }
                     }
                     other => {
-                        // Rejected edits must not lose the typed replacement:
-                        // the composer already cleared on submit.
+                        // Rejected edits must not lose the typed replacement
+                        // or the attachments: the composer already cleared
+                        // both on submit.
                         s.prompt = rune::TextEdit::new(edit_text.clone());
+                        if !queued_attachments.is_empty() {
+                            s.attachments = queued_attachments.clone();
+                        }
                         s.status = match other {
                             Ok(None) => "edit resend failed: empty reply".into(),
                             Err(e) => format!("edit resend failed: {e}"),

@@ -2969,6 +2969,14 @@ fn transcript(s: &ShellState, k: &Kit, _win_h: f32) -> El {
                             if edit_id.is_empty() {
                                 return;
                             }
+                            // Edit-and-resend rolls the conversation back, so
+                            // the server rejects it while a turn is live —
+                            // surface that instead of arming an edit that can
+                            // only fail.
+                            if s.working {
+                                s.status = "Wait for the turn to finish before editing".into();
+                                return;
+                            }
                             let Some(tid) = s.selected_thread.clone() else {
                                 return;
                             };
