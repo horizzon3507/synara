@@ -141,6 +141,16 @@ fn edge_block_retry_delays_ms() -> Vec<u64> {
 pub(crate) const AUTH_REFRESH_CONTINUATION_PROMPT: &str =
     "Your previous request failed because the Claude login token had expired before a response arrived. The login has been refreshed. Continue the task from where you left off.";
 
+/// Upstream isClaudeStartupLoginExpiredText (#2789): the CLI exits at
+/// startup when the stored login cannot be renewed — its sign-in token is
+/// "still being refreshed, often by another Claude Code process" — or when
+/// the session itself has expired.
+fn is_startup_login_expired_text(text: &str) -> bool {
+    let lower = text.to_lowercase();
+    lower.contains("sign-in token was still being refreshed")
+        || lower.contains("your claude session has expired")
+}
+
 /// Upstream isClaudeExpiredLoginError: an `authentication_failed` assistant
 /// error whose text carries the HTTP 401 status. Anything else (a direct
 /// credential failing, a 403 edge page, a rate limit) is not refreshable.
@@ -2164,6 +2174,19 @@ fn run_turn(thread_id: &str, message_id: &str, text: &str, cwd: &str) -> Result<
                         .or_else(|| v.pointer("/error/message").and_then(Value::as_str))
                         .unwrap_or("claude turn error")
                         .to_string();
+                    // Startup login expiry (#2789): the CLI exits before the
+                    // turn when the stored login cannot be renewed, so an
+                    // in-place continuation is impossible. Renew once — the
+                    // user's retry then succeeds — and end the turn with the
+                    // upstream message instead of a misleading "interrupted".
+                    if is_startup_login_expired_text(&msg) && claude_login_refreshable() {
+                        refresh_claude_login(
+                            model_selection.get("instanceId").and_then(Value::as_str),
+                        );
+                        break Err(err(
+                            "Claude login expired. Run `claude auth login`, then retry.",
+                        ));
+                    }
                     // Expired login (#2466): refresh the stored token through
                     // the official CLI and re-prompt the same process once in
                     // place. Claude Code re-reads the stored credential after a
