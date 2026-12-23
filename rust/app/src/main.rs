@@ -530,7 +530,6 @@ async fn main() {
                 std::thread::sleep(std::time::Duration::from_secs(3600));
             }
         });
-        claude_runner::spawn_credential_keepalive();
         crate::pull_requests::spawn_auto_fix_watcher();
         crate::sidechat_expiry::spawn_expiry_watcher();
         crate::hub_work::spawn_admission_loop();
