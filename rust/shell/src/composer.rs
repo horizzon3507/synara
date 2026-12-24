@@ -398,6 +398,7 @@ fn input_editor(s: &ShellState, t: &Synara, placeholder: &str, min_lines: usize,
         })
         .on_input_change(|s: &mut ShellState, _tx| {
             maybe_prewarm_draft(s);
+            maybe_update_mention(s);
         })
         .on_submit(|s: &mut ShellState, _tx| {
             let text = s.prompt.text.clone();
@@ -496,6 +497,83 @@ fn thread_uses_single_row(s: &ShellState, composer_width: f32) -> bool {
 /// Claude runtime in the background, keyed by a client-generated thread id
 /// that thread.create later reuses, so the first turn skips process start,
 /// init and the MCP handshake. Clearing the draft releases the warm process.
+/// Trailing `@token` detection for the file-mention autocomplete: the token
+/// must start at the text start or after whitespace. Mid-text mentions are a
+/// v1 limitation — only the trailing token completes.
+pub fn mention_token(text: &str) -> Option<String> {
+    // A trailing whitespace means the token is finished — accepting a mention
+    // inserts `@path␣`, and the popup must not reopen for it.
+    if text.is_empty() || text != text.trim_end() {
+        return None;
+    }
+    let tail = text.split_whitespace().next_back()?;
+    let token = tail.strip_prefix('@')?;
+    if token.is_empty() || token.contains(char::is_whitespace) {
+        return None;
+    }
+    Some(token.to_string())
+}
+
+fn mention_cwd(s: &ShellState) -> Option<String> {
+    let tid = s.selected_thread.as_deref()?;
+    let row = s.threads.iter().find(|t| t.id == tid)?;
+    if !row.worktree_path.is_empty() {
+        return Some(row.worktree_path.clone());
+    }
+    s.projects
+        .iter()
+        .find(|p| p.id == row.project_id)
+        .map(|p| p.root.clone())
+        .filter(|r| !r.is_empty())
+}
+
+pub fn maybe_update_mention(s: &mut ShellState) {
+    let Some(query) = mention_token(&s.prompt.text) else {
+        if s.mention_open {
+            s.mention_open = false;
+            s.mention_results.clear();
+            s.mention_query.clear();
+        }
+        return;
+    };
+    if s.mention_open && s.mention_query == query {
+        return;
+    }
+    let Some(cwd) = mention_cwd(s) else {
+        return;
+    };
+    s.mention_open = true;
+    s.mention_query = query.clone();
+    s.mention_sel = 0;
+    s.mention_rev = s.mention_rev.wrapping_add(1);
+    let rev = s.mention_rev;
+    crate::commands::send(crate::commands::ShellCommand::MentionSearch(cwd, query, rev));
+}
+
+/// Replace the trailing `@token` with the picked path, upstream-style.
+pub fn mention_accept(s: &mut ShellState, path: &str) {
+    let text = s.prompt.text.clone();
+    let trimmed = text.trim_end();
+    let Some(spaces) = text.len().checked_sub(trimmed.len()) else { return };
+    let _ = spaces;
+    // strip the trailing @token: find its byte start
+    let mut idx = trimmed.len();
+    for (i, c) in trimmed.char_indices().rev() {
+        if c.is_whitespace() {
+            break;
+        }
+        idx = i;
+    }
+    let mut replaced = trimmed[..idx].to_string();
+    replaced.push('@');
+    replaced.push_str(path);
+    replaced.push(' ');
+    s.prompt = rune::TextEdit::new(replaced);
+    s.mention_open = false;
+    s.mention_results.clear();
+    s.mention_query.clear();
+}
+
 pub fn maybe_prewarm_draft(s: &mut ShellState) {
     // Only the home composer is a draft for a chat that does not exist yet.
     if s.selected_thread.is_some() {
@@ -806,6 +884,58 @@ fn composer(s: &ShellState, t: &Synara, pane_width: f32) -> El {
 
 /// Centered wrapper: the composer column fills the available chat pane up to
 /// `CHAT_COLUMN_MAX` so split-view docks never clip the composer or right pane.
+/// upstream file-mention autocomplete popup: lists fuzzy-matched workspace
+/// files for the trailing `@token`, rows clickable, selection driven by
+/// Up/Down + Enter/Tab.
+fn mention_popup(s: &ShellState, t: &Synara) -> El {
+    let mut list = col().key("mention-popup")
+        .w_full()
+        .max_w(CHAT_COLUMN_MAX)
+        .radius(12.0)
+        .border(1.0, t.border)
+        .fill(t.card)
+        .py(4.0)
+        .mb(6.0);
+    if s.mention_results.is_empty() {
+        list = list.child(
+            row().key("mention-empty")
+                .w_full()
+                .px(12.0)
+                .py(5.0)
+                .child(text("No files matched").font(type_::LABEL).color(t.muted_foreground)),
+        );
+    }
+    for (i, (path, parent)) in s.mention_results.iter().enumerate() {
+        let selected = i == s.mention_sel;
+        let basename = path.rsplit('/').next().unwrap_or(path.as_str()).to_string();
+        let row_fill = if selected { t.chip_fill } else { t.card };
+        let label = if parent.is_empty() {
+            basename.clone()
+        } else {
+            format!("{basename}  {parent}")
+        };
+        let accept_path = path.clone();
+        list = list.child(
+            row().key(format!("mention-{i}"))
+                .w_full()
+                .px(12.0)
+                .py(5.0)
+                .fill(row_fill)
+                .child(
+                    text(label)
+                        .font(type_::LABEL)
+                        .color(if selected { t.foreground } else { t.muted_foreground }),
+                )
+                .role("button")
+                .label(format!("Mention {accept_path}"))
+                .on_press(move |s: &mut ShellState| {
+                    mention_accept(s, &accept_path);
+                }),
+        );
+    }
+    list
+}
+
 pub fn composer_wrap(s: &ShellState, t: &Synara, pane_width: f32) -> El {
     let composer_col = if s.queued_messages.is_empty() || s.selected_thread.is_none() {
         col().key("composer-stack")
@@ -939,6 +1069,15 @@ pub fn composer_wrap(s: &ShellState, t: &Synara, pane_width: f32) -> El {
         col().key("composer-stack")
             .child(panel)
             .child(composer(s, t, pane_width).grow(1.0).max_w(CHAT_COLUMN_MAX).min_w(0.0))
+    };
+    // upstream: the mention autocomplete surfaces as a floating list above
+    // the composer while the trailing `@token` is being typed.
+    let composer_col = if s.mention_open && s.selected_thread.is_some() {
+        col().key("composer-mention-stack")
+            .child(mention_popup(s, t))
+            .child(composer_col.grow(1.0).min_w(0.0))
+    } else {
+        composer_col
     };
     row().key("composer-wrap")
         .w_full()

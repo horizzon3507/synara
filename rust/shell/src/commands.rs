@@ -14,6 +14,7 @@ pub enum ShellCommand {
     OpenThread(String),
     SendMessage(String, Vec<String>),
     SendMessageSteer(String, Vec<String>),
+    MentionSearch(String, String, u64),
     NewThread,
     TerminalOpen,
     CaptureWindow,
@@ -924,6 +925,45 @@ pub fn start_executor(handle: AppHandle<ShellState>) {
                             });
                         }
                     }
+                }
+                ShellCommand::MentionSearch(cwd, query, rev) => {
+                    let result = client.call_result(
+                        "projects.searchEntries",
+                        json!({
+                            "cwd": cwd,
+                            "query": query,
+                            "limit": 8,
+                            "kind": "file",
+                        }),
+                    );
+                    handle.update(move |s, _tx| {
+                        // A stale reply must not overwrite a newer search.
+                        if s.mention_rev != rev {
+                            return;
+                        }
+                        match result {
+                            Ok(Some(v)) => {
+                                s.mention_results = v
+                                    .get("entries")
+                                    .and_then(Value::as_array)
+                                    .map(|a| {
+                                        a.iter()
+                                            .filter_map(|e| {
+                                                let path = e.get("path")?.as_str()?.to_string();
+                                                let parent = e
+                                                    .get("parentPath")
+                                                    .and_then(Value::as_str)
+                                                    .unwrap_or("")
+                                                    .to_string();
+                                                Some((path, parent))
+                                            })
+                                            .collect()
+                                    })
+                                    .unwrap_or_default();
+                            }
+                            _ => s.mention_results.clear(),
+                        }
+                    });
                 }
                 ShellCommand::SteerQueuedTurn(thread_id, message_id, text) => {
                     // upstream steer-on-queued-row: pull the message out of the
