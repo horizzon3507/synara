@@ -450,7 +450,17 @@ fn thread_uses_single_row(s: &ShellState, composer_width: f32) -> bool {
 /// Resolves the workspace cwd of the selected thread: its worktree path when
 /// the thread runs in one, else the owning project root.
 pub fn thread_cwd(s: &ShellState) -> Option<String> {
-    let tid = s.selected_thread.as_deref()?;
+    let project_root = || {
+        s.projects
+            .first()
+            .map(|p| p.root.clone())
+            .filter(|r| !r.is_empty())
+    };
+    // The home/scratch composer has no thread yet: its provider workspace is
+    // the first project, same resolution the draft prewarm uses.
+    let Some(tid) = s.selected_thread.as_deref() else {
+        return project_root();
+    };
     let row = s.threads.iter().find(|t| t.id == tid)?;
     // upstream resolves the folder the provider actually runs in: the
     // thread working directory first (scratch/folderless threads), then the
@@ -466,6 +476,7 @@ pub fn thread_cwd(s: &ShellState) -> Option<String> {
         .find(|p| p.id == row.project_id)
         .map(|p| p.root.clone())
         .filter(|r| !r.is_empty())
+        .or_else(project_root)
 }
 
 pub fn close_mention(s: &mut ShellState) {
