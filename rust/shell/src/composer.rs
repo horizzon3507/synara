@@ -296,7 +296,7 @@ fn send_button(s: &ShellState, t: &Synara) -> El {
             let text = s.prompt.text.clone();
             if !text.trim().is_empty() || has_sendable_attachment(s) {
                 let attachments = s.attachments.clone();
-                s.prompt = rune::TextEdit::new("");
+                crate::composer::set_prompt_text(s, "");
                 s.attachments.clear();
                 crate::commands::send(crate::commands::ShellCommand::SendMessage(text, attachments));
             }
@@ -354,7 +354,7 @@ fn input_editor(s: &ShellState, t: &Synara, placeholder: &str, min_lines: usize,
             let text = s.prompt.text.clone();
             if !text.trim().is_empty() || has_sendable_attachment(s) {
                 let attachments = s.attachments.clone();
-                s.prompt = rune::TextEdit::new("");
+                crate::composer::set_prompt_text(s, "");
                 s.attachments.clear();
                 // upstream follow-up behavior preference: with a live turn,
                 // Steer mode injects instead of queueing. An armed edit always
@@ -479,6 +479,14 @@ pub fn thread_cwd(s: &ShellState) -> Option<String> {
         .or_else(project_root)
 }
 
+/// Programmatic composer text replacement that preserves keyboard focus.
+/// `TextEdit::new` starts unfocused, so swapping the whole value dropped
+/// keystrokes until the user clicked the field again (mention acceptance,
+/// send-clearing, edit pull-back all hit this).
+pub fn set_prompt_text(s: &mut ShellState, text: impl Into<String>) {
+    s.prompt.replace_text(text);
+}
+
 pub fn close_mention(s: &mut ShellState) {
     s.mention_open = false;
     s.mention_results.clear();
@@ -532,7 +540,7 @@ pub fn mention_accept(s: &mut ShellState, path: &str) {
         path.to_string()
     };
     let next = apply_mention_completion(&s.prompt.text, at_byte, &insert);
-    s.prompt = rune::TextEdit::new(next);
+    crate::composer::set_prompt_text(s, next);
     let tag = format!("@{path}");
     if !s.attachments.contains(&tag) {
         s.attachments.push(tag);
@@ -1082,7 +1090,7 @@ pub fn slash_overlay(s: &ShellState, t: &Synara, k: &rune_kit::Kit) -> El {
                 t.chip_fill,
             )
             .on_press(move |s: &mut ShellState| {
-                s.prompt = rune::TextEdit::new(format!("{cmd_str} "));
+                crate::composer::set_prompt_text(s, format!("{cmd_str} "));
             }),
         );
     }

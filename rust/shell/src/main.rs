@@ -3006,7 +3006,7 @@ fn transcript(s: &ShellState, k: &Kit, _win_h: f32) -> El {
                             if !existing.trim().is_empty() && existing != edit_body {
                                 s.edit_stashed_draft = Some(existing);
                             }
-                            s.prompt = rune::TextEdit::new(edit_body.clone());
+                            crate::composer::set_prompt_text(s, edit_body.clone());
                             s.edit_target = Some((tid, edit_id.clone()));
                             s.status = "Editing message — send to resubmit".into();
                         })
@@ -3452,7 +3452,7 @@ fn transcript(s: &ShellState, k: &Kit, _win_h: f32) -> El {
                     s.edit_stashed_draft = None;
                     s.interaction_mode = "default".into();
                     if s.prompt.text.trim().is_empty() {
-                        s.prompt = rune::TextEdit::new("Implement this plan.".to_string());
+                        crate::composer::set_prompt_text(s, "Implement this plan.".to_string());
                     }
                     s.status = "Plan attached — send to implement".into();
                     let _ = &md_impl;
@@ -9624,9 +9624,9 @@ fn extras_menu_overlay(s: &ShellState, k: &Kit) -> El {
         menu_hint_row("goal", &rune_theme_opencode::icons::DOT_GRID, "Goal", "Set a goal to keep pursuing", k)
             .on_press(|s: &mut ShellState| {
                 if s.prompt.text.is_empty() {
-                    s.prompt = rune::TextEdit::new("/goal ");
+                    crate::composer::set_prompt_text(s, "/goal ");
                 } else if !s.prompt.text.starts_with("/goal") {
-                    s.prompt = rune::TextEdit::new(format!("/goal {}", s.prompt.text));
+                    crate::composer::set_prompt_text(s, format!("/goal {}", s.prompt.text));
                 }
                 s.extras_menu_open = false;
             }),

@@ -1008,7 +1008,7 @@ pub fn start_executor(handle: AppHandle<ShellState>) {
                                 } else {
                                     format!("{existing}\n\n{}", text.clone())
                                 };
-                                s.prompt = rune::TextEdit::new(merged);
+                                crate::composer::set_prompt_text(s, merged);
                                 s.status = "queued message pulled back for editing".into();
                             });
                         }
@@ -1276,7 +1276,7 @@ fn open_thread(client: &Arc<Client>, handle: &AppHandle<ShellState>, tid: String
             if switching_away {
                 s.edit_target = None;
                 if let Some(stashed) = s.edit_stashed_draft.take() {
-                    s.prompt = rune::TextEdit::new(stashed);
+                    crate::composer::set_prompt_text(s, stashed);
                 }
             }
             s.status = "loading thread…".into();
@@ -1553,7 +1553,7 @@ fn restore_composer_draft(handle: &AppHandle<ShellState>, text: &str, attachment
         }
         let restored = restored_failed_draft(&s.prompt.text, &draft);
         if restored != s.prompt.text {
-            s.prompt = rune::TextEdit::new(restored);
+            crate::composer::set_prompt_text(s, restored);
         }
         push_send_failure_feedback(s, &status);
     });
@@ -1686,7 +1686,7 @@ fn handle_goal_slash_message(
         GoalSlashAction::Edit => {
             let goal = current_thread_goal(client, &tid).unwrap_or_default();
             handle.update(move |s, _tx| {
-                s.prompt = rune::TextEdit::new(format!("/goal -- {}", goal.trim()));
+                crate::composer::set_prompt_text(s, format!("/goal -- {}", goal.trim()));
             });
         }
         GoalSlashAction::Clear | GoalSlashAction::Pause | GoalSlashAction::Resume | GoalSlashAction::Set(_) => {
@@ -1714,7 +1714,7 @@ fn handle_goal_slash_message(
             match dispatch_goal_meta(client, command) {
                 Ok(()) => {
                     handle.update(move |s, _tx| {
-                        s.prompt = rune::TextEdit::new("");
+                        crate::composer::set_prompt_text(s, "");
                         push_goal_feedback(s, success_title, "");
                     });
                 }
@@ -1795,7 +1795,7 @@ fn send_message(
                         // Hand the stashed pre-edit draft back rather than
                         // clearing the composer over it.
                         if let Some(stashed) = s.edit_stashed_draft.take() {
-                            s.prompt = rune::TextEdit::new(stashed);
+                            crate::composer::set_prompt_text(s, stashed);
                         } else {
                             s.prompt = rune::TextEdit::default();
                         }
@@ -1804,7 +1804,7 @@ fn send_message(
                         // Rejected edits must not lose the typed replacement
                         // or the attachments: the composer already cleared
                         // both on submit.
-                        s.prompt = rune::TextEdit::new(edit_text.clone());
+                        crate::composer::set_prompt_text(s, edit_text.clone());
                         if !queued_attachments.is_empty() {
                             s.attachments = queued_attachments.clone();
                         }
