@@ -523,7 +523,15 @@ pub fn mention_accept(s: &mut ShellState, path: &str) {
         close_mention(s);
         return;
     };
-    let next = apply_mention_completion(&s.prompt.text, at_byte, path);
+    // Paths with whitespace cannot survive as a bare `@token` — quote them
+    // like the upstream composer does, or the mention fragments at the first
+    // space.
+    let insert = if path.contains(char::is_whitespace) {
+        format!("\"{path}\"")
+    } else {
+        path.to_string()
+    };
+    let next = apply_mention_completion(&s.prompt.text, at_byte, &insert);
     s.prompt = rune::TextEdit::new(next);
     let tag = format!("@{path}");
     if !s.attachments.contains(&tag) {
