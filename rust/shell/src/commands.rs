@@ -1999,11 +1999,16 @@ fn terminal_open(client: &Arc<Client>, handle: &AppHandle<ShellState>) {
     let cwd = {
         let (tx, rx) = channel();
         handle.update(move |s, _tx| {
-            let cwd = s
-                .projects
-                .first()
-                .map(|p| p.name.clone())
-                .unwrap_or_else(|| "/tmp".to_string());
+            // upstream opens the terminal in the thread workspace; the shell
+            // previously passed the project *name* as cwd, which never exists.
+            let cwd = crate::composer::thread_cwd(s)
+                .unwrap_or_else(|| {
+                    s.projects
+                        .first()
+                        .map(|p| p.root.clone())
+                        .filter(|r| !r.is_empty())
+                        .unwrap_or_else(|| "/tmp".to_string())
+                });
             let _ = tx.send(cwd);
         });
         rx.recv().unwrap_or_else(|_| "/tmp".to_string())

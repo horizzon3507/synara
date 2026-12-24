@@ -514,7 +514,9 @@ pub fn mention_token(text: &str) -> Option<String> {
     Some(token.to_string())
 }
 
-fn mention_cwd(s: &ShellState) -> Option<String> {
+/// Resolves the workspace cwd of the selected thread: its worktree path when
+/// the thread runs in one, else the owning project root.
+pub fn thread_cwd(s: &ShellState) -> Option<String> {
     let tid = s.selected_thread.as_deref()?;
     let row = s.threads.iter().find(|t| t.id == tid)?;
     if !row.worktree_path.is_empty() {
@@ -539,7 +541,7 @@ pub fn maybe_update_mention(s: &mut ShellState) {
     if s.mention_open && s.mention_query == query {
         return;
     }
-    let Some(cwd) = mention_cwd(s) else {
+    let Some(cwd) = thread_cwd(s) else {
         return;
     };
     s.mention_open = true;
