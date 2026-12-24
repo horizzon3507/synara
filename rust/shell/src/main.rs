@@ -323,6 +323,7 @@ mod state {
         pub pinned: bool,
         pub has_worktree: bool,
         pub worktree_path: String,
+        pub working_directory: String,
         pub has_fork: bool,
         pub has_handoff: bool,
         pub has_pr: bool,
@@ -1231,6 +1232,7 @@ mod state {
                                 .to_string(),
                             pinned: r.get("isPinned").and_then(Value::as_bool).unwrap_or(false),
                             worktree_path: r.get("worktreePath").or_else(|| r.get("associatedWorktreePath")).and_then(Value::as_str).unwrap_or("").to_string(),
+                            working_directory: r.get("workingDirectory").and_then(Value::as_str).unwrap_or("").to_string(),
                             has_worktree: r.get("worktreePath").or_else(|| r.get("associatedWorktreePath")).and_then(Value::as_str).map(|v| !v.is_empty()).unwrap_or(false),
                             has_fork: r.get("forkSourceThreadId").and_then(Value::as_str).map(|v| !v.is_empty()).unwrap_or(false),
                             has_handoff: r.get("handoff").map(|v| !v.is_null()).unwrap_or(false),
@@ -1255,6 +1257,7 @@ mod state {
                 .unwrap_or(false)
         {
             s.selected_thread = None;
+            crate::composer::close_mention(s);
             s.messages.clear();
             s.transcript_visible_limit = 80;
             s.status = "thread deleted".into();
@@ -1267,6 +1270,7 @@ use state::ShellState;
 pub(crate) fn close_deleted_thread_selection(s: &mut ShellState, tid: &str) {
     if s.selected_thread.as_deref() == Some(tid) {
         s.selected_thread = None;
+        crate::composer::close_mention(s);
         s.messages.clear();
         s.transcript_visible_limit = 80;
         s.status = "thread deleted".into();
@@ -1681,6 +1685,7 @@ fn sidebar(s: &ShellState, k: &Kit) -> El {
                                 let _ = (&pid_new, &pname_title);
                                 s.surface = "chat".into();
                                 s.selected_thread = None;
+                                crate::composer::close_mention(s);
                                 s.messages.clear();
                             }),
                     ),
@@ -2394,6 +2399,7 @@ fn tab_bar(s: &ShellState, k: &Kit) -> El {
                             )
                             .on_press(|s: &mut ShellState| {
                                 s.selected_thread = None;
+                                crate::composer::close_mention(s);
                                 s.messages.clear();
                             }),
                     ),
@@ -12184,8 +12190,8 @@ fn main() {
             s.starred = vec!["opencode/deepseek-v4.1-flash".into(), "claude/claude-sonnet-4-6".into()];
             s.projects = vec![state::ProjectRow { id: "p1".into(), name: "Rust-Synara".into(), root: "/Users/devin/repos/Rust-Synara".into(), kind: "project".into() }];
             s.threads = vec![
-                state::ThreadRow { id: "t1".into(), title: "Frontend 1:1 parity".into(), project_id: "p1".into(), preview: "All surfaces aligned".into(), needs_you: false, needs_reason: String::new(), turn_status: "running".into(), time_display: "2m".into(), provider: "opencode".into(), pinned: false, has_worktree: true, worktree_path: String::new(), has_fork: false, has_handoff: false, has_pr: true },
-                state::ThreadRow { id: "t2".into(), title: "Benchmark ANSI cache".into(), project_id: "p1".into(), preview: "166 ns warm hit".into(), needs_you: false, needs_reason: String::new(), turn_status: "completed".into(), time_display: "14m".into(), provider: "claude".into(), pinned: false, has_worktree: false, worktree_path: String::new(), has_fork: true, has_handoff: false, has_pr: false },
+                state::ThreadRow { id: "t1".into(), title: "Frontend 1:1 parity".into(), project_id: "p1".into(), preview: "All surfaces aligned".into(), needs_you: false, needs_reason: String::new(), turn_status: "running".into(), time_display: "2m".into(), provider: "opencode".into(), pinned: false, has_worktree: true, worktree_path: String::new(), working_directory: String::new(), has_fork: false, has_handoff: false, has_pr: true },
+                state::ThreadRow { id: "t2".into(), title: "Benchmark ANSI cache".into(), project_id: "p1".into(), preview: "166 ns warm hit".into(), needs_you: false, needs_reason: String::new(), turn_status: "completed".into(), time_display: "14m".into(), provider: "claude".into(), pinned: false, has_worktree: false, worktree_path: String::new(), working_directory: String::new(), has_fork: true, has_handoff: false, has_pr: false },
             ];
             s
         };
@@ -12345,7 +12351,7 @@ fn main() {
                     time_display: "12m".into(),
                     provider: "claude".into(),
                     pinned: true,
-                    has_worktree: false, worktree_path: String::new(),
+                    has_worktree: false, worktree_path: String::new(), working_directory: String::new(),
                     has_fork: false,
                     has_handoff: false,
                     has_pr: true,
@@ -12361,7 +12367,7 @@ fn main() {
                     time_display: "2m".into(),
                     provider: "codex".into(),
                     pinned: false,
-                    has_worktree: true, worktree_path: String::new(),
+                    has_worktree: true, worktree_path: String::new(), working_directory: String::new(),
                     has_fork: false,
                     has_handoff: false,
                     has_pr: false,
@@ -12377,7 +12383,7 @@ fn main() {
                     time_display: "1h".into(),
                     provider: "opencode".into(),
                     pinned: false,
-                    has_worktree: false, worktree_path: String::new(),
+                    has_worktree: false, worktree_path: String::new(), working_directory: String::new(),
                     has_fork: true,
                     has_handoff: false,
                     has_pr: false,
@@ -12452,10 +12458,15 @@ fn main() {
     };
     fn app_keys(s: &mut ShellState, ev: &rune::KeyEvent, tx: &mut rune::Tx) -> bool {
         let _ = tx;
+        let mention_modal_open = s.create_project_open
+            || s.rename_thread.is_some()
+            || s.automation_dialog_open
+            || s.picker_open;
         // upstream mention autocomplete: while the popup is open, Up/Down move
         // the selection, Enter/Tab accept, Esc dismisses. These keys are
-        // captured before the composer field sees them.
-        if s.mention_open && !s.mention_results.is_empty() {
+        // captured before the composer field sees them — but never while a
+        // modal owns focus (the model picker's Tab switches provider tabs).
+        if s.mention_open && !s.mention_results.is_empty() && !mention_modal_open {
             match ev.key {
                 rune::Key::Down => {
                     s.mention_sel = (s.mention_sel + 1).min(s.mention_results.len() - 1);

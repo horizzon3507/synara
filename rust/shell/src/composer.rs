@@ -45,62 +45,6 @@ pub fn apply_mention_completion(input: &str, at_byte: usize, insert: &str) -> St
     format!("{prefix}@{insert} ")
 }
 
-/// Collect up to 6 `@` mention candidates from the active project directory and known projects.
-pub fn mention_candidates(s: &ShellState, query: &str) -> Vec<(String, String)> {
-    let q = query.to_ascii_lowercase();
-    let mut out: Vec<(String, String)> = Vec::new();
-    let root = s
-        .projects
-        .first()
-        .map(|p| std::path::PathBuf::from(&p.root))
-        .filter(|p| p.is_dir());
-
-    if let Some(root_dir) = root {
-        let mut stack = vec![(root_dir.clone(), 0usize)];
-        let mut scanned = 0usize;
-        while let Some((dir, depth)) = stack.pop() {
-            if depth > 3 || scanned > 200 || out.len() >= 6 {
-                break;
-            }
-            let Ok(entries) = std::fs::read_dir(&dir) else { continue };
-            for entry in entries.flatten() {
-                if out.len() >= 6 || scanned > 200 {
-                    break;
-                }
-                scanned += 1;
-                let name = entry.file_name().to_string_lossy().to_string();
-                if name.starts_with('.') || name == "target" || name == "node_modules" {
-                    continue;
-                }
-                let path = entry.path();
-                let rel = path
-                    .strip_prefix(&root_dir)
-                    .unwrap_or(&path)
-                    .to_string_lossy()
-                    .to_string();
-                if path.is_dir() {
-                    if depth < 3 {
-                        stack.push((path, depth + 1));
-                    }
-                } else if q.is_empty() || rel.to_ascii_lowercase().contains(&q) {
-                    out.push((rel.clone(), rel));
-                }
-            }
-        }
-    }
-    for p in &s.projects {
-        if out.len() >= 6 {
-            break;
-        }
-        if q.is_empty() || p.name.to_ascii_lowercase().contains(&q) {
-            if !out.iter().any(|(_, v)| v == &p.name) {
-                out.push((format!("project: {}", p.name), p.name.clone()));
-            }
-        }
-    }
-    out
-}
-
 /// Save clipboard PNG bytes into the flavor-owned paste-cache and return the
 /// saved file name. Rune has already decoded and size-capped the clipboard
 /// image; the header check remains as a narrow invariant before writing it.
@@ -160,11 +104,10 @@ pub fn attach_clipboard_image(
 }
 
 fn mentions_popover(s: &ShellState, t: &Synara) -> El {
-    let Some((at_byte, query)) = active_mention_query(&s.prompt.text) else {
+    if !s.mention_open || active_mention_query(&s.prompt.text).is_none() {
         return el().key("composer-mentions-none");
-    };
-    let items = mention_candidates(s, query);
-    if items.is_empty() {
+    }
+    if s.mention_results.is_empty() {
         return el().key("composer-mentions-empty");
     }
     let mut list = col()
@@ -178,31 +121,38 @@ fn mentions_popover(s: &ShellState, t: &Synara) -> El {
         .fill(t.card.alpha(0.86))
         .backdrop_blur(14.0)
         .border(1.0, t.border);
-    for (idx, (label, insert)) in items.into_iter().enumerate() {
-        let ins = insert.clone();
+    for (idx, (path, parent)) in s.mention_results.iter().enumerate() {
+        let selected = idx == s.mention_sel;
+        let accept_path = path.clone();
+        let basename = path.rsplit('/').next().unwrap_or(path.as_str()).to_string();
+        let label = if parent.is_empty() {
+            basename
+        } else {
+            format!("{basename}  {parent}")
+        };
         list = list.child(
             crate::motion::interactive_row(
                 row()
                     .key(format!("composer-mention-{idx}"))
                     .role("button")
-                    .label(format!("Mention {label}"))
+                    .label(format!("Mention {accept_path}"))
                     .w_full()
                     .px(8.0)
                     .py(5.0)
                     .gap(6.0)
                     .radius(6.0)
                     .items_center()
+                    .fill(if selected { t.chip_fill } else { rune::Color::TRANSPARENT })
                     .child(text("@").font(type_::MONO_CAPTION).color(t.accent_orange))
-                    .child(text(label).font(type_::LABEL).color(t.foreground)),
+                    .child(
+                        text(label)
+                            .font(type_::LABEL)
+                            .color(if selected { t.foreground } else { t.muted_foreground }),
+                    ),
                 t.chip_fill,
             )
             .on_press(move |s: &mut ShellState| {
-                let next = apply_mention_completion(&s.prompt.text, at_byte, &ins);
-                s.prompt = rune::TextEdit::new(next);
-                let tag = format!("@{ins}");
-                if !s.attachments.contains(&tag) {
-                    s.attachments.push(tag);
-                }
+                mention_accept(s, &accept_path);
             }),
         );
     }
@@ -497,28 +447,17 @@ fn thread_uses_single_row(s: &ShellState, composer_width: f32) -> bool {
 /// Claude runtime in the background, keyed by a client-generated thread id
 /// that thread.create later reuses, so the first turn skips process start,
 /// init and the MCP handshake. Clearing the draft releases the warm process.
-/// Trailing `@token` detection for the file-mention autocomplete: the token
-/// must start at the text start or after whitespace. Mid-text mentions are a
-/// v1 limitation — only the trailing token completes.
-pub fn mention_token(text: &str) -> Option<String> {
-    // A trailing whitespace means the token is finished — accepting a mention
-    // inserts `@path␣`, and the popup must not reopen for it.
-    if text.is_empty() || text != text.trim_end() {
-        return None;
-    }
-    let tail = text.split_whitespace().next_back()?;
-    let token = tail.strip_prefix('@')?;
-    if token.is_empty() || token.contains(char::is_whitespace) {
-        return None;
-    }
-    Some(token.to_string())
-}
-
 /// Resolves the workspace cwd of the selected thread: its worktree path when
 /// the thread runs in one, else the owning project root.
 pub fn thread_cwd(s: &ShellState) -> Option<String> {
     let tid = s.selected_thread.as_deref()?;
     let row = s.threads.iter().find(|t| t.id == tid)?;
+    // upstream resolves the folder the provider actually runs in: the
+    // thread working directory first (scratch/folderless threads), then the
+    // worktree, then the project root.
+    if !row.working_directory.is_empty() {
+        return Some(row.working_directory.clone());
+    }
     if !row.worktree_path.is_empty() {
         return Some(row.worktree_path.clone());
     }
@@ -529,15 +468,29 @@ pub fn thread_cwd(s: &ShellState) -> Option<String> {
         .filter(|r| !r.is_empty())
 }
 
+pub fn close_mention(s: &mut ShellState) {
+    s.mention_open = false;
+    s.mention_results.clear();
+    s.mention_query.clear();
+    s.mention_sel = 0;
+}
+
 pub fn maybe_update_mention(s: &mut ShellState) {
-    let Some(query) = mention_token(&s.prompt.text) else {
+    let Some((_at, query)) = active_mention_query(&s.prompt.text) else {
         if s.mention_open {
-            s.mention_open = false;
-            s.mention_results.clear();
-            s.mention_query.clear();
+            close_mention(s);
         }
         return;
     };
+    // projects.searchEntries requires a query of at least one character, so
+    // a bare `@` does not open the popup.
+    if query.is_empty() {
+        if s.mention_open {
+            close_mention(s);
+        }
+        return;
+    }
+    let query = query.to_string();
     if s.mention_open && s.mention_query == query {
         return;
     }
@@ -552,28 +505,20 @@ pub fn maybe_update_mention(s: &mut ShellState) {
     crate::commands::send(crate::commands::ShellCommand::MentionSearch(cwd, query, rev));
 }
 
-/// Replace the trailing `@token` with the picked path, upstream-style.
+/// Accept a mention pick: replace the active `@query` with `@path␣` and tag
+/// the file as a mention attachment, upstream-style.
 pub fn mention_accept(s: &mut ShellState, path: &str) {
-    let text = s.prompt.text.clone();
-    let trimmed = text.trim_end();
-    let Some(spaces) = text.len().checked_sub(trimmed.len()) else { return };
-    let _ = spaces;
-    // strip the trailing @token: find its byte start
-    let mut idx = trimmed.len();
-    for (i, c) in trimmed.char_indices().rev() {
-        if c.is_whitespace() {
-            break;
-        }
-        idx = i;
+    let Some((at_byte, _)) = active_mention_query(&s.prompt.text) else {
+        close_mention(s);
+        return;
+    };
+    let next = apply_mention_completion(&s.prompt.text, at_byte, path);
+    s.prompt = rune::TextEdit::new(next);
+    let tag = format!("@{path}");
+    if !s.attachments.contains(&tag) {
+        s.attachments.push(tag);
     }
-    let mut replaced = trimmed[..idx].to_string();
-    replaced.push('@');
-    replaced.push_str(path);
-    replaced.push(' ');
-    s.prompt = rune::TextEdit::new(replaced);
-    s.mention_open = false;
-    s.mention_results.clear();
-    s.mention_query.clear();
+    close_mention(s);
 }
 
 pub fn maybe_prewarm_draft(s: &mut ShellState) {
@@ -886,58 +831,6 @@ fn composer(s: &ShellState, t: &Synara, pane_width: f32) -> El {
 
 /// Centered wrapper: the composer column fills the available chat pane up to
 /// `CHAT_COLUMN_MAX` so split-view docks never clip the composer or right pane.
-/// upstream file-mention autocomplete popup: lists fuzzy-matched workspace
-/// files for the trailing `@token`, rows clickable, selection driven by
-/// Up/Down + Enter/Tab.
-fn mention_popup(s: &ShellState, t: &Synara) -> El {
-    let mut list = col().key("mention-popup")
-        .w_full()
-        .max_w(CHAT_COLUMN_MAX)
-        .radius(12.0)
-        .border(1.0, t.border)
-        .fill(t.card)
-        .py(4.0)
-        .mb(6.0);
-    if s.mention_results.is_empty() {
-        list = list.child(
-            row().key("mention-empty")
-                .w_full()
-                .px(12.0)
-                .py(5.0)
-                .child(text("No files matched").font(type_::LABEL).color(t.muted_foreground)),
-        );
-    }
-    for (i, (path, parent)) in s.mention_results.iter().enumerate() {
-        let selected = i == s.mention_sel;
-        let basename = path.rsplit('/').next().unwrap_or(path.as_str()).to_string();
-        let row_fill = if selected { t.chip_fill } else { t.card };
-        let label = if parent.is_empty() {
-            basename.clone()
-        } else {
-            format!("{basename}  {parent}")
-        };
-        let accept_path = path.clone();
-        list = list.child(
-            row().key(format!("mention-{i}"))
-                .w_full()
-                .px(12.0)
-                .py(5.0)
-                .fill(row_fill)
-                .child(
-                    text(label)
-                        .font(type_::LABEL)
-                        .color(if selected { t.foreground } else { t.muted_foreground }),
-                )
-                .role("button")
-                .label(format!("Mention {accept_path}"))
-                .on_press(move |s: &mut ShellState| {
-                    mention_accept(s, &accept_path);
-                }),
-        );
-    }
-    list
-}
-
 pub fn composer_wrap(s: &ShellState, t: &Synara, pane_width: f32) -> El {
     let composer_col = if s.queued_messages.is_empty() || s.selected_thread.is_none() {
         col().key("composer-stack")
@@ -1071,15 +964,6 @@ pub fn composer_wrap(s: &ShellState, t: &Synara, pane_width: f32) -> El {
         col().key("composer-stack")
             .child(panel)
             .child(composer(s, t, pane_width).grow(1.0).max_w(CHAT_COLUMN_MAX).min_w(0.0))
-    };
-    // upstream: the mention autocomplete surfaces as a floating list above
-    // the composer while the trailing `@token` is being typed.
-    let composer_col = if s.mention_open && s.selected_thread.is_some() {
-        col().key("composer-mention-stack")
-            .child(mention_popup(s, t))
-            .child(composer_col.grow(1.0).min_w(0.0))
-    } else {
-        composer_col
     };
     row().key("composer-wrap")
         .w_full()

@@ -822,6 +822,7 @@ pub fn start_executor(handle: AppHandle<ShellState>) {
                 ShellCommand::NewThread => {
                     handle.update(|s, _tx| {
                         s.selected_thread = None;
+                        crate::composer::close_mention(s);
                         s.messages.clear();
             s.transcript_visible_limit = 80;
                     });
@@ -1265,6 +1266,7 @@ fn open_thread(client: &Arc<Client>, handle: &AppHandle<ShellState>, tid: String
                 .as_ref()
                 .is_some_and(|(edit_tid, _)| edit_tid != &tid);
             s.selected_thread = Some(tid);
+            crate::composer::close_mention(s);
             s.messages.clear();
             s.transcript_visible_limit = 80;
             // A pending edit belongs to the thread it started in: without
@@ -1966,6 +1968,7 @@ fn create_thread(client: &Arc<Client>, handle: &AppHandle<ShellState>, text: &st
             let tid2 = tid.clone();
             handle.update(move |s, _tx| {
                 s.selected_thread = Some(tid2);
+                crate::composer::close_mention(s);
                 s.messages.clear();
             s.transcript_visible_limit = 80;
             });

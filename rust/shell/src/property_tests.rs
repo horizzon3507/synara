@@ -335,7 +335,7 @@ fn prop_motion_builders_and_headless_frame_layout() {
         time_display: "1m".into(),
         provider: "opencode".into(),
         pinned: false,
-        has_worktree: true, worktree_path: String::new(),
+        has_worktree: true, worktree_path: String::new(), working_directory: String::new(),
         has_fork: false,
         has_handoff: false,
         has_pr: true,
@@ -419,7 +419,7 @@ fn surface_menu_sidebar_search_and_alto_paywall_render_and_filter() {
             time_display: "1m".into(),
             provider: "claude".into(),
             pinned: false,
-            has_worktree: false, worktree_path: String::new(),
+            has_worktree: false, worktree_path: String::new(), working_directory: String::new(),
             has_fork: false,
             has_handoff: false,
             has_pr: false,
@@ -435,7 +435,7 @@ fn surface_menu_sidebar_search_and_alto_paywall_render_and_filter() {
             time_display: "2m".into(),
             provider: "claude".into(),
             pinned: false,
-            has_worktree: false, worktree_path: String::new(),
+            has_worktree: false, worktree_path: String::new(), working_directory: String::new(),
             has_fork: false,
             has_handoff: false,
             has_pr: false,
@@ -637,6 +637,11 @@ fn rich_composer_mentions_browser_dock_and_provider_quota() {
         kind: "git".into(),
     }];
     s.prompt = rune::TextEdit::new("inspect @Cargo");
+    // the popover is server-driven now: seed the state the search reply would
+    // have produced for the `@Cargo` query.
+    s.mention_open = true;
+    s.mention_query = "Cargo".into();
+    s.mention_results = vec![("Cargo.toml".to_string(), String::new())];
     s.dock_panes = vec!["browser".into()];
     s.dock_active = "browser".into();
     let mut rt = rune::Runtime::new(s, crate::view, (1200.0, 800.0), rune::Env::new(true, 1.0));
@@ -897,7 +902,7 @@ fn snapshot_filters_deleted_threads_and_closes_selected_deleted_thread() {
         time_display: "1m".into(),
         provider: "claude".into(),
         pinned: false,
-        has_worktree: false, worktree_path: String::new(),
+        has_worktree: false, worktree_path: String::new(), working_directory: String::new(),
         has_fork: false,
         has_handoff: false,
         has_pr: false,
