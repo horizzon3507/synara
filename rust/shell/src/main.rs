@@ -2017,6 +2017,13 @@ fn rail(s: &ShellState, k: &Kit) -> El {
                         tx.settle();
                         s.sidebar_mode = "home".into();
                         s.surface = surface.clone();
+                        // upstream: rail Home is the new-thread surface — with a
+                        // thread open it must visibly leave the thread, not
+                        // no-op behind it.
+                        if surface == "chat" {
+                            s.selected_thread = None;
+                            crate::composer::close_mention(s);
+                        }
                         if surface == "inbox" || surface == "synbot" {
                             crate::commands::send(crate::commands::ShellCommand::FetchRecap);
                         }
