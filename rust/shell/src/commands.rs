@@ -16,7 +16,7 @@ pub enum ShellCommand {
     SendMessageSteer(String, Vec<String>),
     MentionSearch(String, String, u64),
     NewThread,
-    TerminalOpen,
+    TerminalOpen(Option<String>),
     CaptureWindow,
     TerminalWrite(String),
     UpdateProvider(String),
@@ -1099,7 +1099,7 @@ pub fn start_executor(handle: AppHandle<ShellState>) {
                         }
                     }
                 }
-                ShellCommand::TerminalOpen => terminal_open(&client, &handle),
+                ShellCommand::TerminalOpen(project_root) => terminal_open(&client, &handle, project_root),
                 ShellCommand::CaptureWindow => capture_window(&handle),
                 ShellCommand::TerminalWrite(data) => {
                     let (tid, term) = current_terminal_key(&handle);
@@ -1997,14 +1997,19 @@ fn current_terminal_key(handle: &AppHandle<ShellState>) -> (String, String) {
     (tid, "main".to_string())
 }
 
-fn terminal_open(client: &Arc<Client>, handle: &AppHandle<ShellState>) {
+fn terminal_open(client: &Arc<Client>, handle: &AppHandle<ShellState>, project_root: Option<String>) {
     let (tid, term) = current_terminal_key(handle);
     let cwd = {
         let (tx, rx) = channel();
         handle.update(move |s, _tx| {
             // upstream opens the terminal in the thread workspace; the shell
             // previously passed the project *name* as cwd, which never exists.
-            let cwd = crate::composer::thread_cwd(s)
+            // A project-scoped open (the sidebar project button) pins the
+            // workspace to that project instead of the selected thread's.
+            let cwd = project_root
+                .clone()
+                .filter(|r| !r.is_empty())
+                .or_else(|| crate::composer::thread_cwd(s))
                 .unwrap_or_else(|| {
                     s.projects
                         .first()

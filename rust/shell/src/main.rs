@@ -1568,6 +1568,7 @@ fn sidebar(s: &ShellState, k: &Kit) -> El {
             let pid_pin = p.id.clone();
             let pid_cr = p.id.clone();
             let pid_term = p.id.clone();
+            let proot_term = p.root.clone();
             let pid_new = p.id.clone();
             let pname_title = p.name.clone();
             let is_collapsed = s.collapsed_projects.contains(&p.id);
@@ -1666,7 +1667,7 @@ fn sidebar(s: &ShellState, k: &Kit) -> El {
                                     s.dock_panes.push("terminal".into());
                                 }
                                 s.dock_active = "terminal".into();
-                                crate::commands::send(crate::commands::ShellCommand::TerminalOpen);
+                                crate::commands::send(crate::commands::ShellCommand::TerminalOpen(Some(proot_term.clone())));
                             }),
                     )
                     .child(
@@ -11046,7 +11047,7 @@ fn dock_panel(s: &ShellState, k: &Kit) -> El {
         tabs = tabs.child(tab.on_press(move |s: &mut ShellState| {
             s.dock_active = pname.clone();
             if pname == "terminal" && !s.terminal_active {
-                crate::commands::send(crate::commands::ShellCommand::TerminalOpen);
+                crate::commands::send(crate::commands::ShellCommand::TerminalOpen(None));
             }
         }));
     }
@@ -11065,7 +11066,7 @@ fn dock_panel(s: &ShellState, k: &Kit) -> El {
                         s.dock_panes.push(cand.to_string());
                         s.dock_active = cand.to_string();
                         if cand == "terminal" && !s.terminal_active {
-                            crate::commands::send(crate::commands::ShellCommand::TerminalOpen);
+                            crate::commands::send(crate::commands::ShellCommand::TerminalOpen(None));
                         }
                         break;
                     }
