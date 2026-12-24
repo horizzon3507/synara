@@ -200,7 +200,12 @@ fn allowlisted_roots(cwd: Option<&str>) -> Vec<PathBuf> {
         }
     }
     for temp in temporary_roots() {
-        let scratch = temp.join("synara-scratch-workspaces");
+        let scratch = temp.join("synara-codex-workspaces");
+        if let Some(real) = realpath(&scratch) {
+            roots.push(real);
+        }
+    }
+    if let Some(scratch) = crate::scratch_workspaces::scratch_workspaces_root() {
         if let Some(real) = realpath(&scratch) {
             roots.push(real);
         }
