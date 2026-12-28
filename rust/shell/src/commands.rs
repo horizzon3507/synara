@@ -1346,6 +1346,21 @@ fn open_thread(client: &Arc<Client>, handle: &AppHandle<ShellState>, tid: String
             }
         });
     }
+    // upstream projectReactQuery prewarms the search index when a project
+    // opens so the first `@` keystroke does not wait for the walk; the
+    // server side is idempotent for fresh indexes.
+    {
+        let (tx, rx) = channel();
+        handle.update(move |s, _tx| {
+            let _ = tx.send(crate::composer::thread_cwd(s));
+        });
+        if let Ok(Some(cwd)) = rx.recv() {
+            let client = client.clone();
+            std::thread::spawn(move || {
+                let _ = client.call("projects.prewarmSearchIndex", json!({"cwd": cwd}));
+            });
+        }
+    }
     fetch_missing_visual_specs(&client, &handle, &tid);
     // Safety net: upstream subscription events can be missed entirely when the
     // turn starts and finishes before subscribeThread is live, leaving the
