@@ -932,15 +932,21 @@ pub fn start_executor(handle: AppHandle<ShellState>) {
                         "provider.listSkills",
                         json!({ "cwd": cwd }),
                     );
-                    let result = client.call_result(
-                        "projects.searchEntries",
-                        json!({
-                            "cwd": cwd,
-                            "query": query,
-                            "limit": 8,
-                            "kind": "file",
-                        }),
-                    );
+                    // projects.searchEntries requires at least one character;
+                    // a bare slash or at-sign still fetches the skill catalog.
+                    let result = if query.is_empty() {
+                        Ok(None)
+                    } else {
+                        client.call_result(
+                            "projects.searchEntries",
+                            json!({
+                                "cwd": cwd,
+                                "query": query,
+                                "limit": 8,
+                                "kind": "file",
+                            }),
+                        )
+                    };
                     let skill_query = query.to_ascii_lowercase();
         handle.update(move |s, _tx| {
                         if s.mention_rev == rev {

@@ -410,6 +410,7 @@ fn input_editor(s: &ShellState, t: &Synara, placeholder: &str, min_lines: usize,
         .on_input_change(|s: &mut ShellState, _tx| {
             maybe_prewarm_draft(s);
             maybe_update_mention(s);
+            maybe_update_slash_skills(s);
         })
         .on_submit(|s: &mut ShellState, _tx| {
             let text = s.prompt.text.clone();
@@ -588,6 +589,36 @@ pub fn maybe_update_mention(s: &mut ShellState) {
     s.mention_sel = 0;
     s.mention_rev = s.mention_rev.wrapping_add(1);
     let rev = s.mention_rev;
+    crate::commands::send(crate::commands::ShellCommand::MentionSearch(cwd, query, rev));
+}
+
+/// upstream: the `/` command menu also lists invocable skills, filtered by
+/// the text after the slash. Reuse the mention search plumbing: skills are
+/// filtered server-side-independently, so any `/query` keeps them fresh.
+pub fn maybe_update_slash_skills(s: &mut ShellState) {
+    let trimmed = s.prompt.text.trim_start();
+    let slash_active = trimmed.starts_with('/') && !trimmed.contains(' ') && !trimmed.contains('\n');
+    if !slash_active {
+        if s.slash_skills_open {
+            s.slash_skills_open = false;
+            s.slash_skills_query.clear();
+        }
+        return;
+    }
+    let query = trimmed[1..].to_lowercase();
+    if s.slash_skills_open && s.slash_skills_query == query {
+        return;
+    }
+    let Some(cwd) = thread_cwd(s) else {
+        return;
+    };
+    s.slash_skills_open = true;
+    s.slash_skills_query = query.clone();
+    s.mention_rev = s.mention_rev.wrapping_add(1);
+    let rev = s.mention_rev;
+    // a bare `/` has an empty query: the command handler skips the file
+    // search then, but the skill catalog fetch is independent and an empty
+    // query matches every skill.
     crate::commands::send(crate::commands::ShellCommand::MentionSearch(cwd, query, rev));
 }
 
@@ -1111,7 +1142,13 @@ pub fn slash_overlay(s: &ShellState, t: &Synara, k: &rune_kit::Kit) -> El {
                 || cmd.to_lowercase().contains(&query)
         })
         .collect();
-    if matches.is_empty() {
+    let skill_matches: Vec<(String, String)> = s
+        .mention_skills
+        .iter()
+        .filter(|(name, _, _)| query.is_empty() || name.to_lowercase().contains(&query))
+        .map(|(name, path, _)| (name.clone(), path.clone()))
+        .collect();
+    if matches.is_empty() && skill_matches.is_empty() {
         return el().key("slash-popover-empty");
     }
     let icons: [&'static rune::Icon; 8] = [
@@ -1177,6 +1214,60 @@ pub fn slash_overlay(s: &ShellState, t: &Synara, k: &rune_kit::Kit) -> El {
                 crate::composer::set_prompt_text(s, format!("{cmd_str} "));
             }),
         );
+    }
+    // upstream ComposerCommandMenu groups invocable skills after the
+    // built-in commands in the same `/` menu.
+    if !skill_matches.is_empty() {
+        panel = panel.child(
+            el().key("slash-skills-hdr")
+                .px(8.0)
+                .pt(3.0)
+                .pb(5.0)
+                .child(text("Skills").font(type_::MONO_CAPTION).color(t.muted_foreground)),
+        );
+        for (idx, (name, path)) in skill_matches.into_iter().enumerate() {
+            let skill_name = name.clone();
+            let skill_path = path.clone();
+            panel = panel.child(
+                crate::motion::interactive_row(
+                    row()
+                        .key(format!("slash-skill-{idx}"))
+                        .role("button")
+                        .label(name.clone())
+                        .w_full()
+                        .px(8.0)
+                        .py(6.0)
+                        .gap(7.0)
+                        .radius(7.0)
+                        .items_center()
+                        .child(text("\u{2726}").font(type_::LABEL).color(t.accent_blue))
+                        .child(text(name).font(type_::LABEL).color(t.foreground))
+                        .child(
+                            el().key(format!("slash-skill-{idx}-hint"))
+                                .grow(1.0)
+                                .min_w(0.0)
+                                .child(text("Use skill").font(type_::MONO_CAPTION).color(t.muted_foreground).truncate()),
+                        ),
+                    t.chip_fill,
+                )
+                .on_press(move |s: &mut ShellState| {
+                    // accept: the slash token becomes the skill reference
+                    // token; the structured reference rides in mention_refs
+                    // exactly like an @-menu skill pick.
+                    let token = if skill_name.chars().any(|c| c.is_whitespace()) {
+                        format!("@\"{}\"", skill_name)
+                    } else {
+                        format!("@{skill_name}")
+                    };
+                    s.mention_refs.retain(|(t, _)| t != &token);
+                    s.mention_refs.push((
+                        token.clone(),
+                        serde_json::json!({"type": "skill", "name": skill_name, "path": skill_path}),
+                    ));
+                    crate::composer::set_prompt_text(s, format!("{token} "));
+                }),
+            );
+        }
     }
     panel = panel
         .child(el().key("slash-sep").w_full().h(1.0).mt(3.0).mb(2.0).fill(t.border))
