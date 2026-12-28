@@ -223,6 +223,9 @@ mod state {
         pub slash_skills_open: bool,
         pub slash_skills_query: String,
         pub slash_sel: usize,
+        /// Collapsed large pastes riding as composer cards: (normalized text,
+        /// line count, char count) — upstream composerPastedText.
+        pub pasted_texts: Vec<(String, usize, usize)>,
         /// Per-thread composer drafts (text, attachments, mention refs),
         /// keyed by thread id; the home composer uses the "" key. Upstream
         /// keeps a draft per chat instead of leaking one composer across
@@ -591,6 +594,7 @@ mod state {
             slash_skills_open: false,
             slash_skills_query: String::new(),
             slash_sel: 0,
+            pasted_texts: Vec::new(),
             drafts: crate::composer::load_persisted_drafts(),
             terminal_output: String::new(),
             terminal_output_rev: 1,
@@ -2904,12 +2908,41 @@ fn transcript(s: &ShellState, k: &Kit, _win_h: f32) -> El {
                 .radius(16.0)
                 .px(14.0)
                 .py(10.0);
-            if !m.body.trim().is_empty() {
+            // upstream extractTrailingPastedTexts: pasted-text cards ride
+            // inside the message text as a trailing block; display splits
+            // them back out into cards above the visible prompt.
+            let (visible_body, pasted_texts) = crate::composer::extract_trailing_pasted(&m.body);
+            for (paste_index, pasted) in pasted_texts.iter().enumerate() {
+                let title = crate::composer::pasted_title(pasted);
+                let lines = pasted.split('\n').count();
+                let count = if lines > 1 { format!("{lines} lines") } else { format!("{} chars", pasted.len()) };
+                bubble = bubble.child(
+                    row().key(format!("msg-{i}-paste-{paste_index}"))
+                        .w_fit()
+                        .max_w(560.0)
+                        .mb(if paste_index == 0 { 0.0 } else { 4.0 })
+                        .px(8.0)
+                        .py(4.0)
+                        .gap(5.0)
+                        .items_center()
+                        .radius(8.0)
+                        .border(1.0, k.c.border_base)
+                        .fill(k.c.layer_01)
+                        .child(rune::icon(&rune_theme_opencode::icons::FILE_DOCUMENT, 10.0).color(k.c.text_muted))
+                        .child(
+                            text(format!("{title} · {count}"))
+                                .font(type_::LABEL)
+                                .color(k.c.text_base)
+                                .truncate(),
+                        ),
+                );
+            }
+            if !visible_body.trim().is_empty() {
                 bubble = bubble.child({
                     // upstream UserMessageCollapsibleText: collapsed clamp at 12 lines
                     // with a Show more/less toggle under the text.
                     let expanded = s.user_msg_expanded.as_deref() == Some(m.created_at.as_str());
-                    let t = text(m.body.clone()).font(type_::BODY).color(k.c.text_base).wrap();
+                    let t = text(visible_body.clone()).font(type_::BODY).color(k.c.text_base).wrap();
                     let t = if !expanded { t.max_lines(12) } else { t };
                     t.max_w(560.0).min_w(0.0)
                 });
@@ -12491,7 +12524,6 @@ fn main() {
         ..AppSpec::new("Synara", (1320.0, 820.0), init_state, view)
     };
     fn app_keys(s: &mut ShellState, ev: &rune::KeyEvent, tx: &mut rune::Tx) -> bool {
-        let _ = tx;
         let mention_modal_open = s.create_project_open
             || s.rename_thread.is_some()
             || s.automation_dialog_open
@@ -12555,6 +12587,27 @@ fn main() {
             s.mention_results.clear();
             return true;
         }
+        // upstream composerPastedText: a large paste collapses into a card
+        // instead of flooding the composer. Paste is intercepted on the chat
+        // surface so the size check runs before the text lands inline; small
+        // pastes insert at the caret exactly like the native paste.
+        if ev.is_command('v') && s.surface == "chat" && !mention_modal_open {
+            tx.read_clipboard(|s: &mut ShellState, content, _| {
+                if crate::composer::attach_clipboard_image(s, content) {
+                    return;
+                }
+                let text = content.text();
+                if text.is_empty() {
+                    return;
+                }
+                if crate::composer::collapse_paste(s, text) {
+                    return;
+                }
+                let owned = text.to_string();
+                s.prompt.insert(&owned);
+            });
+            return true;
+        }
         // upstream app-level equivalents: Esc dismisses popovers/dialogs,
         // picker Tab/Ctrl+1-9 shortcuts, new thread, close tab, settings toggle.
         // upstream composer keybinding: Ctrl+Enter (Cmd+Enter on macOS) steers
@@ -12571,9 +12624,11 @@ fn main() {
             || s.picker_open;
         if steer_key && !modal_open {
             let text = s.prompt.text.clone();
-            let has_attachments = !s.attachments.is_empty();
+            let has_attachments = !s.attachments.is_empty() || !s.pasted_texts.is_empty();
             if (!text.trim().is_empty() || has_attachments) && s.working {
                 let attachments = s.attachments.clone();
+                let text = crate::composer::append_pasted_block(&text, &s.pasted_texts);
+                s.pasted_texts.clear();
                 s.prompt = rune::TextEdit::new("");
                 s.attachments.clear();
                 // upstream: the chord fires the opposite of the configured

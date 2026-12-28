@@ -71,6 +71,127 @@ pub fn save_clipboard_image_png(bytes: &[u8]) -> Option<String> {
     None
 }
 
+/// upstream composerPastedText: a paste only collapses once it is large
+/// enough that inlining it would flood the composer — either dimension trips.
+pub const PASTED_TEXT_MIN_LINES: usize = 25;
+pub const PASTED_TEXT_MIN_CHARS: usize = 4000;
+
+pub fn normalize_pasted(text: &str) -> String {
+    text.replace("\r\n", "\n").replace('\r', "\n")
+}
+
+pub fn should_collapse_paste(text: &str) -> bool {
+    let normalized = normalize_pasted(text);
+    if normalized.is_empty() {
+        return false;
+    }
+    normalized.len() >= PASTED_TEXT_MIN_CHARS || normalized.split('\n').count() >= PASTED_TEXT_MIN_LINES
+}
+
+/// Collapse a large paste into a composer card instead of inline text,
+/// upstream-style. Returns true when the paste collapsed.
+pub fn collapse_paste(s: &mut ShellState, text: &str) -> bool {
+    if !should_collapse_paste(text) {
+        return false;
+    }
+    let normalized = normalize_pasted(text);
+    let lines = normalized.split('\n').count();
+    let chars = normalized.len();
+    s.pasted_texts.push((normalized, lines, chars));
+    s.toasts.push(crate::state::ToastRow {
+        id: s.toasts.len() as u64 + 1,
+        title: "Large paste".into(),
+        body: "Collapsed into a pasted text card.".into(),
+        provider_actions: false,
+    });
+    true
+}
+
+/// First non-empty line, trimmed and capped like upstream pastedTextTitle.
+pub fn pasted_title(text: &str) -> String {
+    for line in text.split('\n') {
+        let trimmed = line.trim();
+        if !trimmed.is_empty() {
+            return if trimmed.chars().count() > 140 {
+                format!("{}...", trimmed.chars().take(137).collect::<String>())
+            } else {
+                trimmed.to_string()
+            };
+        }
+    }
+    "Pasted text".to_string()
+}
+
+/// upstream buildPastedTextBlock + appendPastedTextsToPrompt: the cards ride
+/// to the provider as a trailing JSON block after the trimmed prompt.
+pub fn append_pasted_block(prompt: &str, pasted: &[(String, usize, usize)]) -> String {
+    let usable: Vec<&(String, usize, usize)> = pasted.iter().filter(|(t, _, _)| !t.is_empty()).collect();
+    let trimmed = prompt.trim();
+    if usable.is_empty() {
+        return trimmed.to_string();
+    }
+    let payload: Vec<serde_json::Value> = usable
+        .iter()
+        .map(|(t, _, _)| serde_json::json!({"text": t}))
+        .collect();
+    let block = format!(
+        "<pasted_text>\n{}\n</pasted_text>",
+        serde_json::to_string(&payload).unwrap_or_default()
+    );
+    if trimmed.is_empty() {
+        block
+    } else {
+        format!("{trimmed}\n\n{block}")
+    }
+}
+
+/// upstream extractTrailingPastedTexts: split a transcript prompt back into
+/// visible text and pasted-text cards.
+pub fn extract_trailing_pasted(prompt: &str) -> (String, Vec<String>) {
+    let bytes = prompt.as_bytes();
+    let mut search_from = prompt.len();
+    // find the last non-whitespace bytes; the block must close the message
+    while search_from > 0 && bytes[search_from - 1].is_ascii_whitespace() {
+        search_from -= 1;
+    }
+    const CLOSE: &str = "</pasted_text>";
+    let close_start = match search_from.checked_sub(CLOSE.len()) {
+        Some(pos) if prompt[pos..search_from] == *CLOSE => pos,
+        _ => return (prompt.to_string(), Vec::new()),
+    };
+    let Some(open_pos) = prompt[..close_start].rfind("<pasted_text>") else {
+        return (prompt.to_string(), Vec::new());
+    };
+    let inner = prompt[open_pos + "<pasted_text>".len()..close_start].trim();
+    let visible = prompt[..open_pos].trim_end_matches('\n').to_string();
+    // JSON entries first; legacy [#n] entries keep old messages renderable.
+    let mut texts: Vec<String> = Vec::new();
+    if let Ok(serde_json::Value::Array(entries)) = serde_json::from_str::<serde_json::Value>(inner) {
+        for entry in entries {
+            if let Some(t) = entry.get("text").and_then(serde_json::Value::as_str) {
+                texts.push(t.to_string());
+            }
+        }
+    }
+    if texts.is_empty() {
+        let mut rest = inner;
+        while let Some(start) = rest.find("[#") {
+            let after = &rest[start + 2..];
+            let Some(close_idx) = after.find(']') else { break };
+            let Ok(n) = after[..close_idx].parse::<usize>() else { break };
+            let close_tag = format!("[/#{n}]");
+            let body = &after[close_idx + 1..];
+            if let Some(end) = body.find(&close_tag) {
+                texts.push(body[..end].trim_matches('\n').to_string());
+                rest = &body[end + close_tag.len()..];
+            } else {
+                break;
+            }
+        }
+    }
+    (visible, texts)
+}
+
 pub(crate) fn attachment_display_name(value: &str) -> String {
     if value.starts_with('@') || (!value.contains('/') && !value.contains('\\')) {
         return value.to_string();
@@ -313,7 +434,7 @@ fn model_chip(s: &ShellState, t: &Synara) -> El {
 }
 
 fn has_sendable_attachment(s: &ShellState) -> bool {
-    s.attachments.iter().any(|name| !name.starts_with('@'))
+    !s.pasted_texts.is_empty() || s.attachments.iter().any(|name| !name.starts_with('@'))
 }
 
 fn send_button(s: &ShellState, t: &Synara) -> El {
@@ -362,6 +483,11 @@ fn send_button(s: &ShellState, t: &Synara) -> El {
             let text = s.prompt.text.clone();
             if !text.trim().is_empty() || has_sendable_attachment(s) {
                 let attachments = s.attachments.clone();
+                // upstream: pasted-text cards ride inside the message text as
+                // a trailing block, so transcript rendering can split them
+                // back out.
+                let text = crate::composer::append_pasted_block(&text, &s.pasted_texts);
+                s.pasted_texts.clear();
                 crate::composer::set_prompt_text(s, "");
                 s.attachments.clear();
                 crate::commands::send(crate::commands::ShellCommand::SendMessage(text, attachments));
@@ -421,6 +547,8 @@ fn input_editor(s: &ShellState, t: &Synara, placeholder: &str, min_lines: usize,
             let text = s.prompt.text.clone();
             if !text.trim().is_empty() || has_sendable_attachment(s) {
                 let attachments = s.attachments.clone();
+                let text = crate::composer::append_pasted_block(&text, &s.pasted_texts);
+                s.pasted_texts.clear();
                 crate::composer::set_prompt_text(s, "");
                 s.attachments.clear();
                 // upstream follow-up behavior preference: with a live turn,
@@ -439,10 +567,43 @@ fn input_editor(s: &ShellState, t: &Synara, placeholder: &str, min_lines: usize,
 }
 
 fn attachment_chips(s: &ShellState, t: &Synara) -> Option<El> {
-    if s.attachments.is_empty() {
+    if s.attachments.is_empty() && s.pasted_texts.is_empty() {
         return None;
     }
     let mut chips = row().key("composer-attachments").px(12.0).pb(2.0).gap(6.0).items_center();
+    // upstream pasted-text cards: first-line title with the line/char count,
+    // click dismisses.
+    for (i, (text_body, lines, chars)) in s.pasted_texts.iter().enumerate() {
+        let title = pasted_title(text_body);
+        let count = if *lines > 1 { format!("{lines} lines") } else { format!("{chars} chars") };
+        chips = chips.child(
+            crate::motion::chip_motion(
+                crate::motion::interactive_button(
+                    row().key(format!("composer-paste-{i}"))
+                        .px(8.0)
+                        .py(3.0)
+                        .gap(5.0)
+                        .items_center()
+                        .radius(9999.0)
+                        .border(1.0, t.border)
+                        .fill(t.chip_fill)
+                        .child(rune::icon(&rune_theme_opencode::icons::FILE_DOCUMENT, 10.0).color(t.accent_blue))
+                        .child(text(format!("{title} · {count}")).font(type_::LABEL).color(t.foreground).truncate())
+                        .child(
+                            text("\u{00d7}".to_string())
+                                .font(type_::LABEL)
+                                .color(t.muted_foreground),
+                        ),
+                    t.button_secondary_hover,
+                ),
+            )
+            .on_press(move |s: &mut ShellState| {
+                if i < s.pasted_texts.len() {
+                    s.pasted_texts.remove(i);
+                }
+            }),
+        );
+    }
     for (i, name) in s.attachments.iter().enumerate() {
         let nm = name.clone();
         let display = attachment_display_name(name);
