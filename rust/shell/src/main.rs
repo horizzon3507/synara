@@ -223,6 +223,11 @@ mod state {
         pub slash_skills_open: bool,
         pub slash_skills_query: String,
         pub slash_sel: usize,
+        /// Per-thread composer drafts (text, attachments, mention refs),
+        /// keyed by thread id; the home composer uses the "" key. Upstream
+        /// keeps a draft per chat instead of leaking one composer across
+        /// threads.
+        pub drafts: std::collections::HashMap<String, (String, Vec<String>, Vec<(String, serde_json::Value)>)>,
         pub terminal_output: String,
         pub terminal_output_rev: u64,
         pub terminal_active: bool,
@@ -586,6 +591,7 @@ mod state {
             slash_skills_open: false,
             slash_skills_query: String::new(),
             slash_sel: 0,
+            drafts: std::collections::HashMap::new(),
             terminal_output: String::new(),
             terminal_output_rev: 1,
             terminal_active: false,
@@ -2031,6 +2037,8 @@ fn rail(s: &ShellState, k: &Kit) -> El {
                         // thread open it must visibly leave the thread, not
                         // no-op behind it.
                         if surface == "chat" {
+                            let old_key = s.selected_thread.clone().unwrap_or_default();
+                            crate::composer::switch_draft(s, &old_key, "");
                             s.selected_thread = None;
                             crate::composer::close_mention(s);
                         }
@@ -12635,18 +12643,27 @@ fn main() {
             return true;
         }
         if ev.is_command('w') {
-            if s.selected_thread.is_some() {
+            if let Some(tid) = s.selected_thread.clone() {
                 s.selected_thread = None;
                 s.messages.clear();
                 // Closing the chat mid-edit abandons the edit: keeping the
                 // target would dispatch the next freshly typed message as an
                 // edit-and-resend, overwriting the original prompt and reply.
                 s.edit_target = None;
-                // Abandoning the edit must not eat the draft the user had
-                // before entering it: restore the stash into the composer.
+                // The pre-edit draft belongs to the thread being closed:
+                // file it there so reopening the chat restores it, and fall
+                // through to the home draft.
                 if let Some(stashed) = s.edit_stashed_draft.take() {
-                    s.prompt = rune::TextEdit::new(stashed);
+                    if stashed.is_empty() {
+                        s.drafts.remove(&tid);
+                    } else {
+                        s.drafts.insert(tid.clone(), (stashed, Vec::new(), Vec::new()));
+                    }
+                    crate::composer::set_prompt_text(s, "");
+                    s.attachments.clear();
+                    s.mention_refs.clear();
                 }
+                crate::composer::switch_draft(s, &tid, "");
                 return true;
             }
         }

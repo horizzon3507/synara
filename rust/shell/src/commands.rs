@@ -821,6 +821,8 @@ pub fn start_executor(handle: AppHandle<ShellState>) {
                 ShellCommand::OpenThread(tid) => open_thread(&client, &handle, tid),
                 ShellCommand::NewThread => {
                     handle.update(|s, _tx| {
+                        let old_key = s.selected_thread.clone().unwrap_or_default();
+                        crate::composer::switch_draft(s, &old_key, "");
                         s.selected_thread = None;
                         crate::composer::close_mention(s);
                         s.messages.clear();
@@ -1315,20 +1317,37 @@ fn open_thread(client: &Arc<Client>, handle: &AppHandle<ShellState>, tid: String
                 .edit_target
                 .as_ref()
                 .is_some_and(|(edit_tid, _)| edit_tid != &tid);
-            s.selected_thread = Some(tid);
-            crate::composer::close_mention(s);
-            s.messages.clear();
-            s.transcript_visible_limit = 80;
-            // A pending edit belongs to the thread it started in: without
-            // clearing it here the prefilled text would post as a new prompt
-            // in this chat instead of editing the original message. Reopening
-            // the SAME chat is not a switch — the edit must survive it.
-            if switching_away {
+            // upstream keeps one composer draft per thread. The draft of the
+            // thread being left is stashed under its id and the target
+            // thread's own draft is restored. Mid-edit, the composer holds
+            // the edit prefill rather than the draft, so the edit stash is
+            // what gets filed under the old thread instead.
+            let old_key = s.selected_thread.clone().unwrap_or_default();
+            if old_key != tid {
+                if switching_away {
+                    s.edit_target = None;
+                    if let Some(stashed) = s.edit_stashed_draft.take() {
+                        if stashed.is_empty() {
+                            s.drafts.remove(&old_key);
+                        } else {
+                            s.drafts.insert(old_key.clone(), (stashed, Vec::new(), Vec::new()));
+                        }
+                        crate::composer::set_prompt_text(s, "");
+                        s.attachments.clear();
+                        s.mention_refs.clear();
+                    }
+                }
+                crate::composer::switch_draft(s, &old_key, &tid);
+            } else if switching_away {
                 s.edit_target = None;
                 if let Some(stashed) = s.edit_stashed_draft.take() {
                     crate::composer::set_prompt_text(s, stashed);
                 }
             }
+            s.selected_thread = Some(tid);
+            crate::composer::close_mention(s);
+            s.messages.clear();
+            s.transcript_visible_limit = 80;
             s.status = "loading thread…".into();
             // upstream navigates to the thread route regardless of origin surface
             s.surface = "chat".into();

@@ -597,6 +597,34 @@ pub fn maybe_update_mention(s: &mut ShellState) {
     crate::commands::send(crate::commands::ShellCommand::MentionSearch(cwd, query, rev));
 }
 
+/// Save the current composer draft under `key` and restore the one stored
+/// for `new_key` — upstream keeps a separate draft per thread.
+pub fn switch_draft(s: &mut ShellState, old_key: &str, new_key: &str) {
+    if old_key == new_key {
+        return;
+    }
+    if s.prompt.text.is_empty() && s.attachments.is_empty() {
+        s.drafts.remove(old_key);
+    } else {
+        s.drafts.insert(
+            old_key.to_string(),
+            (s.prompt.text.clone(), s.attachments.clone(), s.mention_refs.clone()),
+        );
+    }
+    match s.drafts.get(new_key).cloned() {
+        Some((text, attachments, refs)) => {
+            set_prompt_text(s, text);
+            s.attachments = attachments;
+            s.mention_refs = refs;
+        }
+        None => {
+            set_prompt_text(s, "");
+            s.attachments.clear();
+            s.mention_refs.clear();
+        }
+    }
+}
+
 /// upstream: the `/` command menu also lists invocable skills, filtered by
 /// the text after the slash. Reuse the mention search plumbing: skills are
 /// filtered server-side-independently, so any `/query` keeps them fresh.
