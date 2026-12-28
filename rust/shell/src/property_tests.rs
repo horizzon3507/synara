@@ -641,7 +641,7 @@ fn rich_composer_mentions_browser_dock_and_provider_quota() {
     // have produced for the `@Cargo` query.
     s.mention_open = true;
     s.mention_query = "Cargo".into();
-    s.mention_results = vec![("Cargo.toml".to_string(), String::new())];
+    s.mention_results = vec![("Cargo.toml".to_string(), String::new(), "file".to_string())];
     s.dock_panes = vec!["browser".into()];
     s.dock_active = "browser".into();
     let mut rt = rune::Runtime::new(s, crate::view, (1200.0, 800.0), rune::Env::new(true, 1.0));

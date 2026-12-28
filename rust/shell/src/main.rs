@@ -215,7 +215,7 @@ mod state {
         pub recap_yesterday_tokens: i64,
         pub mention_open: bool,
         pub mention_query: String,
-        pub mention_results: Vec<(String, String)>,
+        pub mention_results: Vec<(String, String, String)>,
         pub mention_skills: Vec<(String, String, String)>,
         pub mention_refs: Vec<(String, Value)>,
         pub mention_sel: usize,

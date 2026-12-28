@@ -937,13 +937,14 @@ pub fn start_executor(handle: AppHandle<ShellState>) {
                     let result = if query.is_empty() {
                         Ok(None)
                     } else {
+                        // upstream mention menu searches files and folders;
+                        // omitting kind returns both.
                         client.call_result(
                             "projects.searchEntries",
                             json!({
                                 "cwd": cwd,
                                 "query": query,
                                 "limit": 8,
-                                "kind": "file",
                             }),
                         )
                     };
@@ -1000,7 +1001,12 @@ pub fn start_executor(handle: AppHandle<ShellState>) {
                                                     .and_then(Value::as_str)
                                                     .unwrap_or("")
                                                     .to_string();
-                                                Some((path, parent))
+                                                let kind = e
+                                                    .get("kind")
+                                                    .and_then(Value::as_str)
+                                                    .unwrap_or("file")
+                                                    .to_string();
+                                                Some((path, parent, kind))
                                             })
                                             .collect()
                                     })

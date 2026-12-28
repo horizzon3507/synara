@@ -112,8 +112,12 @@ pub fn mention_accept_index(s: &mut ShellState, idx: usize) {
         return;
     }
     let file_idx = idx - s.mention_skills.len();
-    if let Some((path, _)) = s.mention_results.get(file_idx) {
-        let path = path.clone();
+    if let Some((path, _, kind)) = s.mention_results.get(file_idx) {
+        // upstream folder mentions carry a trailing slash.
+        let mut path = path.clone();
+        if kind == "directory" && !path.ends_with('/') {
+            path.push('/');
+        }
         mention_accept(s, &path);
     }
 }
@@ -181,10 +185,11 @@ fn mentions_popover(s: &ShellState, t: &Synara) -> El {
         );
         idx += 1;
     }
-    for (path, parent) in s.mention_results.iter() {
+    for (path, parent, kind) in s.mention_results.iter() {
         let selected = idx == s.mention_sel;
         let accept_path = path.clone();
         let basename = path.rsplit('/').next().unwrap_or(path.as_str()).to_string();
+        let basename = if kind == "directory" { format!("{basename}/") } else { basename };
         let label = if parent.is_empty() {
             basename
         } else {
