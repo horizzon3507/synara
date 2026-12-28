@@ -2064,7 +2064,22 @@ fn create_thread(client: &Arc<Client>, handle: &AppHandle<ShellState>, text: &st
         let _ = tx2.send(s.draft_prewarm_id.take());
     });
     let tid = rx2.recv().ok().flatten().unwrap_or_else(uuid);
-    let title: String = text.chars().take(40).collect();
+    // the title mirrors what the reader sees: pasted-text payloads are not
+    // prose, so a paste-only or paste-heavy message titles from the visible
+    // text or the paste titles, upstream previewTitle-style.
+    let title_source = {
+        let (visible, pastes) = crate::composer::extract_trailing_pasted(text);
+        if !visible.trim().is_empty() {
+            visible
+        } else {
+            pastes
+                .iter()
+                .map(|p| crate::composer::pasted_title(p))
+                .collect::<Vec<_>>()
+                .join("\n")
+        }
+    };
+    let title: String = title_source.chars().take(40).collect();
     let mut create = json!({
         "type": "thread.create",
         "commandId": uuid(),

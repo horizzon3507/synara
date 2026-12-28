@@ -2985,7 +2985,9 @@ fn transcript(s: &ShellState, k: &Kit, _win_h: f32) -> El {
             }
             let bubble = bubble.child({
                 // rough line estimate: chars per line at 7px/char over the 560 cap
-                let est_lines = (m.body.chars().count() as f32 * 7.0 / 560.0).ceil() as usize + m.body.matches('\n').count();
+                // the clamp measures the visible text: a pasted-only bubble
+                // has a long serialized payload but nothing to collapse.
+                let est_lines = (visible_body.chars().count() as f32 * 7.0 / 560.0).ceil() as usize + visible_body.matches('\n').count();
                 if est_lines > 12 {
                     let expanded = s.user_msg_expanded.as_deref() == Some(m.created_at.as_str());
                     let key = m.created_at.clone();

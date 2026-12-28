@@ -570,7 +570,15 @@ fn attachment_chips(s: &ShellState, t: &Synara) -> Option<El> {
     if s.attachments.is_empty() && s.pasted_texts.is_empty() {
         return None;
     }
-    let mut chips = row().key("composer-attachments").px(12.0).pb(2.0).gap(6.0).items_center();
+    // counts ride in the row key: removing a card must produce a different
+    // element key or the stale row stays painted until some unrelated
+    // interaction forces a repaint.
+    let mut chips = row()
+        .key(format!("composer-attachments-{}-{}", s.attachments.len(), s.pasted_texts.len()))
+        .px(12.0)
+        .pb(2.0)
+        .gap(6.0)
+        .items_center();
     // upstream pasted-text cards: first-line title with the line/char count,
     // click dismisses.
     for (i, (text_body, lines, chars)) in s.pasted_texts.iter().enumerate() {

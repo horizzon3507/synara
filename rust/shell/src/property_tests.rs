@@ -1094,7 +1094,7 @@ fn thread_composer_collapses_to_single_row_and_expands_for_attachments() {
     rt.frame(0.0);
     let row_surface = rt.presented("composer-surface").expect("single-row composer").0;
     assert!(row_surface[3] <= 52.0, "empty short draft must use the compact row: {row_surface:?}");
-    assert!(rt.presented("composer-attachments").is_none());
+    assert!(rt.presented("composer-attachments-0-0").is_none());
     assert!(rt.presented("projchip-host").is_none(), "thread composer has no landing project tray");
 
     let mut expanded = crate::state::ShellState::default();
@@ -1107,7 +1107,7 @@ fn thread_composer_collapses_to_single_row_and_expands_for_attachments() {
     rt.frame(0.0);
     let block_surface = rt.presented("composer-surface").expect("block composer").0;
     assert!(block_surface[3] > row_surface[3], "attachments must expand the composer: row={row_surface:?} block={block_surface:?}");
-    assert!(rt.presented("composer-attachments").is_some());
+    assert!(rt.presented("composer-attachments-1-0").is_some());
     let wrap = rt.presented("composer-wrap").expect("composer wrap").0;
     assert!(wrap[1] + wrap[3] <= 800.5, "expanded composer must stay inside the window: {wrap:?}");
     let transcript = rt.presented("transcript").expect("transcript").0;
