@@ -1330,7 +1330,7 @@ fn open_thread(client: &Arc<Client>, handle: &AppHandle<ShellState>, tid: String
                         if stashed.is_empty() {
                             s.drafts.remove(&old_key);
                         } else {
-                            s.drafts.insert(old_key.clone(), (stashed, Vec::new(), Vec::new()));
+                            s.drafts.insert(old_key.clone(), (stashed, Vec::new(), Vec::new(), Vec::new()));
                         }
                         crate::composer::set_prompt_text(s, "");
                         s.attachments.clear();

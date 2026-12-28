@@ -230,7 +230,7 @@ mod state {
         /// keyed by thread id; the home composer uses the "" key. Upstream
         /// keeps a draft per chat instead of leaking one composer across
         /// threads.
-        pub drafts: std::collections::HashMap<String, (String, Vec<String>, Vec<(String, serde_json::Value)>)>,
+        pub drafts: std::collections::HashMap<String, (String, Vec<String>, Vec<(String, serde_json::Value)>, Vec<(String, usize, usize)>)>,
         pub terminal_output: String,
         pub terminal_output_rev: u64,
         pub terminal_active: bool,
@@ -12741,7 +12741,7 @@ fn main() {
                     if stashed.is_empty() {
                         s.drafts.remove(&tid);
                     } else {
-                        s.drafts.insert(tid.clone(), (stashed, Vec::new(), Vec::new()));
+                        s.drafts.insert(tid.clone(), (stashed, Vec::new(), Vec::new(), Vec::new()));
                     }
                     crate::composer::set_prompt_text(s, "");
                     s.attachments.clear();

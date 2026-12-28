@@ -769,10 +769,10 @@ pub fn persist_drafts(s: &ShellState) {
     let mut all = s.drafts.clone();
     // the live composer is the draft of wherever it currently sits
     let key = s.selected_thread.clone().unwrap_or_default();
-    if s.prompt.text.is_empty() && s.attachments.is_empty() {
+    if s.prompt.text.is_empty() && s.attachments.is_empty() && s.pasted_texts.is_empty() {
         all.remove(&key);
     } else {
-        all.insert(key, (s.prompt.text.clone(), s.attachments.clone(), s.mention_refs.clone()));
+        all.insert(key, (s.prompt.text.clone(), s.attachments.clone(), s.mention_refs.clone(), s.pasted_texts.clone()));
     }
     if all.is_empty() {
         let _ = std::fs::remove_file(drafts_path());
@@ -780,12 +780,13 @@ pub fn persist_drafts(s: &ShellState) {
     }
     let entries: Vec<serde_json::Value> = all
         .iter()
-        .map(|(k, (text, attachments, refs))| {
+        .map(|(k, (text, attachments, refs, pastes))| {
             serde_json::json!({
                 "key": k,
                 "text": text,
                 "attachments": attachments,
                 "mentionRefs": refs,
+                "pastedTexts": pastes.iter().map(|(t, _, _)| t).collect::<Vec<_>>(),
             })
         })
         .collect();
@@ -802,7 +803,7 @@ pub fn persist_drafts(s: &ShellState) {
     }
 }
 
-pub fn load_persisted_drafts() -> std::collections::HashMap<String, (String, Vec<String>, Vec<(String, serde_json::Value)>)> {
+pub fn load_persisted_drafts() -> std::collections::HashMap<String, (String, Vec<String>, Vec<(String, serde_json::Value)>, Vec<(String, usize, usize)>)> {
     let Ok(raw) = std::fs::read_to_string(drafts_path()) else {
         return Default::default();
     };
@@ -831,7 +832,21 @@ pub fn load_persisted_drafts() -> std::collections::HashMap<String, (String, Vec
                     .collect()
             })
             .unwrap_or_default();
-        out.insert(key.to_string(), (text, attachments, refs));
+        let pastes: Vec<(String, usize, usize)> = entry
+            .get("pastedTexts")
+            .and_then(serde_json::Value::as_array)
+            .map(|a| {
+                a.iter()
+                    .filter_map(|v| v.as_str())
+                    .map(|t| {
+                        let lines = t.split('\n').count();
+                        let chars = t.len();
+                        (t.to_string(), lines, chars)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        out.insert(key.to_string(), (text, attachments, refs, pastes));
     }
     out
 }
@@ -842,24 +857,26 @@ pub fn switch_draft(s: &mut ShellState, old_key: &str, new_key: &str) {
     if old_key == new_key {
         return;
     }
-    if s.prompt.text.is_empty() && s.attachments.is_empty() {
+    if s.prompt.text.is_empty() && s.attachments.is_empty() && s.pasted_texts.is_empty() {
         s.drafts.remove(old_key);
     } else {
         s.drafts.insert(
             old_key.to_string(),
-            (s.prompt.text.clone(), s.attachments.clone(), s.mention_refs.clone()),
+            (s.prompt.text.clone(), s.attachments.clone(), s.mention_refs.clone(), s.pasted_texts.clone()),
         );
     }
     match s.drafts.get(new_key).cloned() {
-        Some((text, attachments, refs)) => {
+        Some((text, attachments, refs, pastes)) => {
             set_prompt_text(s, text);
             s.attachments = attachments;
             s.mention_refs = refs;
+            s.pasted_texts = pastes;
         }
         None => {
             set_prompt_text(s, "");
             s.attachments.clear();
             s.mention_refs.clear();
+            s.pasted_texts.clear();
         }
     }
     persist_drafts(s);
