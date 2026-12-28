@@ -216,6 +216,8 @@ mod state {
         pub mention_open: bool,
         pub mention_query: String,
         pub mention_results: Vec<(String, String)>,
+        pub mention_skills: Vec<(String, String, String)>,
+        pub mention_refs: Vec<(String, Value)>,
         pub mention_sel: usize,
         pub mention_rev: u64,
         pub terminal_output: String,
@@ -574,6 +576,8 @@ mod state {
             mention_open: false,
             mention_query: String::new(),
             mention_results: Vec::new(),
+            mention_skills: Vec::new(),
+            mention_refs: Vec::new(),
             mention_sel: 0,
             mention_rev: 0,
             terminal_output: String::new(),
@@ -12480,10 +12484,11 @@ fn main() {
         // the selection, Enter/Tab accept, Esc dismisses. These keys are
         // captured before the composer field sees them — but never while a
         // modal owns focus (the model picker's Tab switches provider tabs).
-        if s.mention_open && !s.mention_results.is_empty() && !mention_modal_open {
+        let mention_entries = crate::composer::mention_entry_count(s);
+        if s.mention_open && mention_entries > 0 && !mention_modal_open {
             match ev.key {
                 rune::Key::Down => {
-                    s.mention_sel = (s.mention_sel + 1).min(s.mention_results.len() - 1);
+                    s.mention_sel = (s.mention_sel + 1).min(mention_entries - 1);
                     return true;
                 }
                 rune::Key::Up => {
@@ -12491,15 +12496,13 @@ fn main() {
                     return true;
                 }
                 rune::Key::Enter if !ev.mods.ctrl && !ev.mods.shift && !ev.mods.cmd => {
-                    let idx = s.mention_sel.min(s.mention_results.len() - 1);
-                    let path = s.mention_results[idx].0.clone();
-                    crate::composer::mention_accept(s, &path);
+                    let idx = s.mention_sel.min(mention_entries - 1);
+                    crate::composer::mention_accept_index(s, idx);
                     return true;
                 }
                 rune::Key::Tab => {
-                    let idx = s.mention_sel.min(s.mention_results.len() - 1);
-                    let path = s.mention_results[idx].0.clone();
-                    crate::composer::mention_accept(s, &path);
+                    let idx = s.mention_sel.min(mention_entries - 1);
+                    crate::composer::mention_accept_index(s, idx);
                     return true;
                 }
                 _ => {}

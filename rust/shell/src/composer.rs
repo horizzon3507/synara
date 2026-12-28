@@ -103,11 +103,32 @@ pub fn attach_clipboard_image(
     true
 }
 
+/// Accept the combined-index selection: skill rows occupy the first
+/// `mention_skills.len()` indices, file rows the rest.
+pub fn mention_accept_index(s: &mut ShellState, idx: usize) {
+    if idx < s.mention_skills.len() {
+        let (name, path, _) = s.mention_skills[idx].clone();
+        mention_accept_full(s, &name, &path);
+        return;
+    }
+    let file_idx = idx - s.mention_skills.len();
+    if let Some((path, _)) = s.mention_results.get(file_idx) {
+        let path = path.clone();
+        mention_accept(s, &path);
+    }
+}
+
+/// Combined selection count: skill rows first, then file rows — the same
+/// ordering the upstream command menu gives mention suggestions.
+pub fn mention_entry_count(s: &ShellState) -> usize {
+    s.mention_skills.len() + s.mention_results.len()
+}
+
 fn mentions_popover(s: &ShellState, t: &Synara) -> El {
     if !s.mention_open || active_mention_query(&s.prompt.text).is_none() {
         return el().key("composer-mentions-none");
     }
-    if s.mention_results.is_empty() {
+    if mention_entry_count(s) == 0 {
         return el().key("composer-mentions-empty");
     }
     let mut list = col()
@@ -121,7 +142,46 @@ fn mentions_popover(s: &ShellState, t: &Synara) -> El {
         .fill(t.card.alpha(0.86))
         .backdrop_blur(14.0)
         .border(1.0, t.border);
-    for (idx, (path, parent)) in s.mention_results.iter().enumerate() {
+    let mut idx = 0usize;
+    for (name, path, description) in s.mention_skills.iter() {
+        let selected = idx == s.mention_sel;
+        let accept_name = name.clone();
+        let accept_path = path.clone();
+        let label = if description.is_empty() {
+            name.clone()
+        } else {
+            format!("{name}  {description}")
+        };
+        let row_key = format!("composer-mention-skill-{idx}");
+        list = list.child(
+            crate::motion::interactive_row(
+                row()
+                    .key(row_key)
+                    .role("button")
+                    .label(format!("Use skill {accept_name}"))
+                    .w_full()
+                    .px(8.0)
+                    .py(5.0)
+                    .gap(6.0)
+                    .radius(6.0)
+                    .items_center()
+                    .fill(if selected { t.chip_fill } else { rune::Color::TRANSPARENT })
+                    .child(text("\u{2726}").font(type_::MONO_CAPTION).color(t.accent_blue))
+                    .child(
+                        text(label)
+                            .font(type_::LABEL)
+                            .color(if selected { t.foreground } else { t.muted_foreground })
+                            .truncate(),
+                    ),
+                t.chip_fill,
+            )
+            .on_press(move |s: &mut ShellState| {
+                mention_accept_full(s, &accept_name, &accept_path);
+            }),
+        );
+        idx += 1;
+    }
+    for (path, parent) in s.mention_results.iter() {
         let selected = idx == s.mention_sel;
         let accept_path = path.clone();
         let basename = path.rsplit('/').next().unwrap_or(path.as_str()).to_string();
@@ -155,6 +215,7 @@ fn mentions_popover(s: &ShellState, t: &Synara) -> El {
                 mention_accept(s, &accept_path);
             }),
         );
+        idx += 1;
     }
     list.into()
 }
@@ -484,12 +545,18 @@ pub fn thread_cwd(s: &ShellState) -> Option<String> {
 /// keystrokes until the user clicked the field again (mention acceptance,
 /// send-clearing, edit pull-back all hit this).
 pub fn set_prompt_text(s: &mut ShellState, text: impl Into<String>) {
+    let text = text.into();
+    // Mention references only mean something while their token survives in
+    // the draft: sending, deleting or overwriting the text drops them.
+    let kept = text.clone();
+    s.mention_refs.retain(|(tag, _)| kept.contains(tag.as_str()));
     s.prompt.replace_text(text);
 }
 
 pub fn close_mention(s: &mut ShellState) {
     s.mention_open = false;
     s.mention_results.clear();
+    s.mention_skills.clear();
     s.mention_query.clear();
     s.mention_sel = 0;
 }
@@ -527,6 +594,13 @@ pub fn maybe_update_mention(s: &mut ShellState) {
 /// Accept a mention pick: replace the active `@query` with `@path␣` and tag
 /// the file as a mention attachment, upstream-style.
 pub fn mention_accept(s: &mut ShellState, path: &str) {
+    mention_accept_full(s, path, "");
+}
+
+/// `path` is the inserted token (file relative path or skill name); a
+/// non-empty `skill_path` marks the pick as a skill and carries the SKILL.md
+/// absolute path for the structured reference.
+pub fn mention_accept_full(s: &mut ShellState, path: &str, skill_path: &str) {
     let Some((at_byte, _)) = active_mention_query(&s.prompt.text) else {
         close_mention(s);
         return;
@@ -543,8 +617,18 @@ pub fn mention_accept(s: &mut ShellState, path: &str) {
     crate::composer::set_prompt_text(s, next);
     let tag = format!("@{path}");
     if !s.attachments.contains(&tag) {
-        s.attachments.push(tag);
+        s.attachments.push(tag.clone());
     }
+    // The structured reference rides along keyed by its display tag: at send
+    // time it becomes a mention/skill pseudo-attachment, so queue drain,
+    // steer and edit-and-resend all carry it server-side.
+    let reference = if skill_path.is_empty() {
+        serde_json::json!({"type": "mention", "name": path.rsplit('/').next().unwrap_or(path), "path": path})
+    } else {
+        serde_json::json!({"type": "skill", "name": path, "path": skill_path})
+    };
+    s.mention_refs.retain(|(t, _)| t != &tag);
+    s.mention_refs.push((tag, reference));
     close_mention(s);
 }
 

@@ -928,6 +928,10 @@ pub fn start_executor(handle: AppHandle<ShellState>) {
                     }
                 }
                 ShellCommand::MentionSearch(cwd, query, rev) => {
+                    let skills_result = client.call_result(
+                        "provider.listSkills",
+                        json!({ "cwd": cwd }),
+                    );
                     let result = client.call_result(
                         "projects.searchEntries",
                         json!({
@@ -937,6 +941,40 @@ pub fn start_executor(handle: AppHandle<ShellState>) {
                             "kind": "file",
                         }),
                     );
+                    let skill_query = query.to_ascii_lowercase();
+        handle.update(move |s, _tx| {
+                        if s.mention_rev == rev {
+                            // upstream: skill suggestions join the mention
+                            // menu ahead of files; listSkills is unfiltered,
+                            // so match the query client-side.
+                            s.mention_skills = match &skills_result {
+                                Ok(Some(v)) => v
+                                    .get("skills")
+                                    .and_then(Value::as_array)
+                                    .map(|a| {
+                                        a.iter()
+                                            .filter_map(|sk| {
+                                                let name = sk.get("name")?.as_str()?.to_string();
+                                                let path = sk.get("path")?.as_str()?.to_string();
+                                                let description = sk
+                                                    .get("description")
+                                                    .and_then(Value::as_str)
+                                                    .unwrap_or("")
+                                                    .to_string();
+                                                if name.to_ascii_lowercase().contains(&skill_query) {
+                                                    Some((name, path, description))
+                                                } else {
+                                                    None
+                                                }
+                                            })
+                                            .take(4)
+                                            .collect()
+                                    })
+                                    .unwrap_or_default(),
+                                _ => Vec::new(),
+                            };
+                        }
+                    });
                     handle.update(move |s, _tx| {
                         // A stale reply must not overwrite a newer search.
                         if s.mention_rev != rev {
@@ -1852,6 +1890,15 @@ fn send_message(
     // which the uploader skips. They join the message as mention
     // pseudo-attachments so every replay path (queue, steer, edit-and-resend)
     // carries them server-side.
+    // Structured references captured when the mention was accepted win over
+    // inference; a bare `@tag` without one falls back to a file mention.
+    let refs: Vec<(String, Value)> = {
+        let (tx, rx) = channel();
+        handle.update(move |s, _tx| {
+            let _ = tx.send(s.mention_refs.clone());
+        });
+        rx.recv().unwrap_or_default()
+    };
     for value in &attachment_names {
         let Some(rel) = value.strip_prefix('@') else {
             continue;
@@ -1859,11 +1906,14 @@ fn send_message(
         if rel.is_empty() {
             continue;
         }
-        let name = rel.rsplit(['/', '\\']).next().unwrap_or(rel);
-        let mention = json!({
-            "type": "mention",
-            "name": name,
-            "path": rel,
+        let structured = refs.iter().find(|(t, _)| t == value).map(|(_, r)| r.clone());
+        let mention = structured.unwrap_or_else(|| {
+            let name = rel.rsplit(['/', '\\']).next().unwrap_or(rel);
+            json!({
+                "type": "mention",
+                "name": name,
+                "path": rel,
+            })
         });
         if !attachments.contains(&mention) {
             attachments.push(mention);
