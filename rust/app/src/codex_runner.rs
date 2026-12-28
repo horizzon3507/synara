@@ -1602,6 +1602,15 @@ fn run_turn(thread_id: &str, message_id: &str, text: &str, cwd: &str) -> Result<
             &attachments,
             false,
         );
+        // upstream: portable skill instructions inline into the prompt for
+        // skills the provider cannot load natively (foreign roots only for
+        // codex — its own roots ride as structured items below).
+        let prompt_text = crate::skill_inject::append_skill_instructions(
+            &prompt_text,
+            "codex",
+            &attachments,
+            24_000,
+        );
         let mut input_items = Vec::new();
         if !prompt_text.is_empty() {
             input_items.push(json!({
@@ -1639,6 +1648,15 @@ fn run_turn(thread_id: &str, message_id: &str, text: &str, cwd: &str) -> Result<
             };
             input_items.push(json!({
                 "type": "mention",
+                "name": name,
+                "path": path,
+            }));
+        }
+        // upstream buildCodexTurnInput: referenced skills pass as structured
+        // skill items; the app-server loads the ones in roots it scans.
+        for (name, path) in crate::skill_inject::skill_references(&attachments) {
+            input_items.push(json!({
+                "type": "skill",
                 "name": name,
                 "path": path,
             }));

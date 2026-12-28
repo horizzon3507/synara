@@ -5106,6 +5106,14 @@ fn run_turn(
             &attachments,
             false,
         );
+        // upstream: portable skill instructions inline for agents without
+        // native skill loading (ACP agents have none).
+        let prompt_text = crate::skill_inject::append_skill_instructions(
+            &prompt_text,
+            "acp",
+            &attachments,
+            24_000,
+        );
         let mut prompt_parts = Vec::new();
         if !prompt_text.trim().is_empty() {
             prompt_parts.push(json!({"type": "text", "text": prompt_text}));

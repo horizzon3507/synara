@@ -311,6 +311,13 @@ fn claude_content_blocks(text: &str, attachments: &[Value]) -> Result<Vec<Value>
     if !file_block.is_empty() {
         content.push(json!({"type": "text", "text": file_block}));
     }
+    // upstream: portable skill instructions inline for skills outside the
+    // .claude roots the CLI loads natively.
+    let skill_block =
+        crate::skill_inject::build_inline_skill_instructions("claudeAgent", &projected, 24_000);
+    if !skill_block.is_empty() {
+        content.push(json!({"type": "text", "text": skill_block}));
+    }
     Ok(content)
 }
 

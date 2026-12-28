@@ -2683,6 +2683,14 @@ fn run_turn(thread_id: &str, message_id: &str, text: &str, cwd: &str) -> Result<
             &attachments,
             false,
         );
+        // upstream: portable skill instructions inline for providers without
+        // native skill loading (OpenCode has none).
+        let prompt_text = crate::skill_inject::append_skill_instructions(
+            &prompt_text,
+            "opencode",
+            &attachments,
+            24_000,
+        );
         let file_parts = crate::provider_attachments::opencode_image_file_parts(&attachments);
         let files: Vec<Value> = file_parts
             .iter()

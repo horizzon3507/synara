@@ -138,6 +138,7 @@ mod server_secrets;
 mod server_settings;
 mod shell_editor;
 mod sidechat_expiry;
+mod skill_inject;
 mod skills_catalog;
 mod state;
 mod stats;
