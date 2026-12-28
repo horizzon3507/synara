@@ -597,6 +597,84 @@ pub fn maybe_update_mention(s: &mut ShellState) {
     crate::commands::send(crate::commands::ShellCommand::MentionSearch(cwd, query, rev));
 }
 
+fn drafts_path() -> std::path::PathBuf {
+    crate::desktop_identity::configured_home_dir().join("rune-drafts.json")
+}
+
+/// upstream composerDraftPersistence: drafts survive restarts. The shell
+/// keeps the same shape as the in-memory map — thread key to text,
+/// attachments and mention references.
+pub fn persist_drafts(s: &ShellState) {
+    let mut all = s.drafts.clone();
+    // the live composer is the draft of wherever it currently sits
+    let key = s.selected_thread.clone().unwrap_or_default();
+    if s.prompt.text.is_empty() && s.attachments.is_empty() {
+        all.remove(&key);
+    } else {
+        all.insert(key, (s.prompt.text.clone(), s.attachments.clone(), s.mention_refs.clone()));
+    }
+    if all.is_empty() {
+        let _ = std::fs::remove_file(drafts_path());
+        return;
+    }
+    let entries: Vec<serde_json::Value> = all
+        .iter()
+        .map(|(k, (text, attachments, refs))| {
+            serde_json::json!({
+                "key": k,
+                "text": text,
+                "attachments": attachments,
+                "mentionRefs": refs,
+            })
+        })
+        .collect();
+    let path = drafts_path();
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(json) = serde_json::to_string(&entries) {
+        // atomic-ish write: no half-written draft store after a crash
+        let tmp = path.with_extension("json.tmp");
+        if std::fs::write(&tmp, json).is_ok() {
+            let _ = std::fs::rename(&tmp, &path);
+        }
+    }
+}
+
+pub fn load_persisted_drafts() -> std::collections::HashMap<String, (String, Vec<String>, Vec<(String, serde_json::Value)>)> {
+    let Ok(raw) = std::fs::read_to_string(drafts_path()) else {
+        return Default::default();
+    };
+    let Ok(entries) = serde_json::from_str::<Vec<serde_json::Value>>(&raw) else {
+        return Default::default();
+    };
+    let mut out = std::collections::HashMap::new();
+    for entry in entries {
+        let Some(key) = entry.get("key").and_then(serde_json::Value::as_str) else { continue };
+        let text = entry.get("text").and_then(serde_json::Value::as_str).unwrap_or("").to_string();
+        let attachments: Vec<String> = entry
+            .get("attachments")
+            .and_then(serde_json::Value::as_array)
+            .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
+            .unwrap_or_default();
+        let refs: Vec<(String, serde_json::Value)> = entry
+            .get("mentionRefs")
+            .and_then(serde_json::Value::as_array)
+            .map(|a| {
+                a.iter()
+                    .filter_map(|pair| {
+                        let arr = pair.as_array()?;
+                        let tag = arr.first()?.as_str()?.to_string();
+                        Some((tag, arr.get(1)?.clone()))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        out.insert(key.to_string(), (text, attachments, refs));
+    }
+    out
+}
+
 /// Save the current composer draft under `key` and restore the one stored
 /// for `new_key` — upstream keeps a separate draft per thread.
 pub fn switch_draft(s: &mut ShellState, old_key: &str, new_key: &str) {
@@ -623,6 +701,7 @@ pub fn switch_draft(s: &mut ShellState, old_key: &str, new_key: &str) {
             s.mention_refs.clear();
         }
     }
+    persist_drafts(s);
 }
 
 /// upstream: the `/` command menu also lists invocable skills, filtered by

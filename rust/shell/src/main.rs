@@ -591,7 +591,7 @@ mod state {
             slash_skills_open: false,
             slash_skills_query: String::new(),
             slash_sel: 0,
-            drafts: std::collections::HashMap::new(),
+            drafts: crate::composer::load_persisted_drafts(),
             terminal_output: String::new(),
             terminal_output_rev: 1,
             terminal_active: false,
