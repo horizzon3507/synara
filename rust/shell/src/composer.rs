@@ -1264,13 +1264,7 @@ pub fn slash_overlay(s: &ShellState, t: &Synara, k: &rune_kit::Kit) -> El {
     for (idx, (name, desc, cmd)) in matches.into_iter().enumerate() {
         let cmd_str = cmd.to_string();
         let selected = idx == s.slash_sel;
-        let active_bg = if selected {
-            t.chip_fill
-        } else if cmd == "/goal" {
-            crate::theme::c(if s.dark_theme { "#ffffff" } else { "#000000" }).alpha(0.08)
-        } else {
-            Color::TRANSPARENT
-        };
+        let active_bg = if selected { t.chip_fill } else { Color::TRANSPARENT };
         let ic = icons[idx % icons.len()];
         panel = panel.child(
             crate::motion::interactive_row(
