@@ -1181,3 +1181,73 @@ fn obscura_ego_lite_plugins_and_composer_chips_render() {
     assert!(rtc.presented("sb-comp-eng-obscura").is_some());
     assert!(rtc.presented("sb-comp-eng-ego-lite").is_some());
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn paste_chip_click_dismisses_headless() {
+    let mut s = crate::state::ShellState::default();
+    s.dark_theme = true;
+    s.tour_step = -1;
+    s.surface = "chat".into();
+    s.selected_thread = Some("t1".into());
+    s.pasted_texts.push(("line 0 filler text\nmore".to_string(), 41, 790));
+    let mut rt = rune::Runtime::new(s, crate::view, (1200.0, 800.0), rune::Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.frame(16.0);
+    assert!(rt.presented("composer-paste-0").is_some(), "paste chip must render");
+    rt.click("composer-paste-0");
+    let remaining = rt.state.pasted_texts.len();
+    assert_eq!(remaining, 0, "clicking the paste chip must dismiss it");
+}
+
+
+#[cfg(target_os = "linux")]
+#[test]
+fn paste_chip_click_dismisses_with_toast_present() {
+    let mut s = crate::state::ShellState::default();
+    s.dark_theme = true;
+    s.tour_step = -1;
+    s.surface = "chat".into();
+    s.selected_thread = Some("t1".into());
+    s.pasted_texts.push(("line 0 filler text\nmore".to_string(), 41, 790));
+    s.toasts.push(crate::state::ToastRow {
+        id: 1,
+        title: "Large paste".into(),
+        body: "Collapsed into a pasted text card.".into(),
+        provider_actions: false,
+    });
+    let mut rt = rune::Runtime::new(s, crate::view, (1200.0, 800.0), rune::Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.frame(16.0);
+    rt.click("composer-paste-0");
+    assert_eq!(rt.state.pasted_texts.len(), 0, "chip must dismiss even with a toast visible");
+}
+
+
+
+
+#[cfg(target_os = "linux")]
+#[test]
+fn paste_chip_click_during_entrance_motion() {
+    let mut s = crate::state::ShellState::default();
+    s.dark_theme = true;
+    s.tour_step = -1;
+    s.surface = "chat".into();
+    s.selected_thread = Some("t1".into());
+    s.pasted_texts.push(("line 0 filler text\nmore".to_string(), 41, 790));
+    let mut rt = rune::Runtime::new(s, crate::view, (1200.0, 800.0), rune::Env::new(true, 1.0));
+    rt.frame(0.0);
+    // keep the 0.16s entrance tween live: only 30ms of frame time elapsed
+    rt.frame(0.015);
+    rt.frame(0.015);
+    let (rect, _) = rt.presented("composer-paste-0").expect("chip presented");
+    let cx = rect[0] + rect[2] / 2.0;
+    let cy = rect[1] + rect[3] / 2.0;
+    // do NOT settle: click while the entrance scale/opacity tween is live,
+    // like a real user clicking right after the card appears.
+    rt.pointer_move(cx, cy);
+    rt.pointer_down(cx, cy);
+    rt.pointer_up(cx, cy);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.pasted_texts.len(), 0, "click during entrance motion must still dismiss");
+}
