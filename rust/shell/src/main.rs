@@ -2907,11 +2907,13 @@ fn transcript(s: &ShellState, k: &Kit, _win_h: f32) -> El {
                     .or_else(|| attachment.get("mimeType").and_then(|value| value.as_str()))
                     .unwrap_or("Attachment")
                     .to_string();
-                // upstream InlineMentionChip: file mentions render as @name.
-                let label = if attachment.get("type").and_then(|value| value.as_str()) == Some("mention") {
-                    format!("@{raw_label}")
-                } else {
-                    raw_label
+                // upstream InlineMentionChip: file mentions render as @name,
+                // skill invocations as the spark-prefixed skill name.
+                let kind = attachment.get("type").and_then(|value| value.as_str()).unwrap_or("");
+                let label = match kind {
+                    "mention" => format!("@{raw_label}"),
+                    "skill" => format!("\u{2726} {raw_label}"),
+                    _ => raw_label,
                 };
                 bubble = bubble.child(
                     row().key(format!("msg-{i}-attachment-{attachment_index}"))
