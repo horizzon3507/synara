@@ -222,6 +222,7 @@ mod state {
         pub mention_rev: u64,
         pub slash_skills_open: bool,
         pub slash_skills_query: String,
+        pub slash_sel: usize,
         pub terminal_output: String,
         pub terminal_output_rev: u64,
         pub terminal_active: bool,
@@ -584,6 +585,7 @@ mod state {
             mention_rev: 0,
             slash_skills_open: false,
             slash_skills_query: String::new(),
+            slash_sel: 0,
             terminal_output: String::new(),
             terminal_output_rev: 1,
             terminal_active: false,
@@ -12490,6 +12492,32 @@ fn main() {
         // the selection, Enter/Tab accept, Esc dismisses. These keys are
         // captured before the composer field sees them — but never while a
         // modal owns focus (the model picker's Tab switches provider tabs).
+        // upstream: the slash command menu is keyboard-navigable — arrows
+        // move the selection, Enter/Tab accept, like the mention menu.
+        let slash_entries_count = crate::composer::slash_entry_count(s);
+        if crate::composer::slash_menu_active(s) && slash_entries_count > 0 && !mention_modal_open {
+            match ev.key {
+                rune::Key::Down => {
+                    s.slash_sel = (s.slash_sel + 1).min(slash_entries_count - 1);
+                    return true;
+                }
+                rune::Key::Up => {
+                    s.slash_sel = s.slash_sel.saturating_sub(1);
+                    return true;
+                }
+                rune::Key::Tab => {
+                    let idx = s.slash_sel.min(slash_entries_count - 1);
+                    crate::composer::slash_accept_index(s, idx);
+                    return true;
+                }
+                rune::Key::Enter if !ev.mods.ctrl && !ev.mods.shift && !ev.mods.cmd => {
+                    let idx = s.slash_sel.min(slash_entries_count - 1);
+                    crate::composer::slash_accept_index(s, idx);
+                    return true;
+                }
+                _ => {}
+            }
+        }
         let mention_entries = crate::composer::mention_entry_count(s);
         if s.mention_open && mention_entries > 0 && !mention_modal_open {
             match ev.key {

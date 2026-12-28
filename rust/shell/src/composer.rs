@@ -618,6 +618,7 @@ pub fn maybe_update_slash_skills(s: &mut ShellState) {
         return;
     };
     s.slash_skills_open = true;
+    s.slash_sel = 0;
     s.slash_skills_query = query.clone();
     s.mention_rev = s.mention_rev.wrapping_add(1);
     let rev = s.mention_rev;
@@ -1120,25 +1121,25 @@ pub fn composer_wrap(s: &ShellState, t: &Synara, pane_width: f32) -> El {
         .child(composer_col.grow(1.0).max_w(CHAT_COLUMN_MAX).min_w(0.0))
 }
 
-/// Frosted-glass `/` slash-command popover anchored above the composer surface,
-/// matching upstream `composerPickerStyles.ts` (`bg-popover/70` + `backdrop-blur-2xl`).
-pub fn slash_overlay(s: &ShellState, t: &Synara, k: &rune_kit::Kit) -> El {
+/// Builtin slash commands in menu order, shared by the overlay, keyboard
+/// navigation and tests.
+pub const SLASH_BUILTINS: &[(&str, &str, &str)] = &[
+    ("Fork", "Fork this thread into local or a new worktree", "/fork"),
+    ("Sidechat", "Open a guarded Side from this thread", "/side"),
+    ("Export", "Download this thread as a ZIP archive (thread.json + transcript.md)", "/export"),
+    ("Goal", "Set, edit, pause, resume, or clear this thread's persistent goal", "/goal"),
+    ("Debug Mode", "Switch this thread into evidence-first debug mode", "/debug"),
+    ("Default Mode", "Switch this thread back to normal chat mode", "/default"),
+    ("Feedback Synara", "Send feedback to the Synara team", "/feedback"),
+    ("Automation", "Create a scheduled automation from this prompt", "/automation"),
+];
+
+/// Entries visible for the current slash query: filtered builtins first,
+/// then skills — the same sections the overlay renders.
+pub fn slash_entries(s: &ShellState) -> (Vec<(&'static str, &'static str, &'static str)>, Vec<(String, String)>) {
     let trimmed = s.prompt.text.trim_start();
-    if !trimmed.starts_with('/') || trimmed.contains(' ') || trimmed.contains('\n') {
-        return el().key("slash-popover-none");
-    }
-    let query = trimmed[1..].to_lowercase();
-    const BUILTIN: &[(&str, &str, &str)] = &[
-        ("Fork", "Fork this thread into local or a new worktree", "/fork"),
-        ("Sidechat", "Open a guarded Side from this thread", "/side"),
-        ("Export", "Download this thread as a ZIP archive (thread.json + transcript.md)", "/export"),
-        ("Goal", "Set, edit, pause, resume, or clear this thread's persistent goal", "/goal"),
-        ("Debug Mode", "Switch this thread into evidence-first debug mode", "/debug"),
-        ("Default Mode", "Switch this thread back to normal chat mode", "/default"),
-        ("Feedback Synara", "Send feedback to the Synara team", "/feedback"),
-        ("Automation", "Create a scheduled automation from this prompt", "/automation"),
-    ];
-    let matches: Vec<(&str, &str, &str)> = BUILTIN
+    let query = trimmed.strip_prefix('/').unwrap_or("").to_lowercase();
+    let builtins = SLASH_BUILTINS
         .iter()
         .copied()
         .filter(|(name, _, cmd)| {
@@ -1147,12 +1148,61 @@ pub fn slash_overlay(s: &ShellState, t: &Synara, k: &rune_kit::Kit) -> El {
                 || cmd.to_lowercase().contains(&query)
         })
         .collect();
-    let skill_matches: Vec<(String, String)> = s
+    let skills = s
         .mention_skills
         .iter()
         .filter(|(name, _, _)| query.is_empty() || name.to_lowercase().contains(&query))
         .map(|(name, path, _)| (name.clone(), path.clone()))
         .collect();
+    (builtins, skills)
+}
+
+pub fn slash_entry_count(s: &ShellState) -> usize {
+    let (builtins, skills) = slash_entries(s);
+    builtins.len() + skills.len()
+}
+
+pub fn slash_menu_active(s: &ShellState) -> bool {
+    let trimmed = s.prompt.text.trim_start();
+    trimmed.starts_with('/') && !trimmed.contains(' ') && !trimmed.contains('\n')
+}
+
+/// Accept a slash-menu row: builtins rewrite the draft into the command,
+/// skills rewrite it into the skill reference token, upstream-style.
+pub fn slash_accept_index(s: &mut ShellState, idx: usize) {
+    let (builtins, skills) = slash_entries(s);
+    if idx < builtins.len() {
+        let (_, _, cmd) = builtins[idx];
+        set_prompt_text(s, format!("{cmd} "));
+        return;
+    }
+    if let Some((name, path)) = skills.get(idx - builtins.len()) {
+        slash_accept_skill(s, name, path);
+    }
+}
+
+pub fn slash_accept_skill(s: &mut ShellState, skill_name: &str, skill_path: &str) {
+    let token = if skill_name.chars().any(|c| c.is_whitespace()) {
+        format!("@\"{}\"", skill_name)
+    } else {
+        format!("@{skill_name}")
+    };
+    s.mention_refs.retain(|(t, _)| t != &token);
+    s.mention_refs.push((
+        token.clone(),
+        serde_json::json!({"type": "skill", "name": skill_name, "path": skill_path}),
+    ));
+    set_prompt_text(s, format!("{token} "));
+}
+
+/// Frosted-glass `/` slash-command popover anchored above the composer surface,
+/// matching upstream `composerPickerStyles.ts` (`bg-popover/70` + `backdrop-blur-2xl`).
+pub fn slash_overlay(s: &ShellState, t: &Synara, k: &rune_kit::Kit) -> El {
+    let trimmed = s.prompt.text.trim_start();
+    if !trimmed.starts_with('/') || trimmed.contains(' ') || trimmed.contains('\n') {
+        return el().key("slash-popover-none");
+    }
+    let (matches, skill_matches) = slash_entries(s);
     if matches.is_empty() && skill_matches.is_empty() {
         return el().key("slash-popover-empty");
     }
@@ -1185,7 +1235,10 @@ pub fn slash_overlay(s: &ShellState, t: &Synara, k: &rune_kit::Kit) -> El {
         );
     for (idx, (name, desc, cmd)) in matches.into_iter().enumerate() {
         let cmd_str = cmd.to_string();
-        let active_bg = if cmd == "/goal" {
+        let selected = idx == s.slash_sel;
+        let active_bg = if selected {
+            t.chip_fill
+        } else if cmd == "/goal" {
             crate::theme::c(if s.dark_theme { "#ffffff" } else { "#000000" }).alpha(0.08)
         } else {
             Color::TRANSPARENT
@@ -1230,9 +1283,11 @@ pub fn slash_overlay(s: &ShellState, t: &Synara, k: &rune_kit::Kit) -> El {
                 .pb(5.0)
                 .child(text("Skills").font(type_::MONO_CAPTION).color(t.muted_foreground)),
         );
+        let builtin_count = slash_entries(s).0.len();
         for (idx, (name, path)) in skill_matches.into_iter().enumerate() {
             let skill_name = name.clone();
             let skill_path = path.clone();
+            let selected = builtin_count + idx == s.slash_sel;
             panel = panel.child(
                 crate::motion::interactive_row(
                     row()
@@ -1244,6 +1299,7 @@ pub fn slash_overlay(s: &ShellState, t: &Synara, k: &rune_kit::Kit) -> El {
                         .py(6.0)
                         .gap(7.0)
                         .radius(7.0)
+                        .fill(if selected { t.chip_fill } else { Color::TRANSPARENT })
                         .items_center()
                         .child(text("\u{2726}").font(type_::LABEL).color(t.accent_blue))
                         .child(text(name).font(type_::LABEL).color(t.foreground))
@@ -1256,20 +1312,7 @@ pub fn slash_overlay(s: &ShellState, t: &Synara, k: &rune_kit::Kit) -> El {
                     t.chip_fill,
                 )
                 .on_press(move |s: &mut ShellState| {
-                    // accept: the slash token becomes the skill reference
-                    // token; the structured reference rides in mention_refs
-                    // exactly like an @-menu skill pick.
-                    let token = if skill_name.chars().any(|c| c.is_whitespace()) {
-                        format!("@\"{}\"", skill_name)
-                    } else {
-                        format!("@{skill_name}")
-                    };
-                    s.mention_refs.retain(|(t, _)| t != &token);
-                    s.mention_refs.push((
-                        token.clone(),
-                        serde_json::json!({"type": "skill", "name": skill_name, "path": skill_path}),
-                    ));
-                    crate::composer::set_prompt_text(s, format!("{token} "));
+                    crate::composer::slash_accept_skill(s, &skill_name, &skill_path);
                 }),
             );
         }
