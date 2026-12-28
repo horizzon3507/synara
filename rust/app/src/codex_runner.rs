@@ -1706,7 +1706,20 @@ fn run_turn(thread_id: &str, message_id: &str, text: &str, cwd: &str) -> Result<
         let mut child_text_bufs: std::collections::HashMap<String, String> =
             std::collections::HashMap::new();
         let terminal = loop {
-            let v = rpc.read_msg()?;
+            let v = match rpc.read_msg() {
+                Ok(v) => v,
+                Err(e) => {
+                    if cancelled.load(Ordering::SeqCst) {
+                        // upstream #2815: Codex acknowledges turn/interrupt
+                        // before it sends the turn's ending, so a session
+                        // teardown right after discards it. EOF with an
+                        // interrupt in flight synthesizes the interrupted
+                        // ending instead of failing the turn.
+                        break "cancelled";
+                    }
+                    return Err(e);
+                }
+            };
             watchdog.touch();
             let method = v.get("method").and_then(Value::as_str).unwrap_or("");
             if !method.is_empty() {
