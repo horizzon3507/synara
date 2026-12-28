@@ -3021,7 +3021,24 @@ fn transcript(s: &ShellState, k: &Kit, _win_h: f32) -> El {
                 let (h12, ampm) = if uh == 0 { (12, "AM") } else if uh < 12 { (uh, "AM") } else if uh == 12 { (12, "PM") } else { (uh - 12, "PM") };
                 format!("{h12}:{umm} {ampm}")
             };
-            let ucopy = m.body.clone();
+            // copying a message copies what the reader sees: pasted-text
+            // cards are content the user wrote, so they stay in the copy as
+            // plain text rather than the serialized transport block.
+            let ucopy = {
+                let (vis, pastes) = crate::composer::extract_trailing_pasted(&m.body);
+                if pastes.is_empty() {
+                    m.body.clone()
+                } else {
+                    let mut out = vis;
+                    for pasted in pastes {
+                        if !out.is_empty() {
+                            out.push_str("\n\n");
+                        }
+                        out.push_str(&pasted);
+                    }
+                    out
+                }
+            };
             let ufooter = row().key(format!("msg-{i}-ufooter"))
                 .gap(8.0)
                 .pt(2.0)
@@ -3072,7 +3089,19 @@ fn transcript(s: &ShellState, k: &Kit, _win_h: f32) -> El {
                             if !existing.trim().is_empty() && existing != edit_body {
                                 s.edit_stashed_draft = Some(existing);
                             }
-                            crate::composer::set_prompt_text(s, edit_body.clone());
+                            // upstream: editing a message with pasted-text
+                            // cards restores them as composer cards, not as
+                            // the raw serialized block.
+                            let (visible_edit, edit_pastes) = crate::composer::extract_trailing_pasted(&edit_body);
+                            s.pasted_texts = edit_pastes
+                                .into_iter()
+                                .map(|t| {
+                                    let lines = t.split('\n').count();
+                                    let chars = t.len();
+                                    (t, lines, chars)
+                                })
+                                .collect();
+                            crate::composer::set_prompt_text(s, visible_edit);
                             s.edit_target = Some((tid, edit_id.clone()));
                             s.status = "Editing message — send to resubmit".into();
                         })
