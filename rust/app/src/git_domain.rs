@@ -1020,7 +1020,7 @@ fn list_recent_commits(cwd: &str, payload: &Value) -> Result<Value, WsErr> {
     let n = limit.to_string();
     let out = stdout(
         cwd,
-        &["log", "-n", &n, "--format=%H%x00%h%x00%s%x00%cI"],
+        &["log", "-n", &n, "--no-show-signature", "--format=%H%x00%h%x00%s%x00%cI"],
         "git log failed",
     )?;
     let commits: Vec<Value> = out

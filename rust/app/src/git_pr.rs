@@ -1760,7 +1760,7 @@ pub(crate) fn run_stacked_action_streaming(
                     .to_string()
             );
             commit_subject = json!(
-                stdout(cwd, &["log", "-1", "--pretty=%s"], "log")?
+                stdout(cwd, &["log", "-1", "--no-show-signature", "--pretty=%s"], "log")?
                     .trim()
                     .to_string()
             );
@@ -1877,7 +1877,7 @@ pub(crate) fn run_stacked_action_streaming(
                 .map(str::to_string)
                 .or_else(|| {
                     commit_subject.as_str().map(str::to_string).or_else(|| {
-                        stdout(cwd, &["log", "-1", "--pretty=%s"], "log")
+                        stdout(cwd, &["log", "-1", "--no-show-signature", "--pretty=%s"], "log")
                             .ok()
                             .map(|s| s.trim().to_string())
                     })
@@ -1921,7 +1921,7 @@ pub(crate) fn run_stacked_action_streaming(
             pr_title = json!(title);
         }
         if pr_title.is_null() {
-            pr_title = stdout(cwd, &["log", "-1", "--pretty=%s"], "log")
+            pr_title = stdout(cwd, &["log", "-1", "--no-show-signature", "--pretty=%s"], "log")
                 .ok()
                 .map(|s| json!(s.trim().to_string()))
                 .unwrap_or(Value::Null);
