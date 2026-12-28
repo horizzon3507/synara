@@ -1847,6 +1847,28 @@ fn send_message(
         rx.recv().unwrap_or_default()
     };
     attachments.extend(carried);
+    // upstream: workspace file mentions travel as structured mention items,
+    // not inline text alone — the composer tagged them as `@path` values,
+    // which the uploader skips. They join the message as mention
+    // pseudo-attachments so every replay path (queue, steer, edit-and-resend)
+    // carries them server-side.
+    for value in &attachment_names {
+        let Some(rel) = value.strip_prefix('@') else {
+            continue;
+        };
+        if rel.is_empty() {
+            continue;
+        }
+        let name = rel.rsplit(['/', '\\']).next().unwrap_or(rel);
+        let mention = json!({
+            "type": "mention",
+            "name": name,
+            "path": rel,
+        });
+        if !attachments.contains(&mention) {
+            attachments.push(mention);
+        }
+    }
     let optimistic_attachments = attachments.clone();
     let plan_source: Option<(String, String)> = {
         let (tx, rx) = channel();

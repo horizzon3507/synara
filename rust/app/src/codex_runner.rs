@@ -1623,6 +1623,26 @@ fn run_turn(thread_id: &str, message_id: &str, text: &str, cwd: &str) -> Result<
                 "path": path.to_string_lossy(),
             }));
         }
+        // upstream buildCodexTurnInput: workspace file mentions ride as
+        // structured mention items so the app-server renders them as file
+        // references instead of bare text. They arrive as mention
+        // pseudo-attachments (type "mention") with workspace-relative paths.
+        for attachment in &attachments {
+            if attachment.get("type").and_then(Value::as_str) != Some("mention") {
+                continue;
+            }
+            let (Some(name), Some(path)) = (
+                attachment.get("name").and_then(Value::as_str),
+                attachment.get("path").and_then(Value::as_str),
+            ) else {
+                continue;
+            };
+            input_items.push(json!({
+                "type": "mention",
+                "name": name,
+                "path": path,
+            }));
+        }
         if input_items.is_empty() {
             return Err(err("turn input must include text or attachments"));
         }

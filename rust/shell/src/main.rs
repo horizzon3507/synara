@@ -2897,12 +2897,18 @@ fn transcript(s: &ShellState, k: &Kit, _win_h: f32) -> El {
                 });
             }
             for (attachment_index, attachment) in m.attachments.iter().enumerate() {
-                let label = attachment
+                let raw_label = attachment
                     .get("name")
                     .and_then(|value| value.as_str())
                     .or_else(|| attachment.get("mimeType").and_then(|value| value.as_str()))
                     .unwrap_or("Attachment")
                     .to_string();
+                // upstream InlineMentionChip: file mentions render as @name.
+                let label = if attachment.get("type").and_then(|value| value.as_str()) == Some("mention") {
+                    format!("@{raw_label}")
+                } else {
+                    raw_label
+                };
                 bubble = bubble.child(
                     row().key(format!("msg-{i}-attachment-{attachment_index}"))
                         .w_fit()
