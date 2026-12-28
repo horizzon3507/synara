@@ -12620,7 +12620,9 @@ fn main() {
         // instead of flooding the composer. Paste is intercepted on the chat
         // surface so the size check runs before the text lands inline; small
         // pastes insert at the caret exactly like the native paste.
-        if ev.is_command('v') && s.surface == "chat" && !mention_modal_open {
+        // the composer owns paste only while focused: the sidebar search and
+        // other chat-surface fields keep their native paste.
+        if ev.is_command('v') && s.surface == "chat" && !mention_modal_open && s.prompt.focused {
             tx.read_clipboard(|s: &mut ShellState, content, _| {
                 if crate::composer::attach_clipboard_image(s, content) {
                     return;
