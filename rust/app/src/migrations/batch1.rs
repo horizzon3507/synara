@@ -3293,6 +3293,14 @@ fn m153(conn: &Connection) -> Result<(), WsErr> {
 }
 
 
+fn m156(conn: &Connection) -> Result<(), WsErr> {
+    execute_lenient(
+        conn,
+        "ALTER TABLE projection_threads ADD COLUMN queue_paused_reason TEXT",
+    )?;
+    Ok(())
+}
+
 pub fn migrations() -> Vec<(u32, &'static str, MigrationFn)> {
     vec![
         (1, "OrchestrationEvents", m001),
@@ -3450,5 +3458,6 @@ pub fn migrations() -> Vec<(u32, &'static str, MigrationFn)> {
         (153, "ExternalMcpOptionalConcurrency", m153),
         (154, "ProjectionThreadsAutoReview", m154),
         (155, "ProjectionThreadsMethodology", m155),
+        (156, "ProjectionThreadsQueuePause", m156),
     ]
 }

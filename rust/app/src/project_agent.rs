@@ -3869,8 +3869,8 @@ fn library_history(payload: &Value) -> Result<Value, WsErr> {
     };
     let fmt = "--format=%H\x1f%an\x1f%aI\x1f%s";
     let out = match &normalized {
-        Some(n) => run_git(&root, &["log", fmt, "--follow", "--", n])?,
-        None => run_git(&root, &["log", fmt])?,
+        Some(n) => run_git(&root, &["log", "--no-show-signature", fmt, "--follow", "--", n])?,
+        None => run_git(&root, &["log", "--no-show-signature", fmt])?,
     };
     let mut commits = Vec::new();
     for line in out.split('\n') {
@@ -3935,6 +3935,7 @@ fn library_restore(payload: &Value) -> Result<Value, WsErr> {
             &root,
             &[
                 "log",
+                "--no-show-signature",
                 "--format=%H",
                 "--follow",
                 "-M",

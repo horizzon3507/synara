@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Build a native Rust/GPUI Linux AppDir/AppImage and updater metadata.
-# linuxdeploy is required because the GPUI/WebKitGTK stack is dynamically
+# Build a native Rust/Rune Linux AppDir/AppImage and updater metadata.
+# linuxdeploy is required because the shell/backend runtime is dynamically
 # linked; copying only the two executables would create a misleading artifact
 # that depends on the build host's exact system libraries.
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 OUT_DIR="${SYNARA_RUST_DESKTOP_OUT:-$ROOT/dist/rust-desktop-linux}"
-VERSION="${SYNARA_DESKTOP_VERSION:-$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1] + "/apps/desktop/package.json"))["version"])' "$ROOT")}"
+VERSION="${SYNARA_DESKTOP_VERSION:-$(tr -d '[:space:]' < "$ROOT/rust/VERSION")}"
 FLAVOR="${SYNARA_DESKTOP_FLAVOR:-production}"
 CHANNEL="${SYNARA_UPDATE_CHANNEL:-synara}"
 OWNER="${SYNARA_UPDATE_OWNER:-cmdr-chara}"
@@ -24,21 +24,21 @@ case "$FLAVOR" in
     APP_NAME="Synara"
     PRODUCT_STEM="Synara"
     EXECUTABLE="synara"
-    ICON_SOURCE="$ROOT/apps/desktop/resources/app-icon-linux.png"
+    ICON_SOURCE="$ROOT/rust/assets/app-icon-linux.png"
     ;;
   beta)
     APP_NAME="Synara Beta"
     PRODUCT_STEM="Synara-Beta"
     EXECUTABLE="synara-beta"
     CHANNEL="beta"
-    ICON_SOURCE="$ROOT/assets/beta/beta-universal-1024.png"
+    ICON_SOURCE="$ROOT/rust/assets/app-icon-beta-linux.png"
     ;;
   remote)
     APP_NAME="Synara Remote"
     PRODUCT_STEM="Synara-Remote"
     EXECUTABLE="synara-remote"
     CHANNEL="remote"
-    ICON_SOURCE="$ROOT/apps/desktop/resources/app-icon-linux.png"
+    ICON_SOURCE="$ROOT/rust/assets/app-icon-linux.png"
     ;;
   *)
     echo "unsupported flavor for the Rust Linux artifact: $FLAVOR" >&2
@@ -75,6 +75,10 @@ APPIMAGETOOL="${APPIMAGETOOL:-$(command -v appimagetool || true)}"
 [[ -x "$APPIMAGETOOL" ]] || { echo "appimagetool is required; install it or set APPIMAGETOOL to its executable" >&2; exit 2; }
 [[ -f "$ICON_SOURCE" ]] || { echo "missing icon source: $ICON_SOURCE" >&2; exit 1; }
 
+# A caller-exported CARGO_TARGET_DIR must not redirect the release binaries:
+# the packaging contract below reads rust/*/target/release explicitly.
+unset CARGO_TARGET_DIR
+
 if [[ "$SKIP_BUILD" != 1 ]]; then
   cargo build --release --manifest-path "$ROOT/rust/shell/Cargo.toml"
   cargo build --release --manifest-path "$ROOT/rust/app/Cargo.toml"
@@ -90,14 +94,21 @@ rm -rf "$APPDIR"
 mkdir -p \
   "$APPDIR/usr/bin" \
   "$APPDIR/usr/share/applications" \
-  "$APPDIR/usr/share/icons/hicolor/1024x1024/apps" \
+  "$APPDIR/usr/share/icons" \
   "$APPDIR/usr/share/synara"
 
 cp "$SHELL_BIN" "$APPDIR/usr/bin/$EXECUTABLE"
 cp "$BACKEND_BIN" "$APPDIR/usr/bin/synara-backend"
 cp "$BACKEND_BIN" "$APPDIR/usr/bin/synara-restore-migration-backup"
 chmod 755 "$APPDIR/usr/bin/$EXECUTABLE" "$APPDIR/usr/bin/synara-backend" "$APPDIR/usr/bin/synara-restore-migration-backup"
-cp "$ICON_SOURCE" "$APPDIR/usr/share/icons/hicolor/1024x1024/apps/$EXECUTABLE.png"
+for size in 16 24 32 48 64 96 128 256 512; do
+  mkdir -p "$APPDIR/usr/share/icons/hicolor/${size}x${size}/apps"
+  sized_icon="$ROOT/rust/assets/icons/linux/${EXECUTABLE}-${size}.png"
+  if [[ ! -f "$sized_icon" ]]; then
+    sized_icon="$ROOT/rust/assets/icons/linux/synara-${size}.png"
+  fi
+  cp "$sized_icon" "$APPDIR/usr/share/icons/hicolor/${size}x${size}/apps/$EXECUTABLE.png"
+done
 
 cat > "$APPDIR/usr/share/synara/app-update.yml" <<YML
 provider: github
@@ -115,6 +126,7 @@ Exec=$EXECUTABLE
 Icon=$EXECUTABLE
 Categories=Development;IDE;
 Terminal=false
+StartupNotify=true
 StartupWMClass=$EXECUTABLE
 X-AppImage-Version=$VERSION
 DESKTOP
@@ -128,25 +140,34 @@ for libdir in "\$HERE"/usr/lib/*-linux-gnu; do
 done
 export LD_LIBRARY_PATH
 PATH="\$HERE/usr/bin:\$PATH"
-XDG_DATA_DIRS="\$HERE/usr/share\${XDG_DATA_DIRS:+:\$XDG_DATA_DIRS}"
+if [ -n "\${XDG_DATA_DIRS:-}" ]; then
+  XDG_DATA_DIRS="\$HERE/usr/share:\$XDG_DATA_DIRS"
+else
+  XDG_DATA_DIRS="\$HERE/usr/share:/usr/local/share:/usr/share"
+fi
 export PATH XDG_DATA_DIRS
-for webkit_exec in "\$HERE"/usr/libexec/webkit2gtk-* "\$HERE"/usr/lib/webkit2gtk-*; do
-  [ -d "\$webkit_exec" ] && export WEBKIT_EXEC_PATH="\$webkit_exec"
-done
-[ -d "\$HERE/usr/lib/gio/modules" ] && export GIO_MODULE_DIR="\$HERE/usr/lib/gio/modules"
 exec "\$HERE/usr/bin/$EXECUTABLE" "\$@"
 APPRUN
 chmod 755 "$APPDIR/AppRun"
 
 # Resolve the dynamically linked runtime into the AppDir before appimagetool
-# compresses it. The executables are passed explicitly so backend-only shared
-# dependencies are included as well as the shell's WebKit/GTK chain.
+# compresses it. Rune dlopens the Linux windowing libraries rather than
+# linking them into the executable, so pass them explicitly as well.
+LIBRARY_ARGS=()
+for lib in libxkbcommon.so.0 libxkbcommon-x11.so.0 libwayland-client.so.0 libwayland-cursor.so.0 libvulkan.so.1; do
+  libpath="$(ldconfig -p 2>/dev/null | awk -v lib="$lib" '$1 == lib && !found { print $NF; found=1 }')"
+  if [[ -n "$libpath" && -f "$libpath" ]]; then
+    LIBRARY_ARGS+=(--library "$libpath")
+  fi
+done
+
 "$LINUXDEPLOY" \
   --appdir "$APPDIR" \
   --executable "$APPDIR/usr/bin/$EXECUTABLE" \
   --executable "$APPDIR/usr/bin/synara-backend" \
+  "${LIBRARY_ARGS[@]}" \
   --desktop-file "$APPDIR/usr/share/applications/$EXECUTABLE.desktop" \
-  --icon-file "$APPDIR/usr/share/icons/hicolor/1024x1024/apps/$EXECUTABLE.png"
+  --icon-file "$APPDIR/usr/share/icons/hicolor/512x512/apps/$EXECUTABLE.png"
 
 APPIMAGE_NAME="$PRODUCT_STEM-$VERSION-$PAYLOAD_ARCH.AppImage"
 rm -f "$OUT_DIR/$APPIMAGE_NAME"

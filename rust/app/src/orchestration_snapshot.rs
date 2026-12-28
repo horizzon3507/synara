@@ -273,12 +273,34 @@ fn load_checkpoints(turns: &[Value]) -> Vec<Value> {
         if get(t, "checkpointTurnCount").is_null() && get(t, "checkpointStatus").is_null() {
             continue;
         }
+        // Match upstream checkpoint hydration: live rows have no completion
+        // timestamp yet, so their summary falls back to start/request time.
+        // Rows without the required ref/id/time are incomplete projections and
+        // must not make the whole thread snapshot fail contract decoding.
+        let completed_at = ["completedAt", "startedAt", "requestedAt"]
+            .iter()
+            .map(|key| get(t, key))
+            .find(|value| !value.is_null());
+        let turn_id = get(t, "turnId");
+        let checkpoint_ref = get(t, "checkpointRef");
+        let status = get(t, "checkpointStatus");
+        let (Some(completed_at), false, false, false) = (
+            completed_at,
+            turn_id.is_null(),
+            checkpoint_ref.is_null(),
+            status.is_null(),
+        ) else {
+            continue;
+        };
+        let files = get(t, "checkpointFiles");
+        let files = if files.is_null() { json!([]) } else { files.clone() };
         out.push(json!({
-            "turnId": get(t, "turnId"),
-            "files": get(t, "checkpointFiles"),
+            "turnId": turn_id,
+            "checkpointRef": checkpoint_ref,
+            "files": files,
             "startedAt": get(t, "startedAt"),
-            "completedAt": get(t, "completedAt"),
-            "status": get(t, "checkpointStatus"),
+            "completedAt": completed_at,
+            "status": status,
             "assistantMessageId": get(t, "assistantMessageId"),
             "checkpointTurnCount": get(t, "checkpointTurnCount"),
         }));
@@ -381,6 +403,33 @@ fn load_threads(conn: &Connection) -> Vec<Value> {
         };
         tobj.insert("session".into(), session);
 
+        // Pending approval/user-input interactions: the shell renders inline
+        // action cards for these, matched to approval.requested activities
+        // by requestId. Resolved rows (confirmed/deleted) drop out here so a
+        // card stops being actionable immediately after a decision.
+        let pending_interactions: Vec<Value> = {
+            let mut st = conn
+                .prepare(
+                    "SELECT request_id, interaction_kind FROM projection_pending_interactions \
+                     WHERE thread_id = ?1 AND status = 'pending' ORDER BY created_at",
+                )
+                .ok()
+                .and_then(|mut st| {
+                    let rows = st
+                        .query_map(rusqlite::params![tid], |r| {
+                            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                        })
+                        .ok()?;
+                    Some(rows.flatten().collect::<Vec<_>>())
+                })
+                .unwrap_or_default();
+            let _ = &mut st;
+            st.into_iter()
+                .map(|(request_id, kind)| json!({"requestId": request_id, "kind": kind}))
+                .collect()
+        };
+        tobj.insert("pendingInteractions".into(), json!(pending_interactions));
+
         let turns = load_turn_objects(conn, &tid);
         tobj.insert("checkpoints".into(), json!(load_checkpoints(&turns)));
         let latest = latest_turn_id
@@ -465,6 +514,64 @@ fn load_threads(conn: &Connection) -> Vec<Value> {
             }
         }
         tobj.insert("messages".into(), json!(messages));
+
+        // Follow-ups still waiting in the server-side queue: user messages
+        // accepted while a turn owned the pending slot that no turn row has
+        // consumed yet (same derivation continue_queued_turn promotes from).
+        // The shell renders these above the composer with cancel/edit rows.
+        let queued_messages: Vec<Value> = {
+            let mut st = conn
+                .prepare(
+                    "SELECT message_id, text, dispatch_mode, created_at, COALESCE(attachments_json, '[]') FROM projection_thread_messages \
+                     WHERE thread_id = ?1 AND role = 'user' AND dispatch_mode IN ('queue', 'steer') \
+                       AND starts_new_turn = 1 \
+                       AND message_id NOT IN ( \
+                         SELECT COALESCE(pending_message_id, '') FROM projection_turns WHERE thread_id = ?1 \
+                       ) \
+                     ORDER BY created_at ASC",
+                )
+                .ok()
+                .and_then(|mut st| {
+                    let rows = st
+                        .query_map(rusqlite::params![tid], |r| {
+                            Ok((
+                                r.get::<_, String>(0)?,
+                                r.get::<_, String>(1)?,
+                                r.get::<_, String>(2)?,
+                                r.get::<_, String>(3)?,
+                                r.get::<_, String>(4)?,
+                            ))
+                        })
+                        .ok()?;
+                    Some(rows.flatten().collect::<Vec<_>>())
+                })
+                .unwrap_or_default();
+            let _ = &mut st;
+            st.into_iter()
+                .map(|(message_id, text, dispatch_mode, created_at, attachments_json)| {
+                    json!({
+                        "messageId": message_id,
+                        "text": text,
+                        "dispatchMode": dispatch_mode,
+                        "createdAt": created_at,
+                        "attachments": serde_json::from_str::<Value>(&attachments_json).unwrap_or(Value::Array(vec![])),
+                    })
+                })
+                .collect()
+        };
+        tobj.insert("queuedMessages".into(), json!(queued_messages));
+        let queue_paused_reason: Option<String> = conn
+            .query_row(
+                "SELECT queue_paused_reason FROM projection_threads WHERE thread_id = ?1",
+                rusqlite::params![tid],
+                |r| r.get::<_, Option<String>>(0),
+            )
+            .ok()
+            .flatten();
+        tobj.insert(
+            "queuePausedReason".into(),
+            queue_paused_reason.map(Value::String).unwrap_or(Value::Null),
+        );
         tobj.insert(
             "pendingInteractions".into(),
             json!(query_objects(
@@ -1007,4 +1114,28 @@ pub fn search_threads(payload: &Value) -> Result<Value, WsErr> {
         }));
     }
     Ok(json!({ "matches": matches }))
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn live_checkpoint_summaries_include_ref_and_fallback_time() {
+        let checkpoints = load_checkpoints(&[json!({
+            "turnId": "turn-1",
+            "checkpointRef": "provider-diff:rev-1",
+            "checkpointFiles": [],
+            "requestedAt": "2026-01-01T00:00:00.000Z",
+            "startedAt": "2026-01-01T00:00:01.000Z",
+            "completedAt": null,
+            "checkpointStatus": "missing",
+            "assistantMessageId": null,
+            "checkpointTurnCount": 1,
+        })]);
+        assert_eq!(checkpoints.len(), 1);
+        assert_eq!(checkpoints[0]["checkpointRef"], "provider-diff:rev-1");
+        assert_eq!(checkpoints[0]["completedAt"], "2026-01-01T00:00:01.000Z");
+    }
 }

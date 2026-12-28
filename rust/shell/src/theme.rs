@@ -22,18 +22,18 @@ pub struct Synara {
 
 pub fn dark() -> Synara {
     Synara {
-        // Electron measured inner canvas: #111111
-        background: c("#111111"),
+        // upstream dark --background
+        background: c("#0e0e0e"),
         // neutral-100
         foreground: c("#f5f5f5"),
-        // Electron measured composer & floating card surface: #171717
-        card: c("#171717"),
-        // Electron muted text: #8a8a8a
-        muted_foreground: c("#8a8a8a"),
-        // crisp subtle 1px card border (~#282828 on #171717)
-        border: c("#ffffff14"),
-        // input border
-        input_border: c("#ffffff18"),
+        // upstream dark card/popover: background mixed with 1% white
+        card: c("#0f0f0f"),
+        // upstream dark muted foreground (neutral-500 toward white)
+        muted_foreground: c("#7f7f7f"),
+        // upstream dark border: white at 4%
+        border: c("#ffffff0a"),
+        // upstream dark input: white at 5%
+        input_border: c("#ffffff0d"),
         // coral accent
         accent_blue: c("#f2612d"),
         accent_orange: c("#f2612d"),
@@ -44,13 +44,15 @@ pub fn dark() -> Synara {
 
 pub fn light() -> Synara {
     Synara {
-        // upstream light: near-white background, dark ink text
-        background: c("#fafafa"),
-        foreground: c("#171717"),
+        // upstream light --background / neutral-800 foreground
+        background: c("#fcfcfc"),
+        foreground: c("#262626"),
         card: c("#ffffff"),
-        muted_foreground: c("#525252"),
-        border: c("#00000014"),
-        input_border: c("#0000001a"),
+        // upstream light muted foreground (neutral-500 toward black)
+        muted_foreground: c("#686868"),
+        // upstream light border/input: black at 5% and 6%
+        border: c("#0000000d"),
+        input_border: c("#0000000f"),
         accent_blue: c("#c74614"),
         accent_orange: c("#c74614"),
         button_secondary_hover: c("#0000000a"),
@@ -63,12 +65,5 @@ pub fn of(dark_theme: bool) -> Synara {
         dark()
     } else {
         light()
-    }
-}
-
-impl Synara {
-    /// upstream composer outer container: a near-white gray inset behind the input pill.
-    pub fn composer_outer_fill(&self, dark: bool) -> Color {
-        c(if dark { "#232323" } else { "#f5f5f5" })
     }
 }

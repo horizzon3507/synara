@@ -230,9 +230,134 @@ fn replay_events(payload: &Value) -> Result<Value, WsErr> {
     ))
 }
 
-/// `orchestration.getTurnDiff` / `getFullThreadDiff`: diffs are stored
-/// precomputed in `checkpoint_diff_blobs` keyed by (thread, from, to) —
-/// a full-thread diff is the range 0..toTurnCount.
+fn ignore_whitespace(payload: &Value) -> bool {
+    // Upstream `CheckpointDiffQuery` defaults an omitted flag to true.
+    payload
+        .get("ignoreWhitespace")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true)
+}
+
+fn live_from_checkpoint_ref(
+    conn: &rusqlite::Connection,
+    cwds: &[std::path::PathBuf],
+    thread_id: &str,
+    from_turn: i64,
+    to_turn: i64,
+) -> String {
+    let fallback = crate::checkpointing::checkpoint_ref_for_turn(thread_id, from_turn);
+    if to_turn != from_turn + 1 {
+        return fallback;
+    }
+    let turn_id: Option<String> = conn
+        .query_row(
+            "SELECT turn_id FROM projection_turns \
+             WHERE thread_id = ?1 AND checkpoint_turn_count = ?2 \
+             ORDER BY rowid DESC LIMIT 1",
+            params![thread_id, to_turn],
+            |r| r.get::<_, Option<String>>(0),
+        )
+        .ok()
+        .flatten();
+    let Some(turn_id) = turn_id else {
+        return fallback;
+    };
+    let turn_start_ref = crate::checkpointing::ref_for_turn_start(thread_id, &turn_id);
+    if cwds.iter().any(|cwd| {
+        crate::checkpointing::checkpoint_ref_exists(cwd, &turn_start_ref)
+    }) {
+        turn_start_ref
+    } else {
+        fallback
+    }
+}
+
+fn push_diff_candidate(candidates: &mut Vec<std::path::PathBuf>, value: Option<String>) {
+    let Some(value) = value else {
+        return;
+    };
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    let path = std::path::PathBuf::from(trimmed);
+    if !candidates.iter().any(|existing| existing == &path) {
+        candidates.push(path);
+    }
+}
+
+/// Checkpoint refs live in the repository's shared ref namespace. When an
+/// archived linked worktree has been removed, the main project checkout can
+/// still read those refs even though the thread's stored cwd no longer exists.
+fn diff_cwd_candidates(
+    conn: &rusqlite::Connection,
+    thread_id: &str,
+    resolved_cwd: &str,
+) -> Vec<std::path::PathBuf> {
+    let mut candidates = Vec::new();
+    push_diff_candidate(&mut candidates, Some(resolved_cwd.to_string()));
+    let project_root: Option<String> = conn
+        .query_row(
+            "SELECT p.workspace_root FROM projection_threads t \
+             LEFT JOIN projection_projects p ON p.project_id = t.project_id \
+             WHERE t.thread_id = ?1",
+            params![thread_id],
+            |r| r.get::<_, Option<String>>(0),
+        )
+        .ok()
+        .flatten();
+    push_diff_candidate(&mut candidates, project_root);
+    candidates
+}
+
+fn live_diff_from_candidates(
+    candidates: &[std::path::PathBuf],
+    from_ref: &str,
+    to_ref: &str,
+    ignore_whitespace: bool,
+) -> Option<String> {
+    candidates.iter().find_map(|cwd| {
+        crate::checkpointing::diff_refs_with_options(cwd, from_ref, to_ref, ignore_whitespace)
+    })
+}
+
+fn stored_diff_blob(
+    conn: &rusqlite::Connection,
+    thread_id: &str,
+    from_turn: i64,
+    to_turn: i64,
+) -> Option<String> {
+    conn.query_row(
+        "SELECT diff FROM checkpoint_diff_blobs \
+         WHERE thread_id = ?1 AND from_turn_count = ?2 AND to_turn_count = ?3",
+        params![thread_id, from_turn, to_turn],
+        |r| r.get(0),
+    )
+    .ok()
+}
+
+
+fn live_read_refs_for_placeholder(
+    thread_id: &str,
+    from_turn: i64,
+    to_turn: i64,
+    checkpoint: &Option<(String, Option<String>, Option<String>)>,
+) -> Option<(String, String)> {
+    let (turn_id, checkpoint_ref, status) = checkpoint.as_ref()?;
+    if status.as_deref() != Some("missing") || to_turn != from_turn + 1 {
+        return None;
+    }
+    let revision = checkpoint_ref.as_deref()?.strip_prefix("provider-diff:")?;
+    Some((
+        crate::checkpointing::ref_for_turn_start(thread_id, turn_id),
+        crate::checkpointing::ref_for_turn_live(thread_id, turn_id, revision),
+    ))
+}
+
+/// `orchestration.getTurnDiff` / `getFullThreadDiff`: prefer upstream-style
+/// live recomputation from immutable checkpoint refs. If the thread checkout
+/// was archived away, fall back through the project checkout and finally to
+/// the capture-time blob so archived transcripts remain readable.
 fn turn_diff(payload: &Value, full: bool) -> Result<Value, WsErr> {
     let thread_id = str_opt(payload, "threadId").unwrap_or_default().to_string();
     if thread_id.is_empty() {
@@ -249,30 +374,72 @@ fn turn_diff(payload: &Value, full: bool) -> Result<Value, WsErr> {
             "fromTurnCount must be less than or equal to toTurnCount",
         ));
     }
-    let ignore_ws = payload
-        .get("ignoreWhitespace")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
-    if ignore_ws {
-        return Err(err(
-            "ignoreWhitespace requires a live checkpoint recompute, unavailable natively",
-        ));
+    if from_turn == to_turn {
+        return Ok(json!({
+            "threadId": thread_id,
+            "fromTurnCount": from_turn,
+            "toTurnCount": to_turn,
+            "diff": "",
+        }));
     }
     let Some(copy) = open_state_copy() else {
         return Err(err("state.sqlite is unavailable"));
     };
-    let diff: Option<String> = copy
-        .conn
+    let conn = &copy.conn;
+    let max_turn: i64 = conn
         .query_row(
-            "SELECT diff FROM checkpoint_diff_blobs \
-             WHERE thread_id = ?1 AND from_turn_count = ?2 AND to_turn_count = ?3",
-            params![thread_id, from_turn, to_turn],
+            "SELECT COALESCE(MAX(checkpoint_turn_count), 0) FROM projection_turns WHERE thread_id = ?1",
+            params![thread_id],
             |r| r.get(0),
         )
+        .unwrap_or(0);
+    if max_turn == 0 {
+        return Err(err(format!("Thread '{thread_id}' not found.")));
+    }
+    if to_turn > max_turn {
+        return Err(err(format!(
+            "Turn diff range exceeds current turn count: requested {to_turn}, current {max_turn}."
+        )));
+    }
+    let cwd = crate::orchestration_engine::resolve_thread_workspace_cwd(conn, &thread_id);
+    let Some(cwd) = cwd else {
+        return Err(err(format!(
+            "Workspace path missing for thread '{thread_id}' when computing turn diff."
+        )));
+    };
+    let candidates = diff_cwd_candidates(conn, &thread_id, &cwd);
+    let to_checkpoint: Option<(String, Option<String>, Option<String>)> = conn
+        .query_row(
+            "SELECT turn_id, checkpoint_ref, checkpoint_status FROM projection_turns \
+             WHERE thread_id = ?1 AND checkpoint_turn_count = ?2 \
+             ORDER BY rowid DESC LIMIT 1",
+            params![thread_id, to_turn],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, Option<String>>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                ))
+            },
+        )
         .ok();
+    let live_refs = live_read_refs_for_placeholder(&thread_id, from_turn, to_turn, &to_checkpoint);
+    let (from_ref, to_ref) = if let Some((from_ref, to_ref)) = live_refs {
+        (from_ref, to_ref)
+    } else {
+        (
+            live_from_checkpoint_ref(conn, &candidates, &thread_id, from_turn, to_turn),
+            crate::checkpointing::checkpoint_ref_for_turn(&thread_id, to_turn),
+        )
+    };
+    let ignore_ws = ignore_whitespace(payload);
+    let diff = live_diff_from_candidates(&candidates, &from_ref, &to_ref, ignore_ws).or_else(|| {
+        stored_diff_blob(conn, &thread_id, from_turn, to_turn)
+            .and_then(|stored| crate::checkpointing::decode_diff_blob(&stored, ignore_ws))
+    });
     let Some(diff) = diff else {
         return Err(err(format!(
-            "no checkpoint diff recorded for turns {from_turn}..{to_turn}"
+            "Checkpoint ref is unavailable for turns {from_turn}..{to_turn}."
         )));
     };
     Ok(json!({
@@ -649,6 +816,156 @@ mod tests {
             params![sequence, event_type, payload],
         )
         .unwrap();
+    }
+
+    #[test]
+    fn ignore_whitespace_defaults_true_like_upstream() {
+        assert!(ignore_whitespace(&json!({})));
+        assert!(ignore_whitespace(&json!({"ignoreWhitespace": true})));
+        assert!(!ignore_whitespace(&json!({"ignoreWhitespace": false})));
+    }
+
+    #[test]
+    fn live_diff_falls_back_to_project_checkout_when_thread_worktree_is_missing() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "synara-diff-candidate-test-{}-{unique}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&dir)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        git(&["init", "-q"]);
+        git(&["config", "user.email", "test@test"]);
+        git(&["config", "user.name", "Test"]);
+        std::fs::write(dir.join("a.txt"), "one").unwrap();
+        git(&["add", "a.txt"]);
+        git(&["commit", "-q", "-m", "one"]);
+        let first = git(&["rev-parse", "HEAD"]);
+        std::fs::write(dir.join("a.txt"), "two").unwrap();
+        git(&["add", "a.txt"]);
+        git(&["commit", "-q", "-m", "two"]);
+        let second = git(&["rev-parse", "HEAD"]);
+        let from_ref = crate::checkpointing::checkpoint_ref_for_turn("thread", 0);
+        let to_ref = crate::checkpointing::checkpoint_ref_for_turn("thread", 1);
+        git(&["update-ref", &from_ref, &first]);
+        git(&["update-ref", &to_ref, &second]);
+
+        let missing = dir.join("removed-worktree");
+        let diff = live_diff_from_candidates(
+            &[missing, dir.clone()],
+            &from_ref,
+            &to_ref,
+            false,
+        )
+        .expect("project checkout reads shared refs");
+        assert!(diff.contains("-one"));
+        assert!(diff.contains("+two"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn adjacent_turn_diff_prefers_existing_turn_start_baseline() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "synara-diff-ref-test-{}-{unique}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        for args in [
+            vec!["init", "-q"],
+            vec!["config", "user.email", "test@test"],
+            vec!["config", "user.name", "Test"],
+        ] {
+            let out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&dir)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success());
+        }
+        std::fs::write(dir.join("a.txt"), "one").unwrap();
+        let add = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&dir)
+            .args(["add", "."])
+            .output()
+            .unwrap();
+        assert!(add.status.success());
+        let commit = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&dir)
+            .args(["commit", "-q", "-m", "init"])
+            .output()
+            .unwrap();
+        assert!(commit.status.success());
+        crate::checkpointing::capture_message_start(&dir, "thread", "message").unwrap();
+        assert!(crate::checkpointing::copy_message_start_to_turn_start(
+            &dir, "thread", "message", "turn"
+        ));
+
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE projection_turns (
+                thread_id TEXT,
+                turn_id TEXT,
+                checkpoint_turn_count INTEGER
+            );",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO projection_turns VALUES ('thread', 'turn', 1)",
+            [],
+        )
+        .unwrap();
+        let selected = live_from_checkpoint_ref(&conn, &[dir.clone()], "thread", 0, 1);
+        assert!(selected.contains("/turn-start/"), "{selected}");
+        let ranged = live_from_checkpoint_ref(&conn, &[dir.clone()], "thread", 0, 2);
+        assert!(ranged.contains("/turn/0"), "{ranged}");
+        let missing = live_from_checkpoint_ref(&conn, &[dir.clone()], "missing", 0, 1);
+        assert!(missing.contains("/turn/0"), "{missing}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+
+    #[test]
+    fn live_placeholder_read_refs_are_exact_turn_only() {
+        let row = Some((
+            "turn".to_string(),
+            Some("provider-diff:rev".to_string()),
+            Some("missing".to_string()),
+        ));
+        let (from_ref, to_ref) = live_read_refs_for_placeholder("thread", 0, 1, &row).unwrap();
+        assert!(from_ref.contains("/turn-start/"), "{from_ref}");
+        assert!(to_ref.contains("/turn-live/"), "{to_ref}");
+        assert!(live_read_refs_for_placeholder("thread", 0, 2, &row).is_none());
+        let ready = Some((
+            "turn".to_string(),
+            Some("provider-diff:rev".to_string()),
+            Some("ready".to_string()),
+        ));
+        assert!(live_read_refs_for_placeholder("thread", 0, 1, &ready).is_none());
+        let real = Some((
+            "turn".to_string(),
+            Some("refs/synara/checkpoints/thread/turn/1".to_string()),
+            Some("missing".to_string()),
+        ));
+        assert!(live_read_refs_for_placeholder("thread", 0, 1, &real).is_none());
     }
 
     #[test]

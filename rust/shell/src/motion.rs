@@ -163,6 +163,16 @@ pub fn chip_motion(el: El) -> El {
         )
 }
 
+/// Opacity-only chip entrance: probe variant isolating whether the scale
+/// tween desyncs hit-testing on the real GPU pipeline.
+pub fn chip_motion_opacity(el: El) -> El {
+    el.transition(Transition::opacity())
+        .transition_motion(
+            Curve::tween(0.16, Easing::EASE_OUT),
+            Curve::tween(0.11, Easing::EASE_IN),
+        )
+}
+
 /// Sliding active indicator via Rune shared-element matched geometry.
 pub fn sliding_indicator(el: El, id: impl Into<String>) -> El {
     el.matched(id)

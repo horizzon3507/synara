@@ -863,13 +863,7 @@ fn jpeg_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
 
 fn workspace_root(thread_id: &str) -> Option<String> {
     let conn = crate::orchestration_engine::open_state_rw().ok()?;
-    conn.query_row(
-        "SELECT COALESCE(t.worktree_path, t.working_directory, (SELECT p.workspace_root FROM projection_projects p WHERE p.project_id = t.project_id)) FROM projection_threads t WHERE t.thread_id = ?1",
-        rusqlite::params![thread_id],
-        |row| row.get::<_, Option<String>>(0),
-    )
-    .ok()
-    .flatten()
+    crate::orchestration_engine::resolve_thread_workspace_cwd(&conn, thread_id)
 }
 
 #[cfg(test)]
