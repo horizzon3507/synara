@@ -585,6 +585,7 @@ fn attachment_chips(s: &ShellState, t: &Synara) -> Option<El> {
         let title = pasted_title(text_body);
         let count = if *lines > 1 { format!("{lines} lines") } else { format!("{chars} chars") };
         chips = chips.child(
+            crate::motion::chip_motion(
                 crate::motion::interactive_button(
                     row().key(format!("composer-paste-{i}"))
                         .px(8.0)
@@ -602,7 +603,8 @@ fn attachment_chips(s: &ShellState, t: &Synara) -> Option<El> {
                                 .color(t.muted_foreground),
                         ),
                     t.button_secondary_hover,
-                )
+                ),
+            )
             .on_press(move |s: &mut ShellState| {
                 if i < s.pasted_texts.len() {
                     s.pasted_texts.remove(i);
